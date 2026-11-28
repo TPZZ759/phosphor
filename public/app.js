@@ -4659,6 +4659,22 @@ const Player = (() => {
       return c.toDataURL('image/jpeg', 0.72);
     } catch { return ''; }
   }
+  function wireFadeImgs(root) {
+    if (!root) return;
+    $$('img.pd-fade', root).forEach((im) => {
+      if (im.complete && im.naturalWidth > 0) im.classList.add('ok');
+    });
+  }
+  function syncChaptersBadge() {
+    const tab = $('[data-pdtab="chapters"]', el); if (!tab) return;
+    const chapCount = probe?.chapters?.length ? probe.chapters.length : SKIPS.length;
+    const tot = chapCount + getBookmarks().length;
+    let b = $('.pd-tab-b', tab);
+    if (tot > 0) {
+      if (!b) { b = document.createElement('em'); b.className = 'pd-tab-b'; tab.appendChild(document.createTextNode(' ')); tab.appendChild(b); }
+      b.textContent = String(tot);
+    } else if (b) b.remove();
+  }
   function addBookmark(customLabel = '') {
     if (!o || o.live) return;
     const t = Math.max(0, Math.round(pos()));
@@ -4670,6 +4686,7 @@ const Player = (() => {
     });
     list.sort((a, b) => a.t - b.t);
     saveBookmarks(list);
+    syncChaptersBadge();
     showOsd(`Bookmarked ${fmtTime(t)}`);
     toast(`🔖 Saved bookmark at ${fmtTime(t)}`);
     if (isDockOpen() && dockTab === 'chapters') renderDockBody();
@@ -4716,6 +4733,11 @@ const Player = (() => {
     }
     dockOpenedAt = performance.now();
     closePopovers();
+    // Silently pre-warm Continue Watching in background so the "More Like This" tab renders instantaneously
+    if (!dockCwItems) {
+      const me = o;
+      api('/api/continue').then((r) => { if (o === me && !dockCwItems) dockCwItems = r?.items || []; }).catch(() => {});
+    }
     renderDock();
     const stageH = $('#pStage', el)?.offsetHeight || el.clientHeight || window.innerHeight;
     el.scrollTo({ top: stageH, behavior: 'smooth' });
@@ -4768,14 +4790,17 @@ const Player = (() => {
     const pdTime = $('#pdTime', el);
     if (pdTime) pdTime.textContent = o.spoilerFree ? '' : (duration ? `${fmtTime(p)} / ${fmtTime(duration)}` : fmtTime(p));
     const pdFill = $('#pdProgFill', el);
-    if (pdFill && duration) pdFill.style.width = `${Math.min(100, Math.max(0, (p / duration) * 100))}%`;
+    const pctStr = duration ? `${Math.min(100, Math.max(0, (p / duration) * 100))}%` : '0%';
+    if (pdFill && duration) pdFill.style.width = pctStr;
+    const pmFill = $('#pmProgFill', el);
+    if (pmFill && duration) pmFill.style.width = pctStr;
     const pdSleepLbl = $('#pdSleepLbl', el);
     if (pdSleepLbl) {
       const sl = sleepLabel();
       pdSleepLbl.textContent = sl === 'Off' ? 'Sleep' : sl;
       $('#pdSleep', el)?.classList.toggle('on', sl !== 'Off');
     }
-    const pdCurBar = $('.pd-ep.now .pd-ep-bar i', el);
+    const pdCurBar = $('.pd-ep.now .pd-ep-prog i', el);
     if (pdCurBar && duration) pdCurBar.style.width = `${Math.min(100, Math.round((p / duration) * 100))}%`;
     const pdBmBtn = $('#pdBmNowTime', el);
     if (pdBmBtn) pdBmBtn.textContent = fmtTime(p);
@@ -4841,7 +4866,7 @@ const Player = (() => {
     const pct = duration ? Math.min(100, Math.max(0, (p / duration) * 100)) : 0;
     const epsCount = isSeries ? (o.flatEps?.length || dockDetail?.seasons?.reduce((n, s) => n + s.episodes.length, 0) || 0) : 0;
     const bmCount = getBookmarks().length;
-    const chapCount = (probe?.chapters?.length || 0) + SKIPS.length;
+    const chapCount = probe?.chapters?.length ? probe.chapters.length : SKIPS.length;
 
     const tabs = [
       ...(isSeries ? [['episodes', 'Episodes', epsCount || '']] : []),
@@ -4853,24 +4878,28 @@ const Player = (() => {
 
     dock.innerHTML = `<div class="pd-head" id="pdHead">
       <div class="pd-head-top">
-        <button type="button" class="btn btn-primary btn-sm pd-back-btn" id="pdBackVid" title="Return to full-bleed video (Esc)">${I.chevUp}<span>Back to Video</span></button>
+        <button type="button" class="pd-back-btn" id="pdBackVid" title="Return to full-bleed video (Esc)">${I.chevUp}<span>Back to Video</span></button>
         <div class="pd-now">
-          <div class="pd-now-t">${esc(o.title)}${ql ? ` <span class="qbadge">${esc(ql)}</span>` : ''}${is4kLocked() ? ' <span class="pd-lock-pill" title="Auto-downgrade to 1080p is disabled">🔒 4K</span>' : ''}</div>
-          <div class="pd-now-s">${esc(o.sub || '')} <span class="pd-time" id="pdTime">${o.spoilerFree ? '' : (duration ? `${fmtTime(p)} / ${fmtTime(duration)}` : fmtTime(p))}</span></div>
+          <div class="pd-now-t"><span class="pd-now-title">${esc(o.title)}</span>${ql ? `<span class="qbadge">${esc(ql)}</span>` : ''}${is4kLocked() ? '<span class="pd-lock-pill" title="Auto-downgrade to 1080p is disabled">🔒 4K</span>' : ''}</div>
+          <div class="pd-now-s"><span class="pd-now-sub">${esc(o.sub || '')}</span><span class="pd-time" id="pdTime">${o.spoilerFree ? '' : (duration ? `${fmtTime(p)} / ${fmtTime(duration)}` : fmtTime(p))}</span></div>
           ${!o.spoilerFree ? `<div class="pd-prog" id="pdProg" title="Click to seek"><i id="pdProgFill" style="width:${pct}%"></i></div>` : ''}
         </div>
         <div class="pd-head-acts">
-          <button type="button" class="pbtn" id="pdPlay" title="Play / Pause (Space)">${paused ? I.play : I.pause}</button>
-          <button type="button" class="pbtn" id="pdRew" title="Back 10s (←)">${I.rew}</button>
-          <button type="button" class="pbtn" id="pdFwd" title="Forward 10s (→)">${I.fwd}</button>
-          ${o.prev ? `<button type="button" class="pbtn pbtn-txt" id="pdPrev" title="Previous: ${esc(o.prev.label)} (B)">${I.left}<span>Prev</span></button>` : ''}
-          ${o.next ? `<button type="button" class="pbtn pbtn-txt" id="pdNext" title="Next: ${esc(o.next.label)} (N)"><span>Next</span>${I.next}</button>` : ''}
-          <button type="button" class="pbtn pbtn-txt" id="pdBmQuick" title="Bookmark this exact moment">${I.bookmark}<span>Bookmark</span></button>
-          <div class="pd-sleep-wrap">
-            <button type="button" class="pbtn pbtn-txt ${sl !== 'Off' ? 'on' : ''}" id="pdSleep" title="Sleep timer">${I.timer}<span id="pdSleepLbl">${sl === 'Off' ? 'Sleep' : esc(sl)}</span></button>
+          <div class="pd-grp">
+            <button type="button" class="pbtn" id="pdPlay" title="Play / Pause (Space)">${paused ? I.play : I.pause}</button>
+            <button type="button" class="pbtn" id="pdRew" title="Back 10s (←)">${I.rew}</button>
+            <button type="button" class="pbtn" id="pdFwd" title="Forward 10s (→)">${I.fwd}</button>
+            ${o.prev ? `<button type="button" class="pbtn pbtn-txt" id="pdPrev" title="Previous: ${esc(o.prev.label)} (B)">${I.left}<span>Prev</span></button>` : ''}
+            ${o.next ? `<button type="button" class="pbtn pbtn-txt" id="pdNext" title="Next: ${esc(o.next.label)} (N)"><span>Next</span>${I.next}</button>` : ''}
           </div>
-          ${isSeries ? `<button type="button" class="pbtn pbtn-txt ${autoOn ? 'on' : ''}" id="pdAuto" title="Autoplay next episode">Autoplay</button>` : ''}
-          <button type="button" class="pbtn pbtn-txt" id="pdShowMini" ${el.classList.contains('mini-hidden') ? '' : 'hidden'} title="Restore floating corner video">Show Video</button>
+          <div class="pd-grp">
+            <button type="button" class="pbtn pbtn-txt" id="pdBmQuick" title="Bookmark this exact moment">${I.bookmark}<span>Bookmark</span></button>
+            <div class="pd-sleep-wrap">
+              <button type="button" class="pbtn pbtn-txt ${sl !== 'Off' ? 'on' : ''}" id="pdSleep" title="Sleep timer">${I.timer}<span id="pdSleepLbl">${sl === 'Off' ? 'Sleep' : esc(sl)}</span></button>
+            </div>
+            ${isSeries ? `<button type="button" class="pbtn pbtn-txt ${autoOn ? 'on' : ''}" id="pdAuto" title="Autoplay next episode">Autoplay</button>` : ''}
+            <button type="button" class="pbtn pbtn-txt" id="pdShowMini" ${el.classList.contains('mini-hidden') ? '' : 'hidden'} title="Restore floating corner video">Show Video</button>
+          </div>
         </div>
       </div>
       <div class="pd-tabs" role="tablist">${tabs.map(([id, label, badge]) =>
@@ -4921,6 +4950,8 @@ const Player = (() => {
       dockTab = b.dataset.pdtab;
       $$('[data-pdtab]', dock).forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', x === b); });
       clearInterval(dockStatsTimer); dockStatsTimer = null;
+      const stageH = $('#pStage', el)?.offsetHeight || el.clientHeight || window.innerHeight;
+      if (el.scrollTop > stageH) el.scrollTo({ top: stageH, behavior: 'auto' });
       renderDockBody();
     }));
     renderDockBody();
@@ -4971,7 +5002,7 @@ const Player = (() => {
       </button>`;
     }).join('')}</div>
     ${airBanner}
-    <div class="pd-ep-bar">
+    <div class="pd-ep-tools">
       <div class="pd-ep-search-wrap">
         <input type="search" id="pdEpSearch" class="pd-ep-search" value="${esc(dockEpQuery)}" placeholder="Search episodes by number, title, or plot…">
       </div>
@@ -5025,11 +5056,12 @@ const Player = (() => {
         const durMin = e.duration ? runtime(Math.round(e.duration / 60)) : '';
         return `<div class="pd-ep ${isNow ? 'now' : ''} ${isDone ? 'done' : ''} ${e.dub === 'no' ? 'subonly' : ''} ${e.filler === 'filler' ? 'is-filler' : ''}" data-pdep="${e.id}" tabindex="0" role="button">
           <div class="pd-ep-still">
+            <span class="pd-still-ph">S${e.season} · E${e.n}</span>
             ${still ? `<img src="${esc(still)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
             <span class="pd-ep-num">${q ? `S${e.season}:E${e.n}` : `E${e.n}`}</span>
             ${isNow ? '<span class="pd-ep-now-b"><i></i><i></i><i></i> NOW PLAYING</span>' : isNext ? `<span class="pd-ep-next-b">${prespoolSent ? '⚡ UP NEXT · READY' : 'UP NEXT'}</span>` : isDone ? '<span class="pd-ep-done-b">✓ WATCHED</span>' : ''}
             ${durMin ? `<span class="pd-ep-dur">${esc(durMin)}</span>` : ''}
-            ${pct > 0 ? `<div class="pd-ep-bar"><i style="width:${pct}%"></i></div>` : ''}
+            ${pct > 0 ? `<div class="pd-ep-prog"><i style="width:${pct}%"></i></div>` : ''}
           </div>
           <div class="pd-ep-meta">
             <div class="pd-ep-t">
@@ -5176,11 +5208,16 @@ const Player = (() => {
     const asRecap = localGet('autoSkipRecap', '1') === '1';
     const asEnd = localGet('autoSkipCredits', '1') === '1';
 
+    const skipSrcLabel = ({
+      chapters: 'MKV Chapters', introdb: 'IntroDB', theintrodb: 'TheIntroDB',
+      aniskip: 'AniSkip', audio: 'Audio Match', mixed: 'Multi-Source',
+    })[String(probe?.skipSource || '').toLowerCase()] || (rawCh.length ? 'MKV Chapters' : (probe?.skipSource || ''));
+
     body.innerHTML = `<div class="pd-two-col">
       <div class="pd-card">
         <div class="pd-card-hd">
           <h4>${rawCh.length ? `Chapters (${rawCh.length})` : 'Timeline & Segments'}</h4>
-          ${probe?.skipSource ? `<span class="pill">${esc(probe.skipSource)}</span>` : ''}
+          ${skipSrcLabel ? `<span class="pill">${esc(skipSrcLabel)}</span>` : ''}
         </div>
         ${isSeries ? `<div class="pd-autoskip-row">
           <span class="muted">Auto-Skip:</span>
@@ -5247,6 +5284,7 @@ const Player = (() => {
     $$('[data-bm-del]', body).forEach((btn) => (btn.onclick = (ev) => {
       ev.stopPropagation();
       saveBookmarks(getBookmarks().filter((x) => x.id !== btn.dataset.bmDel));
+      syncChaptersBadge();
       renderDockChapters(body);
     }));
     $('#pdLoopA', body).onclick = () => { abLoop.a = pos(); if (abLoop.b !== null && abLoop.b <= abLoop.a + 1) abLoop.b = null; renderSeekMarkers(); renderDockChapters(body); toast(`Loop start A set at ${fmtTime(abLoop.a)}`); };
@@ -5274,23 +5312,17 @@ const Player = (() => {
     const adMs = +localGet('ad.' + sk(), 0) || 0;
     const nightOn = localGet('night', '0') === '1';
 
+    const curResTag = (() => {
+      const h = video?.videoHeight || probe?.pic?.h || 0;
+      if (h >= 2000) return '4K';
+      if (h >= 1000) return '1080p';
+      if (h >= 700) return '720p';
+      if (h > 0) return 'SD';
+      return 'HD';
+    })();
+
     body.innerHTML = `<div class="pd-two-col">
       <div class="pd-col-stack">
-        <div class="pd-card">
-          <div class="pd-card-hd">
-            <h4>Source &amp; Video Quality (${versions.length})</h4>
-            ${is4kLocked() ? '<span class="pd-lock-pill">🔒 4K Locked (No auto-1080p)</span>' : ''}
-          </div>
-          <div class="pd-ver-list">${versions.map(({ idx, a }) => {
-            const active = a.id === curId;
-            const is4k = is4kVariant(a);
-            return `<button type="button" class="pd-ver ${active ? 'on' : ''}" data-pdver="${idx}">
-              <div class="pd-ver-top"><b>${esc(a.label || 'Original')}</b>${is4k ? '<span class="pill uhd">4K</span>' : '<span class="pill">HD</span>'}${active ? '<span class="pd-active-tag">ACTIVE</span>' : ''}</div>
-              ${a.cat ? `<small>${esc(a.cat)}</small>` : ''}
-            </button>`;
-          }).join('')}</div>
-        </div>
-
         <div class="pd-card">
           <div class="pd-card-hd"><h4>Audio Track &amp; Sync</h4><span class="muted">Delay: ${adMs > 0 ? '+' : ''}${(adMs / 1000).toFixed(1)}s</span></div>
           ${auds.length ? `<div class="pd-pill-wrap">${auds.map((t, i) => `<button type="button" class="chip sm ${i === audio ? 'on' : ''}" data-pdaud="${i}">${esc((t.lang || 'Track ' + (i + 1)).toUpperCase())}${t.ch >= 6 ? ' · 5.1' : ''}${t.title ? ` (${esc(t.title.slice(0, 18))})` : ''}</button>`).join('')}</div>` : '<div class="muted">Default audio stream</div>'}
@@ -5325,13 +5357,6 @@ const Player = (() => {
             </div>
           </div>
         </div>
-      </div>
-
-      <div class="pd-col-stack">
-        <div class="pd-card">
-          <div class="pd-card-hd"><h4>Live Gigabit Buffer &amp; Stream Health</h4><button type="button" class="btn btn-ghost btn-sm" id="pdStatsToggle">Overlay (I)</button></div>
-          <div id="pdLiveStats"><div class="muted">Reading telemetry…</div></div>
-        </div>
 
         <div class="pd-card">
           <div class="pd-card-hd"><h4>Playback, Picture &amp; Controls</h4></div>
@@ -5348,6 +5373,29 @@ const Player = (() => {
             <button type="button" class="btn btn-ghost btn-sm" id="pdCast">${I.cast}<span>Cast to TV</span></button>
             <button type="button" class="btn btn-ghost btn-sm" id="pdPip">${I.pip}<span>Picture-in-Picture</span></button>
           </div>
+        </div>
+      </div>
+
+      <div class="pd-col-stack">
+        <div class="pd-card">
+          <div class="pd-card-hd"><h4>Live Gigabit Buffer &amp; Stream Health</h4><button type="button" class="btn btn-ghost btn-sm" id="pdStatsToggle">Overlay (I)</button></div>
+          <div id="pdLiveStats"><div class="muted">Reading telemetry…</div></div>
+        </div>
+
+        <div class="pd-card">
+          <div class="pd-card-hd">
+            <h4>Source &amp; Video Quality (${versions.length})</h4>
+            ${is4kLocked() ? '<span class="pd-lock-pill">🔒 4K Locked (No auto-1080p)</span>' : ''}
+          </div>
+          <div class="pd-ver-list">${versions.map(({ idx, a }) => {
+            const active = a.id === curId;
+            const is4k = is4kVariant(a);
+            const tag = is4k ? '4K' : (active ? curResTag : 'HD');
+            return `<button type="button" class="pd-ver ${active ? 'on' : ''}" data-pdver="${idx}">
+              <div class="pd-ver-top"><b>${esc(a.label || 'Original')}</b><span class="pill ${is4k ? 'uhd' : ''}">${esc(tag)}</span>${active ? '<span class="pd-active-tag">ACTIVE</span>' : ''}</div>
+              ${a.cat ? `<small>${esc(a.cat)}</small>` : ''}
+            </button>`;
+          }).join('')}</div>
         </div>
       </div>
     </div>`;
@@ -5422,7 +5470,7 @@ const Player = (() => {
         ${curEp ? `<div class="pd-card pd-ep-spot">
           <div class="pd-card-hd"><h4>Now Watching · S${curEp.season ?? o.season}:E${curEp.n ?? o.epn}</h4><small class="muted">${[curEp.aired ? curEp.aired.slice(0, 10) : '', curEp.duration ? runtime(Math.round(curEp.duration / 60)) : ''].filter(Boolean).join(' · ')}</small></div>
           <div class="pd-spot-in">
-            ${curEp.still ? `<img class="pd-spot-img" src="${esc(curEp.still)}" alt="">` : ''}
+            ${curEp.still || d.backdrop ? `<div class="pd-spot-th"><img src="${esc(curEp.still || d.backdrop)}" alt="" onerror="this.remove()"></div>` : ''}
             <div>
               <div class="pd-spot-t">${esc(curEp.title || o.sub)}</div>
               <p class="pd-spot-p">${esc(curEp.plot || 'No synopsis available for this episode.')}</p>
@@ -5462,14 +5510,16 @@ const Player = (() => {
 
       <div class="pd-card">
         <div class="pd-card-hd"><h4>Cast X-Ray</h4><span class="muted">Click any actor to explore their library</span></div>
-        ${d.castIds?.length ? `<div class="pd-cast-pills">${d.castIds.slice(0, 14).map((c) =>
-          `<button type="button" class="pd-cast-pill ${dockCastActor?.id === c.id ? 'on' : ''}" data-pdcast="${c.id}" data-pdcast-name="${esc(c.name)}">${c.photo ? `<img src="${esc(c.photo)}" alt="" loading="lazy" onerror="this.remove()">` : ''}<span><b>${esc(c.name)}</b>${c.role ? `<small>${esc(c.role)}</small>` : ''}</span></button>`
-        ).join('')}</div>`
+        ${d.castIds?.length ? `<div class="pd-cast-pills">${d.castIds.slice(0, 14).map((c) => {
+          const ini = (c.name || '?').split(/\s+/).slice(0, 2).map((w) => w[0] || '').join('').toUpperCase();
+          return `<button type="button" class="pd-cast-pill ${dockCastActor?.id === c.id ? 'on' : ''}" data-pdcast="${c.id}" data-pdcast-name="${esc(c.name)}"><div class="pd-cast-av"><span class="pd-cast-init">${esc(ini)}</span>${c.photo ? `<img class="pd-fade" src="${esc(c.photo)}" alt="" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}</div><span><b>${esc(c.name)}</b>${c.role ? `<small>${esc(c.role)}</small>` : ''}</span></button>`;
+        }).join('')}</div>`
         : d.cast?.length ? `<div class="muted">${esc(d.cast.join(', '))}</div>`
         : '<div class="muted">No cast metadata available.</div>'}
         <div id="pdCastPanel"></div>
       </div>
     </div>`;
+    wireFadeImgs(body);
 
     if ($('#pdList', body)) $('#pdList', body).onclick = async (ev) => {
       d.inList = !d.inList; await post('/api/list', { key: listKey, on: d.inList, item: cardObj }).catch(() => {});
@@ -5507,18 +5557,20 @@ const Player = (() => {
       if (!pdata) { panel.innerHTML = '<div class="pd-actor-box"><div class="muted">Could not load filmography.</div></div>'; return; }
       dockCastActor = { id: pid, name: pdata.name || name, data: pdata };
       const titles = [...(pdata.movies || []), ...(pdata.series || [])].slice(0, 12);
+      const actIni = (pdata.name || name || '?').split(/\s+/).slice(0, 2).map((w) => w[0] || '').join('').toUpperCase();
       panel.innerHTML = `<div class="pd-actor-box">
         <div class="pd-actor-hd">
-          ${pdata.photo ? `<img src="${esc(pdata.photo)}" alt="">` : ''}
+          <div class="pd-cast-av pd-actor-av"><span class="pd-cast-init">${esc(actIni)}</span>${pdata.photo ? `<img class="pd-fade" src="${esc(pdata.photo)}" alt="" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}</div>
           <div><b>${esc(pdata.name || name)}</b>${pdata.bio ? `<p>${esc(pdata.bio.slice(0, 260))}${pdata.bio.length > 260 ? '…' : ''}</p>` : ''}</div>
           <button type="button" class="pbtn" id="pdActClose" title="Close">${I.close}</button>
         </div>
         ${titles.length ? `<div class="pd-actor-lbl">In Your Library (${titles.length})</div>
           <div class="pd-mini-grid">${titles.map((t) => `<button type="button" class="pd-mini-card" data-pdjump-k="${t.k}" data-pdjump-id="${t.id}">
-            ${t.poster ? `<img src="${esc(t.poster)}" alt="" loading="lazy">` : '<div class="pd-ph"></div>'}
+            ${t.poster ? `<img src="${esc(t.poster)}" alt="" onerror="this.remove()">` : '<div class="pd-ph"></div>'}
             <span><b>${esc(t.title)}</b><small>${[t.year, t.uhd ? '4K' : ''].filter(Boolean).join(' · ')}</small></span>
           </button>`).join('')}</div>` : '<div class="muted" style="margin-top:8px">No other titles in your library.</div>'}
       </div>`;
+      wireFadeImgs(panel);
       $('#pdActClose', panel).onclick = () => { dockCastActor = null; panel.innerHTML = ''; $$('[data-pdcast]', body).forEach((x) => x.classList.remove('on')); };
       $$('[data-pdjump-id]', panel).forEach((b) => (b.onclick = () => {
         dockTab = 'more';
@@ -5553,7 +5605,7 @@ const Player = (() => {
     const nu = d.nextUp;
     const playTxt = isS && nu ? `Play S${nu.season}:E${nu.n} (Stay Fullscreen)` : (d.resume > 30 ? `Resume ${fmtTime(d.resume)} (Stay Fullscreen)` : 'Play Now (Stay Fullscreen)');
     host.innerHTML = `<div class="pd-preview">
-      ${d.backdrop || d.poster ? `<img class="pd-prev-img" src="${esc(d.backdrop || d.poster)}" alt="">` : ''}
+      ${d.backdrop || d.poster ? `<div class="pd-prev-th ${!d.backdrop && d.poster ? 'is-poster' : ''}"><img src="${esc(d.backdrop || d.poster)}" alt="" onerror="this.remove()"></div>` : ''}
       <div class="pd-prev-info">
         <div class="pd-prev-top"><b>${esc(d.title)}</b>${d.year ? `<span>${d.year}</span>` : ''}${d.rating ? `<span class="star">★ ${(+d.rating).toFixed(1)}</span>` : ''}${d.uhd ? '<span class="pill uhd">4K</span>' : ''}</div>
         <p>${esc((d.overview || '').slice(0, 220))}${(d.overview || '').length > 220 ? '…' : ''}</p>
@@ -5584,6 +5636,58 @@ const Player = (() => {
 
   async function renderDockMore(body) {
     const me = o;
+    const drawContent = (d, cw, cwPending) => {
+      if (o !== me || dockTab !== 'more') return;
+      const sim = (d?.similar || []).slice(0, 12);
+      const otherCw = (cw || []).filter((x) => !(x.id === o.id || (o.sid && x.sid === o.sid) || (o.item?.id && x.id === o.item.id))).slice(0, 10);
+
+      body.innerHTML = `<div id="pdPreviewHost"></div>
+        ${sim.length ? `<section class="pd-sec">
+          <div class="pd-sec-hd"><h4>More Like ${esc(o.title)}</h4><span class="muted">Click any title to preview &amp; play without leaving fullscreen</span></div>
+          <div class="pd-more-grid">${sim.map((it) => `<button type="button" class="pd-poster" data-pdsim-k="${esc(it.k)}" data-pdsim-id="${it.id}">
+            <div class="pd-poster-img"><span class="pd-still-ph">${esc((it.title || '').slice(0, 18))}</span>${it.poster ? `<img class="pd-fade" src="${esc(it.poster)}" alt="" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}${it.uhd ? '<span class="badge4k">4K</span>' : ''}${it.rating ? `<span class="pd-pr">★ ${(+it.rating).toFixed(1)}</span>` : ''}</div>
+            <b>${esc(it.title)}</b><small>${esc(it.year || '')}</small>
+          </button>`).join('')}</div>
+        </section>` : ''}
+        <div id="pdCwHost">${otherCw.length ? `<section class="pd-sec">
+          <div class="pd-sec-hd"><h4>Jump to Continue Watching</h4><span class="muted">Switch seamlessly in fullscreen</span></div>
+          <div class="pd-cw-grid">${otherCw.map((it, idx) => {
+            const isPortrait = !it.backdrop && !!it.poster;
+            const img = it.backdrop || it.poster || '';
+            return `<button type="button" class="pd-cw-card" data-pdcw="${idx}">
+              <div class="pd-cw-th ${isPortrait ? 'is-poster' : ''}">
+                <span class="pd-still-ph">${esc((it.title || '').slice(0, 22))}</span>
+                ${img ? `<img class="pd-fade" src="${esc(img)}" alt="" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}
+                <span class="pd-cw-play">${I.play}</span>
+                ${it.progress ? `<div class="pd-ep-prog"><i style="width:${Math.round(it.progress * 100)}%"></i></div>` : ''}
+              </div>
+              <div class="pd-cw-meta"><b>${esc(it.title)}</b><small>${esc(it.sub || (it.resume ? `Resume ${fmtTime(it.resume)}` : ''))}</small></div>
+            </button>`;
+          }).join('')}</div>
+        </section>` : (cwPending ? '' : (!sim.length ? '<div class="pd-empty">No recommendations available yet.</div>' : ''))}</div>`;
+
+      wireFadeImgs(body);
+      renderDockPreviewBox();
+      $$('[data-pdsim-id]', body).forEach((b) => (b.onclick = () => openDockPreview({ k: b.dataset.pdsimK, id: +b.dataset.pdsimId })));
+      $$('[data-pdcw]', body).forEach((b) => (b.onclick = () => {
+        const it = otherCw[+b.dataset.pdcw]; if (!it) return;
+        el.scrollTop = 0;
+        resumeItem(it);
+      }));
+    };
+
+    const cachedDetail = dockDetail || o.detail;
+    if (cachedDetail) {
+      drawContent(cachedDetail, dockCwItems || [], !dockCwItems);
+      if (!dockCwItems) {
+        const cw = await api('/api/continue').then((r) => r?.items || []).catch(() => []);
+        if (o !== me || dockTab !== 'more') return;
+        dockCwItems = cw;
+        drawContent(cachedDetail, dockCwItems, false);
+      }
+      return;
+    }
+
     body.innerHTML = '<div id="pdPreviewHost"></div><div class="pd-loading"><div class="spinner" style="position:static;margin:0 auto 12px"></div>Loading recommendations…</div>';
     renderDockPreviewBox();
     const [d, cw] = await Promise.all([
@@ -5592,32 +5696,7 @@ const Player = (() => {
     ]);
     if (o !== me || dockTab !== 'more') return;
     dockCwItems = cw;
-    const sim = (d?.similar || []).slice(0, 12);
-    const otherCw = (cw || []).filter((x) => !(x.id === o.id || (o.sid && x.sid === o.sid) || (o.item?.id && x.id === o.item.id))).slice(0, 10);
-
-    body.innerHTML = `<div id="pdPreviewHost"></div>
-      ${sim.length ? `<div class="pd-card" style="margin-bottom:18px">
-        <div class="pd-card-hd"><h4>More Like ${esc(o.title)}</h4><span class="muted">Click any title to preview &amp; play without leaving fullscreen</span></div>
-        <div class="pd-more-grid">${sim.map((it) => `<button type="button" class="pd-poster" data-pdsim-k="${esc(it.k)}" data-pdsim-id="${it.id}">
-          <div class="pd-poster-img">${it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy">` : ''}${it.uhd ? '<span class="badge4k">4K</span>' : ''}${it.rating ? `<span class="pd-pr">★ ${(+it.rating).toFixed(1)}</span>` : ''}</div>
-          <b>${esc(it.title)}</b><small>${esc(it.year || '')}</small>
-        </button>`).join('')}</div>
-      </div>` : ''}
-      ${otherCw.length ? `<div class="pd-card">
-        <div class="pd-card-hd"><h4>Jump to Continue Watching</h4><span class="muted">Switch seamlessly in fullscreen</span></div>
-        <div class="pd-cw-grid">${otherCw.map((it, idx) => `<button type="button" class="pd-cw-card" data-pdcw="${idx}">
-          <div class="pd-cw-th">${it.backdrop || it.poster ? `<img src="${esc(it.backdrop || it.poster)}" alt="" loading="lazy">` : ''}${it.progress ? `<div class="pd-ep-bar"><i style="width:${Math.round(it.progress * 100)}%"></i></div>` : ''}</div>
-          <div class="pd-cw-meta"><b>${esc(it.title)}</b><small>${esc(it.sub || (it.resume ? `Resume ${fmtTime(it.resume)}` : ''))}</small></div>
-        </button>`).join('')}</div>
-      </div>` : (!sim.length ? '<div class="pd-empty">No recommendations available yet.</div>' : '')}`;
-
-    renderDockPreviewBox();
-    $$('[data-pdsim-id]', body).forEach((b) => (b.onclick = () => openDockPreview({ k: b.dataset.pdsimK, id: +b.dataset.pdsimId })));
-    $$('[data-pdcw]', body).forEach((b) => (b.onclick = () => {
-      const it = otherCw[+b.dataset.pdcw]; if (!it) return;
-      el.scrollTop = 0;
-      resumeItem(it);
-    }));
+    drawContent(d, cw, false);
   }
 
   async function open(opts) {
@@ -5659,7 +5738,7 @@ const Player = (() => {
           <span class="pmini-spacer"></span>
           <button type="button" class="pmini-btn pmini-back" id="pmExpand" title="Return to full video (Esc)">${I.chevUp}<span>Full Video</span></button>
           <button type="button" class="pmini-btn" id="pmHide" title="Hide corner preview">${I.close}</button>
-        </div>` : ''}
+        </div><div class="pmini-prog"><i id="pmProgFill"></i></div>` : ''}
       </div>
       <div class="spin-wrap"><div class="spinner"></div><div class="spin-lbl">Loading…</div></div>
       <div class="p-osd-center" aria-hidden="true"></div>
