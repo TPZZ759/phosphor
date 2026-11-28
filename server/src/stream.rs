@@ -513,6 +513,20 @@ impl Streamer {
             .min_by(|a, b| a.0.total_cmp(&b.0));
         let chapter_credits = cred_ch.map(|x| x.0);
         let chapter_credits_end = cred_ch.and_then(|(s, e)| (e > s + 5.0).then_some(e));
+        let chapters: Vec<Value> = raw_chapters
+            .iter()
+            .filter(|(s, e, _)| *e > *s + 0.5)
+            .take(64)
+            .enumerate()
+            .map(|(idx, (s, e, t))| {
+                let title = if t.trim().is_empty() {
+                    format!("Chapter {}", idx + 1)
+                } else {
+                    t.trim().to_string()
+                };
+                json!({ "s": (*s * 100.0).round() / 100.0, "e": (*e * 100.0).round() / 100.0, "title": title })
+            })
+            .collect();
         let pic = streams
             .iter()
             .find(|s| s["codec_type"] == "video")
@@ -525,6 +539,7 @@ impl Streamer {
             "audio": audio,
             "subs": pick_subs(&Value::Array(subs)),
             "skips": skips,
+            "chapters": chapters,
             "chapterCredits": chapter_credits,
             "chapterCreditsEnd": chapter_credits_end,
             "pic": pic,

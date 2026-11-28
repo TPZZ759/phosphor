@@ -152,6 +152,13 @@ const I = {
   eye: '<svg viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>',
   sound: '<svg viewBox="0 0 24 24"><path d="M4 9.5h4L13 5v14l-5-4.5H4z" fill="currentColor"/><path d="M16.5 8.5a5 5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   film: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 9.5v5l4-2.5z" fill="currentColor"/></svg>',
+  episodes: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 19h12a2 2 0 0 0 2-2V9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8.5 8.2v3.6l3-1.8z" fill="currentColor"/></svg>',
+  chevDown: '<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  chevUp: '<svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  bookmark: '<svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>',
+  timer: '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 9v4l2.5 2M9.5 3h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  shuffle: '<svg viewBox="0 0 24 24"><path d="M16 4h4v4M4 20L20 4M16 20h4v-4M14 14l6 6M4 4l6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  loop: '<svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
 // ---------------------------------------------------------------- components
@@ -2927,6 +2934,7 @@ function playMovie(d, id, resume) {
     label: v.label, cat: v.cat || '', catId: v.catId || '', subMarket: !!v.subMarket,
     uhd: !!v.uhd, dv: !!v.dv, hdr: !!v.hdr,
     alternates: (d.variants || []).filter((x) => x.id !== id),
+    detail: d,
   });
 }
 function playEpisode(d, flat, ep, resume, extra = {}) {
@@ -2941,6 +2949,7 @@ function playEpisode(d, flat, ep, resume, extra = {}) {
     item: { k: 'e', id: ep.id, sid: d.id, title: d.title, sub: `S${ep.season}:E${ep.n} · ${ep.title}`, backdrop: ep.still || d.backdrop, poster: d.poster },
     prev: prv ? { label: `S${prv.season}:E${prv.n} · ${prv.title}`, go: () => playEpisode(d, flat, prv, 0) } : null,
     next: nxt ? { id: nxt.id, ext: nxt.ext || '', sid: d.id, season: nxt.season, epn: nxt.n, rawN: nxt.rawN ?? nxt.n, label: `S${nxt.season}:E${nxt.n} · ${nxt.title}`, still: nxt.still, go: () => playEpisode(d, flat, nxt, nxt.progress < 0.94 ? nxt.resume : 0) } : null,
+    detail: d, flatEps: flat, epObj: ep,
   });
 }
 let LAST_LIVE = null;
@@ -3004,12 +3013,23 @@ const Player = (() => {
   let hudSeekDir = 0; let hudSeekAccum = 0; let hudSeekTimer = null;
   let osdTimer = null; let volOsdTimer = null; let clickTimer = null;
   let wheelAcc = 0; let wheelResetTimer = null; let lastPosStateAt = 0;
+  let wheelMode = localGet('wheelMode', 'dock'); // 'dock' (scroll Theater Panel on VOD; vol on .vol-wrap / Shift+Scroll) or 'vol'
   let wakeControls = () => {};
   let prespoolSent = false;
   let dvrRec = null; let dvrTimer = null;
   let aiSubBusy = false; let aiSubPoll = null;
   let castVolTimer = null;
+  // Fullscreen Theater Dock state (in-player Episodes, Chapters, Bookmarks, Stream, Cast X-Ray, More, Sleep Timer, A-B Loop)
+  let dockTab = 'episodes'; let dockSeason = null; let dockEpQuery = ''; let dockEpFilter = 'all';
+  let dockShowSubOnly = false; let dockHideSpoilers = localGet('dockHideSpoilers', '0') === '1';
+  let dockEpView = localGet('dockEpView', 'cards');
+  let dockDetail = null; let dockDetailLoading = false; let dockCwItems = null;
+  let dockPreview = null; let dockCastActor = null; let dockOpenedAt = 0; let dockStatsTimer = null; let dockScrollRaf = 0;
+  let abLoop = { a: null, b: null };
+  let sleepMode = null; let sleepEndAt = 0; let sleepInterval = null; let sleepBaseVol = null;
 
+  const stageHost = () => $('#pStage', el) || el;
+  const isDockOpen = () => !!(o && !o.live && el.scrollTop > 120);
   const focusPlayer = () => { if (!el.hidden) { try { el.focus({ preventScroll: true }); } catch {} } };
   const volIcon = (v, muted) => (muted || v <= 0.001 ? I.mute : v < 0.5 ? I.volLow : I.vol);
   function showOsd(text, iconHtml = '') {
@@ -3194,11 +3214,23 @@ const Player = (() => {
         <button type="button" data-as="autoSkipRecap" class="${asRecap ? 'on' : ''}">Recap</button>
         <button type="button" data-as="autoSkipCredits" class="${asEnd ? 'on' : ''}">${o?.isAnime ? 'Ending' : 'Credits'}</button>
       </div></div>` : ''}
+      ${!o?.live ? `<div class="pm-sec"><div class="pm-lbl">Mouse wheel <span>Shift+Scroll = Vol</span></div><div class="pm-pills">
+        <button type="button" data-wm="dock" class="${wheelMode !== 'vol' ? 'on' : ''}">Episodes / Panel</button>
+        <button type="button" data-wm="vol" class="${wheelMode === 'vol' ? 'on' : ''}">Volume</button>
+      </div></div>` : ''}
       <button type="button" class="pm-link" id="pmHelp"><span>Keyboard shortcuts</span><kbd>?</kbd></button>`;
-    el.appendChild(m);
+    stageHost().appendChild(m);
     $$('[data-spd]', m).forEach((b) => (b.onclick = () => { setSpeed(+b.dataset.spd, true); focusPlayer(); }));
     $$('[data-zm]', m).forEach((b) => (b.onclick = () => { setZoom(b.dataset.zm, true); focusPlayer(); }));
     $$('[data-ssz]', m).forEach((b) => (b.onclick = () => { setSubSize(b.dataset.ssz, true); focusPlayer(); }));
+    $$('[data-wm]', m).forEach((b) => (b.onclick = () => {
+      wheelMode = b.dataset.wm;
+      localSet('wheelMode', wheelMode);
+      $$('[data-wm]', m).forEach((x) => x.classList.toggle('on', x.dataset.wm === wheelMode));
+      showOsd(wheelMode === 'vol' ? 'Mouse wheel: Volume' : 'Mouse wheel: Scroll Episodes & Details');
+      if (isDockOpen() && dockTab === 'stream') renderDock();
+      focusPlayer();
+    }));
     $$('[data-as]', m).forEach((b) => (b.onclick = () => {
       const key = b.dataset.as;
       const next = localGet(key, '1') !== '1';
@@ -3238,7 +3270,8 @@ const Player = (() => {
         </div>
         <div class="ph-col">
           <div class="ph-sec">Sound, Subtitles &amp; View</div>
-          <div><kbd>Scroll</kbd> <kbd>↑</kbd>/<kbd>↓</kbd><span>Volume up / down</span></div>
+          <div><kbd>Scroll ↓</kbd> <kbd>E</kbd><span>Episodes, Chapters &amp; Cast panel</span></div>
+          <div><kbd>↑</kbd>/<kbd>↓</kbd> <kbd>Shift</kbd>+<kbd>Scroll</kbd><span>Volume up / down (or scroll on Vol bar)</span></div>
           <div><kbd>M</kbd><span>Mute / Unmute</span></div>
           <div><kbd>F</kbd> <kbd>Dbl-click</kbd><span>Fullscreen</span></div>
           <div><kbd>Shift</kbd>+<kbd>P</kbd><span>Picture-in-Picture</span></div>
@@ -3246,10 +3279,10 @@ const Player = (() => {
           <div><kbd>C</kbd> <kbd>A</kbd> <kbd>V</kbd><span>Subtitles · Audio · Clear Voice</span></div>
           <div><kbd>R</kbd><span>Replay 8s with subtitles</span></div>
           <div><kbd>G</kbd>/<kbd>H</kbd> <kbd>[</kbd>/<kbd>]</kbd><span>Sub delay · Audio sync</span></div>
-          <div><kbd>I</kbd> <kbd>P</kbd> <kbd>Esc</kbd><span>Stats · Pro player · Close</span></div>
+          <div><kbd>I</kbd> <kbd>P</kbd> <kbd>Esc</kbd><span>Stats · Pro player · Back / Close</span></div>
         </div>
       </div>`;
-    el.appendChild(h);
+    stageHost().appendChild(h);
     $('#phClose', h).onclick = () => { h.remove(); focusPlayer(); wakeControls(); };
     wakeControls();
   }
@@ -3282,6 +3315,11 @@ const Player = (() => {
       const endPos = (hasPostCredits && creditsEnd && creditsEnd > credits + 5 && creditsEnd < duration - 12) ? creditsEnd : duration;
       const b = Math.max(a, Math.min(100, (endPos / duration) * 100));
       parts.push(`<i class="seg credits" style="left:${a.toFixed(2)}%;width:${(b - a).toFixed(2)}%"></i>`);
+    }
+    if (abLoop.a !== null && abLoop.b !== null && abLoop.b > abLoop.a) {
+      const a = Math.max(0, Math.min(100, (abLoop.a / duration) * 100));
+      const b = Math.max(a, Math.min(100, (abLoop.b / duration) * 100));
+      parts.push(`<i class="seg abloop" style="left:${a.toFixed(2)}%;width:${Math.max(0.4, b - a).toFixed(2)}%"></i>`);
     }
     segs.innerHTML = parts.join('');
   }
@@ -4103,7 +4141,7 @@ const Player = (() => {
       b = document.createElement('div'); b.className = 'ai-sub-badge';
       b.innerHTML = '<span class="ai-sub-spin"></span><span class="ai-sub-txt"></span><button type="button" class="ai-sub-x" title="Hide status" aria-label="Hide">×</button>';
       $('.ai-sub-x', b).onclick = () => b.remove();
-      el.appendChild(b);
+      stageHost().appendChild(b);
     }
     const t = $('.ai-sub-txt', b);
     if (t) t.textContent = text;
@@ -4169,7 +4207,7 @@ const Player = (() => {
     const old = $('.extsub-menu', el); if (old) return old.remove();
     const m = document.createElement('div'); m.className = 'cast-menu extsub-menu';
     m.innerHTML = '<b>Online English subtitles</b><div class="muted">Searching OpenSubtitles…</div>';
-    el.appendChild(m);
+    stageHost().appendChild(m);
     const pq = new URLSearchParams({
       mt: o.kind === 'series' ? 'tv' : 'movie',
       tmdb: o.tmdb || '', imdb: o.imdb || '', title: o.title || '',
@@ -4305,7 +4343,7 @@ const Player = (() => {
     const old = $('.stats', el);
     if (old && force !== true) { old.remove(); clearInterval(statsTimer); localSet('stats', '0'); return; }
     if (old) return;
-    const box = document.createElement('div'); box.className = 'stats'; el.appendChild(box); localSet('stats', '1');
+    const box = document.createElement('div'); box.className = 'stats'; stageHost().appendChild(box); localSet('stats', '1');
     let disp = null; let dispAt = 0;
     let rate = 0; const hist = [];
     const draw = async () => {
@@ -4532,7 +4570,7 @@ const Player = (() => {
       m.innerHTML = `<b>Record ${esc(o.title)}</b>
         <button type="button" id="dvrNow"><span>● Record from now<small>Start live DVR capture immediately</small></span></button>
         <button type="button" id="dvrRetro"><span>⏪ Include last ${fmtTime(buf)}<small>Save retroactive live buffer + keep recording</small></span></button>`;
-      el.appendChild(m);
+      stageHost().appendChild(m);
       $('#dvrNow', m).onclick = () => { m.remove(); startDvr(0); focusPlayer(); };
       $('#dvrRetro', m).onclick = () => { m.remove(); startDvr(buf); focusPlayer(); };
       wakeControls();
@@ -4543,6 +4581,1043 @@ const Player = (() => {
       return;
     }
     startDvr(0);
+  }
+
+  // ---- Sleep Timer, Scene Bookmarks & Fullscreen Theater Dock (scroll-down in-player panel)
+  function clearSleepTimer(restoreVol = false) {
+    clearInterval(sleepInterval); sleepInterval = null;
+    if (restoreVol && sleepBaseVol !== null && video) {
+      try { video.volume = sleepBaseVol; } catch {}
+    }
+    sleepMode = null; sleepEndAt = 0; sleepBaseVol = null;
+    syncDockLiveBar();
+  }
+  function sleepLabel() {
+    if (sleepMode === 'ep') return 'End of ep';
+    if (sleepMode === 'time' && sleepEndAt > 0) {
+      const rem = Math.max(0, Math.ceil((sleepEndAt - Date.now()) / 1000));
+      return rem >= 60 ? `${Math.ceil(rem / 60)}m` : `${rem}s`;
+    }
+    return 'Off';
+  }
+  function setSleepTimer(val) {
+    clearSleepTimer(true);
+    if (!val || val === 'off') {
+      showOsd('Sleep timer: Off');
+      if (isDockOpen()) renderDockHeaderOnly();
+      return;
+    }
+    if (val === 'ep') {
+      sleepMode = 'ep';
+      showOsd('Sleep timer: Stop after this episode');
+      if (isDockOpen()) renderDockHeaderOnly();
+      return;
+    }
+    const mins = +val;
+    if (!mins || mins <= 0) return;
+    sleepMode = 'time';
+    sleepEndAt = Date.now() + mins * 60000;
+    sleepBaseVol = video ? video.volume : Math.max(0, Math.min(1, +localGet('vol', 1)));
+    showOsd(`Sleep timer: ${mins} min`);
+    sleepInterval = setInterval(() => {
+      if (!o || sleepMode !== 'time') return clearSleepTimer(false);
+      const remSec = (sleepEndAt - Date.now()) / 1000;
+      if (remSec <= 0) {
+        const restore = sleepBaseVol;
+        clearSleepTimer(false);
+        if (video && !video.paused) video.pause();
+        if (casting && casting.state === 'PLAYING') togglePlay(false);
+        if (video && restore !== null) { try { video.volume = restore; } catch {} syncVolUi(); }
+        showOsd('Sleep timer ended · Paused');
+        toast('⏱ Sleep timer finished — playback paused');
+        if (isDockOpen()) renderDockHeaderOnly();
+        return;
+      }
+      // Gentle 10-second fade-out before pausing
+      if (remSec <= 10 && video && !video.paused && !video.muted && sleepBaseVol !== null) {
+        try { video.volume = Math.max(0.02, sleepBaseVol * (remSec / 10)); } catch {}
+      }
+      syncDockLiveBar();
+    }, 1000);
+    if (isDockOpen()) renderDockHeaderOnly();
+  }
+
+  const bmKey = () => `bm.${o?.progressKey || `${o?.kind}:${o?.id}`}`;
+  function getBookmarks() {
+    if (!o || o.live) return [];
+    try { const a = JSON.parse(localGet(bmKey(), '[]')); return Array.isArray(a) ? a : []; } catch { return []; }
+  }
+  function saveBookmarks(list) {
+    if (!o || o.live) return;
+    try { localSet(bmKey(), JSON.stringify(list.slice(0, 20))); } catch {}
+  }
+  function captureFrameThumb() {
+    try {
+      if (!video || !video.videoWidth || !video.videoHeight) return '';
+      const c = document.createElement('canvas'); c.width = 160; c.height = 90;
+      c.getContext('2d').drawImage(video, 0, 0, 160, 90);
+      return c.toDataURL('image/jpeg', 0.72);
+    } catch { return ''; }
+  }
+  function addBookmark(customLabel = '') {
+    if (!o || o.live) return;
+    const t = Math.max(0, Math.round(pos()));
+    const list = getBookmarks().filter((x) => Math.abs(x.t - t) > 2);
+    list.push({
+      id: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      t, label: (customLabel || '').trim() || `Scene at ${fmtTime(t)}`,
+      thumb: captureFrameThumb(), created: Date.now(),
+    });
+    list.sort((a, b) => a.t - b.t);
+    saveBookmarks(list);
+    showOsd(`Bookmarked ${fmtTime(t)}`);
+    toast(`🔖 Saved bookmark at ${fmtTime(t)}`);
+    if (isDockOpen() && dockTab === 'chapters') renderDockBody();
+  }
+
+  function updateCurrentEpProgress() {
+    if (!o || o.kind !== 'series' || !duration) return;
+    const p = pos(); if (!Number.isFinite(p) || p < 5) return;
+    const frac = Math.max(0, Math.min(1, p / duration));
+    const list = o.flatEps || dockDetail?.seasons?.flatMap((s) => s.episodes) || [];
+    const curEp = list.find((x) => x.id === o.id || (x.season === o.season && x.n === o.epn)) || o.epObj;
+    if (curEp) { curEp.resume = p; curEp.progress = frac; }
+  }
+
+  async function ensureDockDetail() {
+    if (!o || o.live) return null;
+    if (dockDetail) return dockDetail;
+    if (o.detail) { dockDetail = o.detail; return dockDetail; }
+    if (dockDetailLoading) return null;
+    dockDetailLoading = true;
+    const me = o;
+    try {
+      const url = o.kind === 'series' && o.sid ? `/api/series/${o.sid}` : (o.kind === 'movie' && o.item?.id ? `/api/movie/${o.item.id}` : null);
+      if (url) {
+        const d = await api(url).catch(() => null);
+        if (o === me && d) {
+          dockDetail = d;
+          if (o.kind === 'series' && d.seasons && !o.flatEps) {
+            o.flatEps = d.seasons.flatMap((s) => s.episodes.map((e) => ({ ...e, season: s.n })));
+          }
+        }
+      }
+    } finally {
+      dockDetailLoading = false;
+    }
+    return dockDetail;
+  }
+
+  function openDock(tab) {
+    if (!o || o.live) return;
+    if (tab) dockTab = tab;
+    else if (!dockTab || (dockTab === 'episodes' && o.kind !== 'series')) {
+      dockTab = o.kind === 'series' ? 'episodes' : 'chapters';
+    }
+    dockOpenedAt = performance.now();
+    closePopovers();
+    renderDock();
+    const stageH = $('#pStage', el)?.offsetHeight || el.clientHeight || window.innerHeight;
+    el.scrollTo({ top: stageH, behavior: 'smooth' });
+    wakeControls();
+  }
+  function closeDock() {
+    if (!o || o.live) return;
+    el.classList.remove('mini-hidden');
+    clearInterval(dockStatsTimer); dockStatsTimer = null;
+    el.scrollTo({ top: 0, behavior: 'smooth' });
+    focusPlayer();
+    wakeControls();
+  }
+  function toggleDock(tab) {
+    if (!o || o.live) return;
+    if (isDockOpen() && (!tab || tab === dockTab)) closeDock();
+    else openDock(tab);
+  }
+
+  function syncDockScrollState() {
+    if (!o || o.live) return;
+    const wasOpen = el.classList.contains('dock-open');
+    const nowOpen = el.scrollTop > 120;
+    if (nowOpen !== wasOpen) {
+      el.classList.toggle('dock-open', nowOpen);
+      if (nowOpen) {
+        dockOpenedAt = performance.now();
+        el.classList.remove('idle');
+        clearTimeout(idleTimer);
+        if (!$('#pDock .pd-head', el)) renderDock();
+        else syncDockLiveBar();
+        if (dockTab === 'stream') startDockStatsPoll();
+      } else {
+        el.classList.remove('mini-hidden');
+        clearInterval(dockStatsTimer); dockStatsTimer = null;
+        wakeControls();
+      }
+    }
+  }
+
+  function syncDockLiveBar() {
+    if (!o || o.live) return;
+    const p = pos();
+    const paused = video ? video.paused : (casting ? casting.state !== 'PLAYING' : false);
+    const muted = casting ? !!casting.muted : !!(video?.muted || (video?.volume ?? 1) <= 0.001);
+    const pmPlay = $('#pmPlay', el); if (pmPlay) pmPlay.innerHTML = paused ? I.play : I.pause;
+    const pmMute = $('#pmMute', el); if (pmMute) pmMute.innerHTML = volIcon(casting ? (casting.vol ?? 1) : (video?.volume ?? 1), muted);
+    if (!el.classList.contains('dock-open')) return;
+    const pdPlay = $('#pdPlay', el); if (pdPlay) pdPlay.innerHTML = paused ? I.play : I.pause;
+    const pdTime = $('#pdTime', el);
+    if (pdTime) pdTime.textContent = o.spoilerFree ? '' : (duration ? `${fmtTime(p)} / ${fmtTime(duration)}` : fmtTime(p));
+    const pdFill = $('#pdProgFill', el);
+    if (pdFill && duration) pdFill.style.width = `${Math.min(100, Math.max(0, (p / duration) * 100))}%`;
+    const pdSleepLbl = $('#pdSleepLbl', el);
+    if (pdSleepLbl) {
+      const sl = sleepLabel();
+      pdSleepLbl.textContent = sl === 'Off' ? 'Sleep' : sl;
+      $('#pdSleep', el)?.classList.toggle('on', sl !== 'Off');
+    }
+    const pdCurBar = $('.pd-ep.now .pd-ep-bar i', el);
+    if (pdCurBar && duration) pdCurBar.style.width = `${Math.min(100, Math.round((p / duration) * 100))}%`;
+    const pdBmBtn = $('#pdBmNowTime', el);
+    if (pdBmBtn) pdBmBtn.textContent = fmtTime(p);
+  }
+
+  function startDockStatsPoll() {
+    clearInterval(dockStatsTimer); dockStatsTimer = null;
+    if (!o || o.live || dockTab !== 'stream' || !el.classList.contains('dock-open')) return;
+    const draw = async () => {
+      const box = $('#pdLiveStats', el);
+      if (!box || !o || dockTab !== 'stream' || !el.classList.contains('dock-open')) { clearInterval(dockStatsTimer); dockStatsTimer = null; return; }
+      const st = await api('/api/streamstats').catch(() => null);
+      if (!box.isConnected || !o) return;
+      const pic = probe?.pic || {};
+      const vw = video?.videoWidth || pic.w || 0; const vh = video?.videoHeight || pic.h || 0;
+      const q = video?.getVideoPlaybackQuality?.() || {};
+      const mseAhead = videoBufAhead();
+      const msePct = Math.min(100, Math.round((mseAhead / Math.max(30, mseMaxAhead)) * 100));
+      const sp = st?.spool;
+      const spPct = sp ? (sp.eof ? 100 : (sp.capMB > 0 ? Math.min(100, Math.round((sp.aheadMB / sp.capMB) * 100)) : 0)) : 0;
+      const spLabel = sp
+        ? (sp.eof ? `100% cached in PC RAM (${sp.memMB} MB)` : `${sp.aheadSecs >= 0 ? fmtTime(sp.aheadSecs) : `${sp.aheadMB} MB`} ahead · ${sp.memMB} MB in RAM${sp.connected ? ' · Gigabit downloading' : ' · Idle'}`)
+        : 'Direct stream';
+      box.innerHTML = `<div class="pd-tel-grid">
+        <div class="pd-tel-stat"><span>Picture</span><b>${vw ? `${vw}×${vh}` : '…'} ${esc((pic.codec || probe?.video || '').toUpperCase())}${pic.bits > 8 ? ` ${pic.bits}-bit` : ''}</b></div>
+        <div class="pd-tel-stat"><span>Range &amp; FPS</span><b>${esc(pic.hdr === 'DV' ? 'Dolby Vision' : pic.hdr || 'SDR')} · ${pic.fps || '…'} fps</b></div>
+        <div class="pd-tel-stat"><span>Bitrate</span><b>${pic.kbps ? `${(pic.kbps / 1000).toFixed(1)} Mb/s` : '…'} · ${cur().tx ? 'Transcode' : 'Direct Copy'}</b></div>
+        <div class="pd-tel-stat"><span>Dropped Frames</span><b>${q.totalVideoFrames ? `${q.droppedVideoFrames} / ${q.totalVideoFrames}` : '0'}</b></div>
+      </div>
+      <div class="pd-meter">
+        <div class="pd-meter-hd"><span>Instant Browser MSE Buffer</span><b>${mseAhead.toFixed(1)}s ready (0ms clicks)</b></div>
+        <div class="pd-meter-bar"><i style="width:${msePct}%"></i></div>
+      </div>
+      <div class="pd-meter">
+        <div class="pd-meter-hd"><span>PC RAM Gigabit Spool</span><b>${esc(spLabel)}${sp?.reconnects ? ` · ${sp.reconnects} rec` : ''}</b></div>
+        <div class="pd-meter-bar spool"><i style="width:${spPct}%"></i></div>
+      </div>`;
+    };
+    draw();
+    dockStatsTimer = setInterval(draw, 2000);
+  }
+
+  function renderDockHeaderOnly() {
+    const sl = sleepLabel();
+    const lbl = $('#pdSleepLbl', el);
+    if (lbl) lbl.textContent = sl === 'Off' ? 'Sleep' : sl;
+    $('#pdSleep', el)?.classList.toggle('on', sl !== 'Off');
+    const sm = $('#pdShowMini', el);
+    if (sm) sm.hidden = !el.classList.contains('mini-hidden');
+  }
+
+  async function renderDock() {
+    const dock = $('#pDock', el);
+    if (!dock || !o || o.live) return;
+    const isSeries = o.kind === 'series';
+    if (!isSeries && dockTab === 'episodes') dockTab = 'chapters';
+    if (isSeries && dockSeason === null) dockSeason = o.season ?? dockDetail?.seasons?.[0]?.n ?? 1;
+    const ql = qLabel(probe?.pic, probe?.audio);
+    const sl = sleepLabel();
+    const autoOn = localGet('autoplay', '1') === '1';
+    const paused = video ? video.paused : false;
+    const p = pos();
+    const pct = duration ? Math.min(100, Math.max(0, (p / duration) * 100)) : 0;
+    const epsCount = isSeries ? (o.flatEps?.length || dockDetail?.seasons?.reduce((n, s) => n + s.episodes.length, 0) || 0) : 0;
+    const bmCount = getBookmarks().length;
+    const chapCount = (probe?.chapters?.length || 0) + SKIPS.length;
+
+    const tabs = [
+      ...(isSeries ? [['episodes', 'Episodes', epsCount || '']] : []),
+      ['chapters', 'Chapters & Scenes', (chapCount + bmCount) || ''],
+      ['stream', 'Stream & Audio', is4kLocked() ? '4K' : ''],
+      ['info', 'Details & Cast', ''],
+      ['more', 'More Like This', ''],
+    ];
+
+    dock.innerHTML = `<div class="pd-head" id="pdHead">
+      <div class="pd-head-top">
+        <button type="button" class="btn btn-primary btn-sm pd-back-btn" id="pdBackVid" title="Return to full-bleed video (Esc)">${I.chevUp}<span>Back to Video</span></button>
+        <div class="pd-now">
+          <div class="pd-now-t">${esc(o.title)}${ql ? ` <span class="qbadge">${esc(ql)}</span>` : ''}${is4kLocked() ? ' <span class="pd-lock-pill" title="Auto-downgrade to 1080p is disabled">🔒 4K</span>' : ''}</div>
+          <div class="pd-now-s">${esc(o.sub || '')} <span class="pd-time" id="pdTime">${o.spoilerFree ? '' : (duration ? `${fmtTime(p)} / ${fmtTime(duration)}` : fmtTime(p))}</span></div>
+          ${!o.spoilerFree ? `<div class="pd-prog" id="pdProg" title="Click to seek"><i id="pdProgFill" style="width:${pct}%"></i></div>` : ''}
+        </div>
+        <div class="pd-head-acts">
+          <button type="button" class="pbtn" id="pdPlay" title="Play / Pause (Space)">${paused ? I.play : I.pause}</button>
+          <button type="button" class="pbtn" id="pdRew" title="Back 10s (←)">${I.rew}</button>
+          <button type="button" class="pbtn" id="pdFwd" title="Forward 10s (→)">${I.fwd}</button>
+          ${o.prev ? `<button type="button" class="pbtn pbtn-txt" id="pdPrev" title="Previous: ${esc(o.prev.label)} (B)">${I.left}<span>Prev</span></button>` : ''}
+          ${o.next ? `<button type="button" class="pbtn pbtn-txt" id="pdNext" title="Next: ${esc(o.next.label)} (N)"><span>Next</span>${I.next}</button>` : ''}
+          <button type="button" class="pbtn pbtn-txt" id="pdBmQuick" title="Bookmark this exact moment">${I.bookmark}<span>Bookmark</span></button>
+          <div class="pd-sleep-wrap">
+            <button type="button" class="pbtn pbtn-txt ${sl !== 'Off' ? 'on' : ''}" id="pdSleep" title="Sleep timer">${I.timer}<span id="pdSleepLbl">${sl === 'Off' ? 'Sleep' : esc(sl)}</span></button>
+          </div>
+          ${isSeries ? `<button type="button" class="pbtn pbtn-txt ${autoOn ? 'on' : ''}" id="pdAuto" title="Autoplay next episode">Autoplay</button>` : ''}
+          <button type="button" class="pbtn pbtn-txt" id="pdShowMini" ${el.classList.contains('mini-hidden') ? '' : 'hidden'} title="Restore floating corner video">Show Video</button>
+        </div>
+      </div>
+      <div class="pd-tabs" role="tablist">${tabs.map(([id, label, badge]) =>
+        `<button type="button" role="tab" aria-selected="${dockTab === id}" class="pd-tab ${dockTab === id ? 'on' : ''}" data-pdtab="${id}">${esc(label)}${badge ? ` <em class="pd-tab-b">${esc(badge)}</em>` : ''}</button>`
+      ).join('')}</div>
+    </div>
+    <div class="pd-body" id="pdBody"></div>`;
+
+    $('#pdBackVid', dock).onclick = () => closeDock();
+    $('#pdPlay', dock).onclick = () => { togglePlay(false); syncDockLiveBar(); };
+    $('#pdRew', dock).onclick = () => seekBy(-10);
+    $('#pdFwd', dock).onclick = () => seekBy(10);
+    if ($('#pdPrev', dock)) $('#pdPrev', dock).onclick = () => { updateCurrentEpProgress(); o.prev.go(); };
+    if ($('#pdNext', dock)) $('#pdNext', dock).onclick = () => { updateCurrentEpProgress(); o.next.go(); };
+    $('#pdBmQuick', dock).onclick = () => addBookmark();
+    $('#pdShowMini', dock).onclick = () => { el.classList.remove('mini-hidden'); renderDockHeaderOnly(); };
+    if ($('#pdProg', dock)) $('#pdProg', dock).onclick = (ev) => {
+      if (!duration) return;
+      const r = ev.currentTarget.getBoundingClientRect();
+      const f = r.width ? Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) : 0;
+      seekTo(f * duration, { byUser: true });
+      syncDockLiveBar();
+    };
+    if ($('#pdAuto', dock)) $('#pdAuto', dock).onclick = (ev) => {
+      const next = localGet('autoplay', '1') !== '1';
+      localSet('autoplay', next ? '1' : '0');
+      post('/api/prefs', { autoplay: next }).catch(() => {});
+      ev.currentTarget.classList.toggle('on', next);
+      toast(next ? 'Autoplay next episode: On' : 'Autoplay next episode: Off');
+    };
+    $('#pdSleep', dock).onclick = (ev) => {
+      ev.stopPropagation();
+      const old = $('.pd-sleep-pop', dock); if (old) { old.remove(); return; }
+      const pop = document.createElement('div'); pop.className = 'pd-sleep-pop';
+      const opts = [['off', 'Off'], ...(isSeries ? [['ep', 'End of this episode']] : []), [15, '15 minutes'], [30, '30 minutes'], [45, '45 minutes'], [60, '60 minutes'], [90, '90 minutes']];
+      pop.innerHTML = '<b>Sleep Timer</b>' + opts.map(([v, l]) => {
+        const active = (v === 'off' && !sleepMode) || (v === 'ep' && sleepMode === 'ep');
+        return `<button type="button" class="${active ? 'on' : ''}" data-sl="${v}">${esc(l)}</button>`;
+      }).join('');
+      $('.pd-sleep-wrap', dock).appendChild(pop);
+      $$('[data-sl]', pop).forEach((b) => (b.onclick = () => { setSleepTimer(b.dataset.sl); pop.remove(); }));
+      setTimeout(() => document.addEventListener('click', function off(e) {
+        if (!pop.isConnected) return document.removeEventListener('click', off);
+        if (!pop.contains(e.target) && !e.target.closest('#pdSleep')) { pop.remove(); document.removeEventListener('click', off); }
+      }), 0);
+    };
+    $$('[data-pdtab]', dock).forEach((b) => (b.onclick = () => {
+      dockTab = b.dataset.pdtab;
+      $$('[data-pdtab]', dock).forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', x === b); });
+      clearInterval(dockStatsTimer); dockStatsTimer = null;
+      renderDockBody();
+    }));
+    renderDockBody();
+  }
+
+  async function renderDockBody() {
+    const body = $('#pdBody', el); if (!body || !o || o.live) return;
+    clearInterval(dockStatsTimer); dockStatsTimer = null;
+    if (dockTab === 'episodes') return renderDockEpisodes(body);
+    if (dockTab === 'chapters') return renderDockChapters(body);
+    if (dockTab === 'stream') return renderDockStream(body);
+    if (dockTab === 'info') return renderDockInfo(body);
+    if (dockTab === 'more') return renderDockMore(body);
+  }
+
+  async function renderDockEpisodes(body) {
+    const me = o;
+    if (!dockDetail && !o.detail) {
+      body.innerHTML = '<div class="pd-loading"><div class="spinner" style="position:static;margin:0 auto 12px"></div>Loading episodes…</div>';
+      await ensureDockDetail();
+      if (o !== me || dockTab !== 'episodes') return;
+    }
+    const d = dockDetail || o.detail;
+    if (!d?.seasons?.length) {
+      body.innerHTML = '<div class="pd-empty">No episode list available for this title.</div>';
+      return;
+    }
+    const flat = o.flatEps || d.seasons.flatMap((s) => s.episodes.map((e) => ({ ...e, season: s.n })));
+    o.flatEps = flat;
+    updateCurrentEpProgress();
+    if (!d.seasons.some((s) => s.n === dockSeason)) dockSeason = o.season ?? d.seasons[0].n;
+    const activeSeason = d.seasons.find((s) => s.n === dockSeason) || d.seasons[0];
+    const fc = d.fillerSummary?.fillerCount || 0;
+    const mc = d.fillerSummary?.mixedCount || 0;
+    const subOnlyCnt = d.isAnime ? activeSeason.episodes.filter((e) => e.dub === 'no').length : 0;
+    const airBanner = d.airingSeason ? (() => {
+      const a = d.airingSeason;
+      const latest = a.nextEp ? `Next: Ep ${a.nextEp}${a.nextTitle ? ` “${a.nextTitle}”` : ''}${a.nextDate ? ` (${a.nextDate})` : ''}`
+        : a.lastEp ? `Latest: Ep ${a.lastEp}${a.lastTitle ? ` “${a.lastTitle}”` : ''}${a.lastDate ? ` (${a.lastDate})` : ''}` : '';
+      return `<div class="airing-banner" style="margin-bottom:14px"><span><b>${esc(a.name)} is airing now</b>${a.airedEps > 0 ? ` (${a.airedEps} eps aired)` : ''}${latest ? ` · ${esc(latest)}` : ''}</span></div>`;
+    })() : '';
+
+    body.innerHTML = `<div class="pd-seasons" id="pdSeasons">${d.seasons.map((s) => {
+      const done = s.episodes.filter((e) => e.progress >= 0.94).length;
+      const hasCur = s.n === o.season;
+      return `<button type="button" class="pd-spill ${s.n === activeSeason.n ? 'on' : ''} ${hasCur ? 'has-cur' : ''}" data-pds="${s.n}">
+        <span>${esc(s.name || `Season ${s.n}`)}</span><small>${done}/${s.episodes.length}</small>
+      </button>`;
+    }).join('')}</div>
+    ${airBanner}
+    <div class="pd-ep-bar">
+      <div class="pd-ep-search-wrap">
+        <input type="search" id="pdEpSearch" class="pd-ep-search" value="${esc(dockEpQuery)}" placeholder="Search episodes by number, title, or plot…">
+      </div>
+      <div class="pd-ep-chips">
+        <button type="button" class="chip sm ${dockEpFilter === 'all' ? 'on' : ''}" data-epf="all">All</button>
+        <button type="button" class="chip sm ${dockEpFilter === 'unwatched' ? 'on' : ''}" data-epf="unwatched">Unwatched</button>
+        ${d.isAnime && fc > 0 ? `<button type="button" class="chip sm ${dockEpFilter === 'canon' ? 'on' : ''}" data-epf="canon" title="${fc} filler${mc ? `, ${mc} mixed` : ''}">Canon Only</button>` : ''}
+        ${subOnlyCnt > 0 ? `<button type="button" class="chip sm ${dockShowSubOnly ? 'on' : ''}" id="pdSubOnly">${dockShowSubOnly ? 'Showing Sub-Only' : `+ ${subOnlyCnt} Sub-Only`}</button>` : ''}
+        <button type="button" class="chip sm ${dockHideSpoilers ? 'on' : ''}" id="pdSpoil" title="Blur plots of unwatched episodes">🙈 Spoiler Guard</button>
+      </div>
+      <div class="pd-ep-right">
+        <button type="button" class="btn btn-ghost btn-sm" id="pdLocate" title="Jump to currently playing episode">● S${o.season}:E${o.epn}</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="pdShuffle" title="Play a random episode">${I.shuffle}<span>Random</span></button>
+        <button type="button" class="btn btn-ghost btn-sm" id="pdSeasonDone">✓ Mark Season Watched</button>
+        <div class="view-seg" role="group" aria-label="Episode layout">
+          <button type="button" data-epv="cards" class="${dockEpView === 'cards' ? 'on' : ''}">⊞ Cards</button>
+          <button type="button" data-epv="list" class="${dockEpView === 'list' ? 'on' : ''}">☰ List</button>
+        </div>
+      </div>
+    </div>
+    <div id="pdEpGrid" class="pd-ep-grid ${dockEpView === 'list' ? 'as-list' : ''}"></div>`;
+
+    const drawGrid = () => {
+      const grid = $('#pdEpGrid', body); if (!grid) return;
+      grid.classList.toggle('as-list', dockEpView === 'list');
+      const s = d.seasons.find((x) => x.n === dockSeason) || d.seasons[0];
+      const q = dockEpQuery.trim().toLowerCase();
+      // If searching across the show, search ALL seasons so you can find "ep 103" from any season!
+      const pool = q ? flat : s.episodes.map((e) => ({ ...e, season: s.n }));
+      const list = pool.filter((e) => {
+        if (d.isAnime && !dockShowSubOnly && e.dub === 'no') return false;
+        if (dockEpFilter === 'unwatched' && e.progress >= 0.94 && e.id !== o.id) return false;
+        if (dockEpFilter === 'canon' && e.filler === 'filler') return false;
+        if (q) {
+          const hay = `s${e.season}e${e.n} s${e.season}:e${e.n} ${e.n} ${e.abs || ''} ${e.title || ''} ${e.plot || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      if (!list.length) {
+        grid.innerHTML = `<div class="pd-empty">No episodes match${q ? ` “${esc(dockEpQuery)}”` : ' this filter'}.</div>`;
+        return;
+      }
+      grid.innerHTML = list.map((e) => {
+        const isNow = e.id === o.id || (e.season === o.season && e.n === o.epn);
+        const isNext = o.next && (e.id === o.next.id || (e.season === o.next.season && e.n === o.next.epn));
+        const isDone = e.progress >= 0.94;
+        const pct = isNow && duration ? Math.min(100, Math.round((pos() / duration) * 100)) : Math.round((e.progress || 0) * 100);
+        const hidePlot = dockHideSpoilers && !isNow && !isDone && (!e.progress || e.progress < 0.05);
+        const still = e.still || d.backdrop || '';
+        const durMin = e.duration ? runtime(Math.round(e.duration / 60)) : '';
+        return `<div class="pd-ep ${isNow ? 'now' : ''} ${isDone ? 'done' : ''} ${e.dub === 'no' ? 'subonly' : ''} ${e.filler === 'filler' ? 'is-filler' : ''}" data-pdep="${e.id}" tabindex="0" role="button">
+          <div class="pd-ep-still">
+            ${still ? `<img src="${esc(still)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
+            <span class="pd-ep-num">${q ? `S${e.season}:E${e.n}` : `E${e.n}`}</span>
+            ${isNow ? '<span class="pd-ep-now-b"><i></i><i></i><i></i> NOW PLAYING</span>' : isNext ? `<span class="pd-ep-next-b">${prespoolSent ? '⚡ UP NEXT · READY' : 'UP NEXT'}</span>` : isDone ? '<span class="pd-ep-done-b">✓ WATCHED</span>' : ''}
+            ${durMin ? `<span class="pd-ep-dur">${esc(durMin)}</span>` : ''}
+            ${pct > 0 ? `<div class="pd-ep-bar"><i style="width:${pct}%"></i></div>` : ''}
+          </div>
+          <div class="pd-ep-meta">
+            <div class="pd-ep-t">
+              <span class="pd-ep-name">${e.isNew ? '<span class="new-badge inline">NEW</span>' : ''}${d.isAnime && e.dub === 'yes' ? '<span class="badge-dub inline">DUB</span>' : ''}${d.isAnime && e.dub === 'no' ? '<span class="pill" style="margin-right:5px;font-size:10px">Sub</span>' : ''}${e.filler === 'filler' ? '<span class="badge-filler inline">FILLER</span>' : e.filler === 'mixed' ? '<span class="badge-mixed inline">MIXED</span>' : ''}${esc(e.title)}</span>
+              ${e.aired ? `<small>${esc(e.aired.slice(0, 10))}</small>` : ''}
+            </div>
+            <p class="pd-ep-plot ${hidePlot ? 'blurred' : ''}" ${hidePlot ? 'title="Hover to reveal plot"' : ''}>${esc(e.plot || (isNow ? 'Currently playing' : 'No episode description.'))}</p>
+            <div class="pd-ep-acts">
+              ${isNow ? '<button type="button" class="pd-mini-act" data-ep-restart="' + e.id + '">⟲ Restart</button>' : (e.progress > 0.03 && !isDone ? `<span class="pd-ep-rem">${fmtTime(e.resume || 0)} watched</span><button type="button" class="pd-mini-act" data-ep-restart="${e.id}">⟲ Start over</button>` : '')}
+              <button type="button" class="pd-mini-act ${isDone ? 'on' : ''}" data-ep-done="${e.id}" title="${isDone ? 'Mark unwatched' : 'Mark watched'}">${isDone ? '✓ Watched' : '✓ Mark watched'}</button>
+            </div>
+          </div>
+        </div>`;
+      }).join('');
+
+      $$('[data-pdep]', grid).forEach((card) => {
+        card.onclick = (ev) => {
+          if (ev.target.closest('button')) return;
+          const ep = flat.find((x) => x.id === +card.dataset.pdep); if (!ep) return;
+          if (ep.id === o.id || (ep.season === o.season && ep.n === o.epn)) return closeDock();
+          updateCurrentEpProgress();
+          el.scrollTop = 0;
+          playEpisode(d, flat, ep, ep.progress < 0.94 ? (ep.resume || 0) : 0, { allowSubOnly: ep.dub === 'no' });
+        };
+      });
+      $$('[data-ep-restart]', grid).forEach((btn) => (btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const ep = flat.find((x) => x.id === +btn.dataset.epRestart); if (!ep) return;
+        if (ep.id === o.id || (ep.season === o.season && ep.n === o.epn)) { seekTo(0, { byUser: true }); closeDock(); return; }
+        updateCurrentEpProgress();
+        el.scrollTop = 0;
+        playEpisode(d, flat, ep, 0, { allowSubOnly: ep.dub === 'no' });
+      }));
+      $$('[data-ep-done]', grid).forEach((btn) => (btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const ep = flat.find((x) => x.id === +btn.dataset.epDone); if (!ep) return;
+        const markOn = !(ep.progress >= 0.94);
+        await post('/api/episodes-watched', {
+          ids: [ep.id], episodes: [ep.n], season: ep.season, tmdb: d.tmdb, on: markOn,
+          item: { k: 'e', sid: d.id, title: d.title, poster: d.poster, backdrop: d.backdrop },
+        }).catch(() => {});
+        ep.progress = markOn ? 1 : 0; ep.resume = markOn ? (ep.duration || 0) : 0;
+        toast(markOn ? `Marked S${ep.season}:E${ep.n} watched` : `Marked S${ep.season}:E${ep.n} unwatched`);
+        drawGrid();
+      }));
+    };
+
+    $$('[data-pds]', body).forEach((b) => (b.onclick = () => {
+      dockSeason = +b.dataset.pds; dockEpQuery = '';
+      renderDockEpisodes(body);
+    }));
+    const inp = $('#pdEpSearch', body);
+    if (inp) inp.oninput = () => { dockEpQuery = inp.value; drawGrid(); };
+    $$('[data-epf]', body).forEach((b) => (b.onclick = () => {
+      dockEpFilter = b.dataset.epf;
+      if (d.isAnime && b.dataset.epf === 'canon') { d.skipFiller = true; post('/api/prefs', { skipFiller: true }).catch(() => {}); }
+      $$('[data-epf]', body).forEach((x) => x.classList.toggle('on', x.dataset.epf === dockEpFilter));
+      drawGrid();
+    }));
+    if ($('#pdSubOnly', body)) $('#pdSubOnly', body).onclick = (ev) => {
+      dockShowSubOnly = !dockShowSubOnly;
+      ev.currentTarget.classList.toggle('on', dockShowSubOnly);
+      ev.currentTarget.textContent = dockShowSubOnly ? 'Showing Sub-Only' : `+ ${subOnlyCnt} Sub-Only`;
+      drawGrid();
+    };
+    $('#pdSpoil', body).onclick = (ev) => {
+      dockHideSpoilers = !dockHideSpoilers;
+      localSet('dockHideSpoilers', dockHideSpoilers ? '1' : '0');
+      ev.currentTarget.classList.toggle('on', dockHideSpoilers);
+      drawGrid();
+    };
+    $('#pdLocate', body).onclick = () => {
+      if (dockSeason !== o.season || dockEpQuery) { dockSeason = o.season; dockEpQuery = ''; renderDockEpisodes(body); }
+      setTimeout(() => $('.pd-ep.now', el)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 40);
+    };
+    $('#pdShuffle', body).onclick = () => {
+      const cands = flat.filter((e) => e.id !== o.id && (!d.isAnime || e.dub !== 'no') && (dockEpFilter !== 'canon' || e.filler !== 'filler'));
+      if (!cands.length) return toast('No other episodes to shuffle');
+      const pick = cands[Math.floor(Math.random() * cands.length)];
+      updateCurrentEpProgress();
+      toast(`🎲 Random episode: S${pick.season}:E${pick.n} · ${pick.title}`);
+      el.scrollTop = 0;
+      playEpisode(d, flat, pick, 0, { allowSubOnly: pick.dub === 'no' });
+    };
+    $('#pdSeasonDone', body).onclick = async () => {
+      const s = d.seasons.find((x) => x.n === dockSeason); if (!s) return;
+      const allDone = s.episodes.every((e) => e.progress >= 0.94);
+      await post('/api/episodes-watched', {
+        ids: s.episodes.map((e) => e.id), episodes: s.episodes.map((e) => e.n), season: s.n, tmdb: d.tmdb, on: !allDone,
+        item: { k: 'e', sid: d.id, title: d.title, poster: d.poster, backdrop: d.backdrop },
+      }).catch(() => {});
+      s.episodes.forEach((e) => { e.progress = allDone ? 0 : 1; });
+      toast(allDone ? `${s.name} marked unwatched` : `${s.name} marked watched`);
+      renderDockEpisodes(body);
+    };
+    $$('[data-epv]', body).forEach((b) => (b.onclick = () => {
+      dockEpView = b.dataset.epv;
+      localSet('dockEpView', dockEpView);
+      $$('[data-epv]', body).forEach((x) => x.classList.toggle('on', x.dataset.epv === dockEpView));
+      drawGrid();
+    }));
+
+    drawGrid();
+  }
+
+  function renderDockChapters(body) {
+    const p = pos();
+    const isSeries = o.kind === 'series';
+    const rawCh = Array.isArray(probe?.chapters) ? probe.chapters : [];
+    const timeline = [];
+    if (rawCh.length) {
+      for (const c of rawCh) timeline.push({ s: c.s, e: c.e, title: c.title, kind: 'chapter' });
+    } else {
+      // Synthesize clean segment map from skip markers + credits
+      const segs = [];
+      for (const sk of SKIPS) segs.push({ s: sk.s, e: sk.e, title: skipLabelFor(sk), kind: sk.kind || 'intro' });
+      if (credits && duration && credits > duration * 0.55) {
+        const cEnd = (hasPostCredits && creditsEnd && creditsEnd > credits + 5 && creditsEnd < duration - 10) ? creditsEnd : duration;
+        segs.push({ s: credits, e: cEnd, title: o.isAnime ? 'Ending / Credits' : 'End Credits', kind: 'credits' });
+        if (hasPostCredits && creditsEnd && creditsEnd < duration - 10) {
+          segs.push({ s: creditsEnd, e: duration, title: 'Post-Credits / Preview', kind: 'post' });
+        }
+      }
+      segs.sort((a, b) => a.s - b.s);
+      if (segs.length) {
+        if (segs[0].s > 8) timeline.push({ s: 0, e: segs[0].s, title: 'Cold Open / Start', kind: 'main' });
+        for (let i = 0; i < segs.length; i++) {
+          timeline.push(segs[i]);
+          const nxt = segs[i + 1];
+          const gapEnd = nxt ? nxt.s : (duration || segs[i].e);
+          if (gapEnd > segs[i].e + 20) timeline.push({ s: segs[i].e, e: gapEnd, title: 'Main Feature', kind: 'main' });
+        }
+      } else if (duration > 60) {
+        const steps = duration > 5400 ? 8 : 5;
+        for (let i = 0; i < steps; i++) {
+          const s0 = Math.round((duration * i) / steps);
+          const e0 = Math.round((duration * (i + 1)) / steps);
+          timeline.push({ s: s0, e: e0, title: i === 0 ? 'Beginning' : `Part ${i + 1} (${Math.round((i / steps) * 100)}%)`, kind: 'part' });
+        }
+      }
+    }
+    const bms = getBookmarks();
+    const asIntro = localGet('autoskip', '1') === '1';
+    const asRecap = localGet('autoSkipRecap', '1') === '1';
+    const asEnd = localGet('autoSkipCredits', '1') === '1';
+
+    body.innerHTML = `<div class="pd-two-col">
+      <div class="pd-card">
+        <div class="pd-card-hd">
+          <h4>${rawCh.length ? `Chapters (${rawCh.length})` : 'Timeline & Segments'}</h4>
+          ${probe?.skipSource ? `<span class="pill">${esc(probe.skipSource)}</span>` : ''}
+        </div>
+        ${isSeries ? `<div class="pd-autoskip-row">
+          <span class="muted">Auto-Skip:</span>
+          <button type="button" class="chip sm ${asIntro ? 'on' : ''}" data-pdas="autoskip">${o.isAnime ? 'Opening' : 'Intro'}</button>
+          <button type="button" class="chip sm ${asRecap ? 'on' : ''}" data-pdas="autoSkipRecap">Recap</button>
+          <button type="button" class="chip sm ${asEnd ? 'on' : ''}" data-pdas="autoSkipCredits">${o.isAnime ? 'Ending' : 'Credits'}</button>
+        </div>` : ''}
+        <div class="pd-chap-list">${timeline.length ? timeline.map((c) => {
+          const active = p >= c.s - 1 && p < c.e;
+          return `<button type="button" class="pd-chap ${active ? 'now' : ''} k-${esc(c.kind)}" data-jump="${c.s}">
+            <span class="pd-chap-t">${fmtTime(c.s)}</span>
+            <span class="pd-chap-name">${esc(c.title)}</span>
+            <span class="pd-chap-dur">${c.e > c.s ? fmtTime(c.e - c.s) : ''}</span>
+          </button>`;
+        }).join('') : '<div class="muted">Playhead chapter info loads once stream begins.</div>'}</div>
+      </div>
+
+      <div class="pd-col-stack">
+        <div class="pd-card">
+          <div class="pd-card-hd">
+            <h4>Scene Bookmarks (${bms.length})</h4>
+            <span class="muted">Saved locally with frame preview</span>
+          </div>
+          <div class="pd-bm-add">
+            <input type="text" id="pdBmLabel" class="pd-ep-search" placeholder="Label this moment (optional)…">
+            <button type="button" class="btn btn-primary btn-sm" id="pdBmAdd">${I.bookmark}<span>Save <b id="pdBmNowTime">${fmtTime(p)}</b></span></button>
+          </div>
+          <div class="pd-bm-grid">${bms.length ? bms.map((b) => `
+            <div class="pd-bm" data-bm-jump="${b.t}" tabindex="0" role="button">
+              <div class="pd-bm-th">${b.thumb ? `<img src="${b.thumb}" alt="">` : ''}<span class="pd-bm-t">${fmtTime(b.t)}</span></div>
+              <div class="pd-bm-info"><b>${esc(b.label)}</b><button type="button" class="pd-bm-del" data-bm-del="${esc(b.id)}" title="Delete bookmark">×</button></div>
+            </div>`).join('') : '<div class="muted" style="padding:10px 2px">No bookmarks yet. Capture favorite scenes, fight sequences, or quotes with one click.</div>'}</div>
+        </div>
+
+        <div class="pd-card">
+          <div class="pd-card-hd"><h4>Quick Jump &amp; A–B Scene Loop</h4>${abLoop.a !== null && abLoop.b !== null ? `<span class="pill uhd">Looping ${fmtTime(abLoop.a)} → ${fmtTime(abLoop.b)}</span>` : ''}</div>
+          <div class="pd-jump-row">
+            ${[-300, -60, -30, 30, 60, 300].map((d) => `<button type="button" class="chip sm" data-reljump="${d}">${d > 0 ? `+${d >= 60 ? `${d / 60}m` : `${d}s`}` : `${d <= -60 ? `${d / 60}m` : `${d}s`}`}</button>`).join('')}
+            ${duration ? [0, 0.25, 0.5, 0.75].map((f) => `<button type="button" class="chip sm" data-jump="${Math.round(duration * f)}">${f === 0 ? 'Start' : `${Math.round(f * 100)}%`}</button>`).join('') : ''}
+          </div>
+          <div class="pd-ab-row">
+            <button type="button" class="btn btn-ghost btn-sm ${abLoop.a !== null ? 'on' : ''}" id="pdLoopA">${I.loop}<span>${abLoop.a !== null ? `A: ${fmtTime(abLoop.a)}` : 'Set Loop A'}</span></button>
+            <button type="button" class="btn btn-ghost btn-sm ${abLoop.b !== null ? 'on' : ''}" id="pdLoopB">${abLoop.b !== null ? `B: ${fmtTime(abLoop.b)}` : 'Set Loop B'}</button>
+            ${abLoop.a !== null || abLoop.b !== null ? '<button type="button" class="btn btn-ghost btn-sm" id="pdLoopClr">Clear Loop</button>' : ''}
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+    $$('[data-jump]', body).forEach((b) => (b.onclick = () => { seekTo(+b.dataset.jump, { byUser: true }); showOsd(`Jumped to ${fmtTime(+b.dataset.jump)}`); syncDockLiveBar(); }));
+    $$('[data-reljump]', body).forEach((b) => (b.onclick = () => { seekBy(+b.dataset.reljump); syncDockLiveBar(); }));
+    $$('[data-pdas]', body).forEach((b) => (b.onclick = () => {
+      const k = b.dataset.pdas; const next = localGet(k, '1') !== '1';
+      localSet(k, next ? '1' : '0'); post('/api/prefs', { [k]: next }).catch(() => {});
+      b.classList.toggle('on', next);
+      toast(`Auto-skip updated: ${next ? 'On' : 'Off'}`);
+    }));
+    $('#pdBmAdd', body).onclick = () => { addBookmark($('#pdBmLabel', body)?.value || ''); };
+    $$('[data-bm-jump]', body).forEach((card) => (card.onclick = (ev) => {
+      if (ev.target.closest('[data-bm-del]')) return;
+      seekTo(+card.dataset.bmJump, { byUser: true });
+      closeDock();
+    }));
+    $$('[data-bm-del]', body).forEach((btn) => (btn.onclick = (ev) => {
+      ev.stopPropagation();
+      saveBookmarks(getBookmarks().filter((x) => x.id !== btn.dataset.bmDel));
+      renderDockChapters(body);
+    }));
+    $('#pdLoopA', body).onclick = () => { abLoop.a = pos(); if (abLoop.b !== null && abLoop.b <= abLoop.a + 1) abLoop.b = null; renderSeekMarkers(); renderDockChapters(body); toast(`Loop start A set at ${fmtTime(abLoop.a)}`); };
+    $('#pdLoopB', body).onclick = () => {
+      const t = pos();
+      if (abLoop.a === null) abLoop.a = Math.max(0, t - 15);
+      if (t <= abLoop.a + 1) { abLoop.b = abLoop.a; abLoop.a = t; } else { abLoop.b = t; }
+      renderSeekMarkers(); renderDockChapters(body); toast(`Looping ${fmtTime(abLoop.a)} → ${fmtTime(abLoop.b)}`);
+    };
+    if ($('#pdLoopClr', body)) $('#pdLoopClr', body).onclick = () => { abLoop = { a: null, b: null }; renderSeekMarkers(); renderDockChapters(body); toast('Scene loop cleared'); };
+  }
+
+  function renderDockStream(body) {
+    const versions = [];
+    const seen = new Set();
+    for (let i = 0; i < attempts.length; i++) {
+      const a = attempts[i];
+      if (a.tx || a.alt || seen.has(a.id)) continue;
+      seen.add(a.id);
+      versions.push({ idx: i, a });
+    }
+    const curId = cur().id;
+    const auds = probe?.audio || [];
+    const subs = probe?.subs || [];
+    const adMs = +localGet('ad.' + sk(), 0) || 0;
+    const nightOn = localGet('night', '0') === '1';
+
+    body.innerHTML = `<div class="pd-two-col">
+      <div class="pd-col-stack">
+        <div class="pd-card">
+          <div class="pd-card-hd">
+            <h4>Source &amp; Video Quality (${versions.length})</h4>
+            ${is4kLocked() ? '<span class="pd-lock-pill">🔒 4K Locked (No auto-1080p)</span>' : ''}
+          </div>
+          <div class="pd-ver-list">${versions.map(({ idx, a }) => {
+            const active = a.id === curId;
+            const is4k = is4kVariant(a);
+            return `<button type="button" class="pd-ver ${active ? 'on' : ''}" data-pdver="${idx}">
+              <div class="pd-ver-top"><b>${esc(a.label || 'Original')}</b>${is4k ? '<span class="pill uhd">4K</span>' : '<span class="pill">HD</span>'}${active ? '<span class="pd-active-tag">ACTIVE</span>' : ''}</div>
+              ${a.cat ? `<small>${esc(a.cat)}</small>` : ''}
+            </button>`;
+          }).join('')}</div>
+        </div>
+
+        <div class="pd-card">
+          <div class="pd-card-hd"><h4>Audio Track &amp; Sync</h4><span class="muted">Delay: ${adMs > 0 ? '+' : ''}${(adMs / 1000).toFixed(1)}s</span></div>
+          ${auds.length ? `<div class="pd-pill-wrap">${auds.map((t, i) => `<button type="button" class="chip sm ${i === audio ? 'on' : ''}" data-pdaud="${i}">${esc((t.lang || 'Track ' + (i + 1)).toUpperCase())}${t.ch >= 6 ? ' · 5.1' : ''}${t.title ? ` (${esc(t.title.slice(0, 18))})` : ''}</button>`).join('')}</div>` : '<div class="muted">Default audio stream</div>'}
+          <div class="pd-sub-row">
+            <button type="button" class="chip sm ${nightOn ? 'on' : ''}" id="pdNight">🎙 Clear Voice / Night Mode</button>
+            <div class="pd-nudge"><span>Sync:</span>
+              <button type="button" data-pdad="-500">−0.5s</button><button type="button" data-pdad="-100">−0.1s</button>
+              <button type="button" data-pdad="reset">0s</button>
+              <button type="button" data-pdad="100">+0.1s</button><button type="button" data-pdad="500">+0.5s</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pd-card">
+          <div class="pd-card-hd"><h4>Subtitle Studio</h4><span class="muted">Offset: ${userShift > 0 ? '+' : ''}${(userShift / 1000).toFixed(2)}s${syncedOnce ? ' · Auto-synced' : ''}</span></div>
+          <div class="pd-pill-wrap">
+            <button type="button" class="chip sm ${subSel === -1 ? 'on' : ''}" data-pdsub="-1">Off</button>
+            ${o.extSub ? `<button type="button" class="chip sm ${subSel === -3 ? 'on' : ''}" data-pdsub="-3">${esc(o.extSubLabel || 'English (Online)')}</button>` : ''}
+            ${subs.map((s) => `<button type="button" class="chip sm ${subSel === s.i ? 'on' : ''}" data-pdsub="${s.i}">${esc((s.lang || 'Sub').toUpperCase())}${s.title ? ` · ${esc(s.title.slice(0, 16))}` : ''}${s.forced ? ' (Forced)' : ''}</button>`).join('')}
+          </div>
+          <div class="pd-sub-row">
+            <button type="button" class="btn btn-accent btn-sm" id="pdAiSub">✨ Generate AI Subtitles (GPU)</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="pdExtSub">🔍 Search Online Subtitles</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="pdReplay8">⟲ Replay 8s w/ Subs</button>
+          </div>
+          <div class="pd-sub-row">
+            <div class="pd-nudge"><span>Size:</span>${SUB_SIZES.map(([k, l]) => `<button type="button" class="${subSize === k ? 'on' : ''}" data-pdssz="${k}">${l}</button>`).join('')}</div>
+            <div class="pd-nudge"><span>Timing:</span>
+              <button type="button" data-pdsd="-1000">−1s</button><button type="button" data-pdsd="-250">−0.25s</button>
+              <button type="button" data-pdsd="reset">0s</button>
+              <button type="button" data-pdsd="250">+0.25s</button><button type="button" data-pdsd="1000">+1s</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pd-col-stack">
+        <div class="pd-card">
+          <div class="pd-card-hd"><h4>Live Gigabit Buffer &amp; Stream Health</h4><button type="button" class="btn btn-ghost btn-sm" id="pdStatsToggle">Overlay (I)</button></div>
+          <div id="pdLiveStats"><div class="muted">Reading telemetry…</div></div>
+        </div>
+
+        <div class="pd-card">
+          <div class="pd-card-hd"><h4>Playback, Picture &amp; Controls</h4></div>
+          <div class="pd-ctl-sec"><span>Playback Speed</span><div class="pd-pill-wrap">${SPEEDS.map((s) => `<button type="button" class="chip sm ${s === playRate ? 'on' : ''}" data-pdspd="${s}">${s}×</button>`).join('')}</div></div>
+          <div class="pd-ctl-sec"><span>Picture Fit</span><div class="pd-pill-wrap">${ZOOMS.map(([k, l]) => `<button type="button" class="chip sm ${k === zoomMode ? 'on' : ''}" data-pdzm="${k}">${l}</button>`).join('')}</div></div>
+          <div class="pd-ctl-sec"><span>Mouse Wheel Behavior <small class="muted">(Shift+Scroll &amp; Vol bar always adjust volume)</small></span>
+            <div class="pd-pill-wrap">
+              <button type="button" class="chip sm ${wheelMode !== 'vol' ? 'on' : ''}" data-pdwm="dock">Scroll Episodes &amp; Theater Panel</button>
+              <button type="button" class="chip sm ${wheelMode === 'vol' ? 'on' : ''}" data-pdwm="vol">Volume Up / Down</button>
+            </div>
+          </div>
+          <div class="pd-sub-row" style="margin-top:8px">
+            <button type="button" class="btn btn-ghost btn-sm" id="pdPro">${I.pro}<span>Open in Pro Player (mpv)</span></button>
+            <button type="button" class="btn btn-ghost btn-sm" id="pdCast">${I.cast}<span>Cast to TV</span></button>
+            <button type="button" class="btn btn-ghost btn-sm" id="pdPip">${I.pip}<span>Picture-in-Picture</span></button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+    $$('[data-pdver]', body).forEach((b) => (b.onclick = () => {
+      const idx = +b.dataset.pdver;
+      const a = attempts[idx]; if (!a) return;
+      o.manualOverride = !is4kVariant(a);
+      useAttempt(idx);
+      toast(`Switched version to ${a.label || 'selected source'}`);
+      renderDockStream(body);
+    }));
+    $$('[data-pdaud]', body).forEach((b) => (b.onclick = () => {
+      audio = +b.dataset.pdaud;
+      if ($('#pAudio', el)) $('#pAudio', el).value = String(audio);
+      const at = pos(); offset = at;
+      load({ target: at, splice: mseActive && started && !o.live });
+      toast(`Audio: ${(auds[audio]?.lang || 'Track ' + (audio + 1)).toUpperCase()}`);
+      renderDockStream(body);
+    }));
+    $('#pdNight', body).onclick = () => { $('#pNight', el)?.click(); renderDockStream(body); };
+    $$('[data-pdad]', body).forEach((b) => (b.onclick = () => {
+      if (b.dataset.pdad === 'reset') {
+        localSet('ad.' + sk(), 0); toast('Audio delay reset to 0.0s');
+        offset = pos(); load();
+      } else nudgeAudio(+b.dataset.pdad);
+      renderDockStream(body);
+    }));
+    $$('[data-pdsub]', body).forEach((b) => (b.onclick = () => {
+      const v = +b.dataset.pdsub; setSubs(v);
+      if ($('#pSubs', el)) $('#pSubs', el).value = String(v);
+      renderDockStream(body);
+    }));
+    $('#pdAiSub', body).onclick = () => generateAiSubs();
+    $('#pdExtSub', body).onclick = () => { closeDock(); setTimeout(() => openExtSubsPicker(), 220); };
+    $('#pdReplay8', body).onclick = () => { replayWithSubs(); closeDock(); };
+    $$('[data-pdssz]', body).forEach((b) => (b.onclick = () => { setSubSize(b.dataset.pdssz, true); renderDockStream(body); }));
+    $$('[data-pdsd]', body).forEach((b) => (b.onclick = () => {
+      if (b.dataset.pdsd === 'reset') { userShift = 0; localSet('subshift.' + sk(), 0); rebuildCues(); toast('Subtitle delay reset to 0.0s'); }
+      else nudgeSubs(+b.dataset.pdsd);
+      renderDockStream(body);
+    }));
+    $$('[data-pdspd]', body).forEach((b) => (b.onclick = () => { setSpeed(+b.dataset.pdspd, true); renderDockStream(body); }));
+    $$('[data-pdzm]', body).forEach((b) => (b.onclick = () => { setZoom(b.dataset.pdzm, true); renderDockStream(body); }));
+    $$('[data-pdwm]', body).forEach((b) => (b.onclick = () => {
+      wheelMode = b.dataset.pdwm; localSet('wheelMode', wheelMode);
+      toast(wheelMode === 'vol' ? 'Mouse wheel set to Volume' : 'Mouse wheel set to Theater Panel');
+      renderDockStream(body);
+    }));
+    $('#pdPro', body).onclick = () => toPro();
+    $('#pdCast', body).onclick = () => { closeDock(); setTimeout(() => castMenu(), 220); };
+    $('#pdPip', body).onclick = () => togglePip();
+    $('#pdStatsToggle', body).onclick = () => { toggleStats(); closeDock(); };
+    startDockStatsPoll();
+  }
+
+  async function renderDockInfo(body) {
+    const me = o;
+    if (!dockDetail && !o.detail) {
+      body.innerHTML = '<div class="pd-loading"><div class="spinner" style="position:static;margin:0 auto 12px"></div>Loading details &amp; cast…</div>';
+      await ensureDockDetail();
+      if (o !== me || dockTab !== 'info') return;
+    }
+    const d = dockDetail || o.detail || {};
+    const isSeries = o.kind === 'series';
+    const curEp = isSeries ? (o.epObj || (o.flatEps || []).find((x) => x.id === o.id || (x.season === o.season && x.n === o.epn))) : null;
+    const listKey = `${isSeries ? 's' : 'm'}:${d.id || o.sid || o.id}`;
+    const cardObj = { k: isSeries ? 's' : 'm', id: d.id || o.sid || o.id, tmdb: d.tmdb || o.tmdb, title: d.title || o.title, year: d.year, poster: d.poster || o.item?.poster, backdrop: d.backdrop || o.item?.backdrop, rating: d.rating, uhd: d.uhd };
+
+    body.innerHTML = `<div class="pd-two-col">
+      <div class="pd-col-stack">
+        ${curEp ? `<div class="pd-card pd-ep-spot">
+          <div class="pd-card-hd"><h4>Now Watching · S${curEp.season ?? o.season}:E${curEp.n ?? o.epn}</h4><small class="muted">${[curEp.aired ? curEp.aired.slice(0, 10) : '', curEp.duration ? runtime(Math.round(curEp.duration / 60)) : ''].filter(Boolean).join(' · ')}</small></div>
+          <div class="pd-spot-in">
+            ${curEp.still ? `<img class="pd-spot-img" src="${esc(curEp.still)}" alt="">` : ''}
+            <div>
+              <div class="pd-spot-t">${esc(curEp.title || o.sub)}</div>
+              <p class="pd-spot-p">${esc(curEp.plot || 'No synopsis available for this episode.')}</p>
+            </div>
+          </div>
+        </div>` : ''}
+
+        <div class="pd-card">
+          <div class="pd-card-hd"><h4>About ${esc(d.title || o.title)}</h4>
+            <div class="pd-lib-acts">
+              <button type="button" class="btn btn-round ${d.inList ? 'on' : ''}" id="pdList" title="My List">${d.inList ? I.check : I.plus}</button>
+              ${d.tmdb ? `<button type="button" class="btn btn-round ${d.myRating > 0 ? 'on' : ''}" id="pdUp" title="Like">${I.up}</button><button type="button" class="btn btn-round ${d.myRating < 0 ? 'on' : ''}" id="pdDown" title="Dislike">${I.down}</button>` : ''}
+              ${d.tmdb ? `<button type="button" class="btn btn-round ${d.watched ? 'on' : ''}" id="pdWatched" title="Mark watched">${I.eye}</button>` : ''}
+              ${isSeries ? `<button type="button" class="btn btn-round ${d.following ? 'on' : ''}" id="pdFollow" title="Follow for new episodes">${d.following ? I.bellOn : I.bell}</button>` : ''}
+            </div>
+          </div>
+          <div class="meta" style="margin-bottom:10px">
+            ${d.rating ? `<span class="star">★ ${(+d.rating).toFixed(1)}</span>` : ''}
+            ${d.year ? `<span>${d.year}</span>` : ''}
+            ${d.cert ? `<span class="pill">${esc(d.cert)}</span>` : ''}
+            ${d.runtime ? `<span>${runtime(d.runtime)}</span>` : ''}
+            ${d.seasons?.length ? `<span>${d.seasons.length} Season${d.seasons.length === 1 ? '' : 's'}</span>` : ''}
+            ${d.uhd ? '<span class="pill uhd">4K</span>' : ''}
+          </div>
+          ${d.scores ? `<div class="scores">${d.scores.imdb ? `<span class="score imdb"><b>IMDb</b> ${esc(d.scores.imdb)}</span>` : ''}${d.scores.rt ? `<span class="score rt"><b>${parseInt(d.scores.rt) >= 60 ? '🍅' : '🤢'}</b> ${esc(d.scores.rt)}</span>` : ''}${d.scores.mc ? `<span class="score mc"><b>MC</b> ${esc(d.scores.mc)}</span>` : ''}${d.scores.awards && /won|win/i.test(d.scores.awards) ? `<span class="score aw">🏆 ${esc(d.scores.awards.split('.')[0])}</span>` : ''}</div>` : ''}
+          ${d.tagline ? `<p class="tagline">${esc(d.tagline)}</p>` : ''}
+          <p class="overview">${esc(d.overview || 'No description available.')}</p>
+          <div class="facts" style="margin-top:12px">
+            ${d.genres?.length ? `<div><b>Genres:</b> ${esc(d.genres.join(', '))}</div>` : ''}
+            ${d.director ? `<div><b>Director:</b> ${esc(d.director)}</div>` : ''}
+            ${d.network ? `<div><b>Network:</b> ${esc(d.network)}${d.status ? ` · ${esc(d.status)}` : ''}</div>` : ''}
+            ${d.platforms?.length ? `<div><b>Available on:</b> ${esc(d.platforms.join(', '))}</div>` : ''}
+          </div>
+          ${d.trailer ? `<div style="margin-top:14px"><button type="button" class="btn btn-ghost btn-sm" id="pdTrailer">${I.film}<span>Watch Trailer Here</span></button><div id="pdTrailerHost"></div></div>` : ''}
+        </div>
+      </div>
+
+      <div class="pd-card">
+        <div class="pd-card-hd"><h4>Cast X-Ray</h4><span class="muted">Click any actor to explore their library</span></div>
+        ${d.castIds?.length ? `<div class="pd-cast-pills">${d.castIds.slice(0, 14).map((c) =>
+          `<button type="button" class="pd-cast-pill ${dockCastActor?.id === c.id ? 'on' : ''}" data-pdcast="${c.id}" data-pdcast-name="${esc(c.name)}">${c.photo ? `<img src="${esc(c.photo)}" alt="" loading="lazy" onerror="this.remove()">` : ''}<span><b>${esc(c.name)}</b>${c.role ? `<small>${esc(c.role)}</small>` : ''}</span></button>`
+        ).join('')}</div>`
+        : d.cast?.length ? `<div class="muted">${esc(d.cast.join(', '))}</div>`
+        : '<div class="muted">No cast metadata available.</div>'}
+        <div id="pdCastPanel"></div>
+      </div>
+    </div>`;
+
+    if ($('#pdList', body)) $('#pdList', body).onclick = async (ev) => {
+      d.inList = !d.inList; await post('/api/list', { key: listKey, on: d.inList, item: cardObj }).catch(() => {});
+      invalidateCache('/api/mylist', '/api/home');
+      ev.currentTarget.classList.toggle('on', d.inList); ev.currentTarget.innerHTML = d.inList ? I.check : I.plus;
+      toast(d.inList ? 'Added to My List' : 'Removed from My List');
+    };
+    const rateInDock = (v) => async () => {
+      const nv = d.myRating === v ? 0 : v; await rateItem(cardObj, nv); d.myRating = nv;
+      $('#pdUp', body)?.classList.toggle('on', nv > 0); $('#pdDown', body)?.classList.toggle('on', nv < 0);
+    };
+    if ($('#pdUp', body)) { $('#pdUp', body).onclick = rateInDock(1); $('#pdDown', body).onclick = rateInDock(-1); }
+    if ($('#pdWatched', body)) $('#pdWatched', body).onclick = async (ev) => {
+      d.watched = !d.watched; await post('/api/watched', { mt: isSeries ? 'tv' : 'movie', tmdb: d.tmdb, on: d.watched, title: d.title }).catch(() => {});
+      ev.currentTarget.classList.toggle('on', d.watched); toast(d.watched ? 'Marked as watched' : 'Marked as unwatched');
+    };
+    if ($('#pdFollow', body)) $('#pdFollow', body).onclick = async (ev) => {
+      d.following = !d.following; await post('/api/follow', { sid: d.id || o.sid, on: d.following, item: cardObj }).catch(() => {});
+      ev.currentTarget.classList.toggle('on', d.following); ev.currentTarget.innerHTML = d.following ? I.bellOn : I.bell;
+      toast(d.following ? `Following ${d.title}` : 'Stopped following');
+    };
+    if ($('#pdTrailer', body)) $('#pdTrailer', body).onclick = () => {
+      const host = $('#pdTrailerHost', body); if (!host) return;
+      if (host.innerHTML) { host.innerHTML = ''; return; }
+      if (video && !video.paused) video.pause();
+      host.innerHTML = `<div class="pd-trailer-box"><iframe src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(d.trailer)}?autoplay=1&rel=0" allow="autoplay; fullscreen" allowfullscreen></iframe><button type="button" class="btn btn-ghost btn-sm" id="pdTrClose">Close Trailer</button></div>`;
+      $('#pdTrClose', host).onclick = () => { host.innerHTML = ''; };
+    };
+
+    const drawActor = async (pid, name) => {
+      const panel = $('#pdCastPanel', body); if (!panel) return;
+      panel.innerHTML = `<div class="pd-actor-box"><div class="muted">Loading ${esc(name)}…</div></div>`;
+      const pdata = await api(`/api/person/${pid}`).catch(() => null);
+      if (!panel.isConnected) return;
+      if (!pdata) { panel.innerHTML = '<div class="pd-actor-box"><div class="muted">Could not load filmography.</div></div>'; return; }
+      dockCastActor = { id: pid, name: pdata.name || name, data: pdata };
+      const titles = [...(pdata.movies || []), ...(pdata.series || [])].slice(0, 12);
+      panel.innerHTML = `<div class="pd-actor-box">
+        <div class="pd-actor-hd">
+          ${pdata.photo ? `<img src="${esc(pdata.photo)}" alt="">` : ''}
+          <div><b>${esc(pdata.name || name)}</b>${pdata.bio ? `<p>${esc(pdata.bio.slice(0, 260))}${pdata.bio.length > 260 ? '…' : ''}</p>` : ''}</div>
+          <button type="button" class="pbtn" id="pdActClose" title="Close">${I.close}</button>
+        </div>
+        ${titles.length ? `<div class="pd-actor-lbl">In Your Library (${titles.length})</div>
+          <div class="pd-mini-grid">${titles.map((t) => `<button type="button" class="pd-mini-card" data-pdjump-k="${t.k}" data-pdjump-id="${t.id}">
+            ${t.poster ? `<img src="${esc(t.poster)}" alt="" loading="lazy">` : '<div class="pd-ph"></div>'}
+            <span><b>${esc(t.title)}</b><small>${[t.year, t.uhd ? '4K' : ''].filter(Boolean).join(' · ')}</small></span>
+          </button>`).join('')}</div>` : '<div class="muted" style="margin-top:8px">No other titles in your library.</div>'}
+      </div>`;
+      $('#pdActClose', panel).onclick = () => { dockCastActor = null; panel.innerHTML = ''; $$('[data-pdcast]', body).forEach((x) => x.classList.remove('on')); };
+      $$('[data-pdjump-id]', panel).forEach((b) => (b.onclick = () => {
+        dockTab = 'more';
+        openDockPreview({ k: b.dataset.pdjumpK, id: +b.dataset.pdjumpId });
+        renderDock();
+      }));
+    };
+    $$('[data-pdcast]', body).forEach((b) => (b.onclick = () => {
+      $$('[data-pdcast]', body).forEach((x) => x.classList.toggle('on', x === b));
+      drawActor(+b.dataset.pdcast, b.dataset.pdcastName);
+    }));
+    if (dockCastActor?.id && d.castIds?.some((c) => c.id === dockCastActor.id)) {
+      drawActor(dockCastActor.id, dockCastActor.name);
+    }
+  }
+
+  async function openDockPreview(it) {
+    if (!it?.id) return;
+    dockPreview = { loading: true, it };
+    renderDockPreviewBox();
+    const d = await api(it.k === 's' ? `/api/series/${it.id}` : `/api/movie/${it.id}`).catch(() => null);
+    if (!dockPreview || dockPreview.it.id !== it.id) return;
+    dockPreview = d ? { loading: false, it, d } : null;
+    renderDockPreviewBox();
+  }
+  function renderDockPreviewBox() {
+    const host = $('#pdPreviewHost', el); if (!host) return;
+    if (!dockPreview) { host.innerHTML = ''; return; }
+    if (dockPreview.loading) { host.innerHTML = '<div class="pd-preview"><div class="muted">Loading title preview…</div></div>'; return; }
+    const { it, d } = dockPreview;
+    const isS = d.kind === 'series';
+    const nu = d.nextUp;
+    const playTxt = isS && nu ? `Play S${nu.season}:E${nu.n} (Stay Fullscreen)` : (d.resume > 30 ? `Resume ${fmtTime(d.resume)} (Stay Fullscreen)` : 'Play Now (Stay Fullscreen)');
+    host.innerHTML = `<div class="pd-preview">
+      ${d.backdrop || d.poster ? `<img class="pd-prev-img" src="${esc(d.backdrop || d.poster)}" alt="">` : ''}
+      <div class="pd-prev-info">
+        <div class="pd-prev-top"><b>${esc(d.title)}</b>${d.year ? `<span>${d.year}</span>` : ''}${d.rating ? `<span class="star">★ ${(+d.rating).toFixed(1)}</span>` : ''}${d.uhd ? '<span class="pill uhd">4K</span>' : ''}</div>
+        <p>${esc((d.overview || '').slice(0, 220))}${(d.overview || '').length > 220 ? '…' : ''}</p>
+        <div class="pd-prev-acts">
+          <button type="button" class="btn btn-primary btn-sm" id="pdPrevPlay">${I.play}<span>${esc(playTxt)}</span></button>
+          <button type="button" class="btn btn-ghost btn-sm" id="pdPrevOpen">↗ Open Full Page</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="pdPrevClose">Dismiss</button>
+        </div>
+      </div>
+    </div>`;
+    $('#pdPrevClose', host).onclick = () => { dockPreview = null; host.innerHTML = ''; };
+    $('#pdPrevPlay', host).onclick = () => {
+      dockPreview = null; el.scrollTop = 0;
+      if (isS) {
+        const flat = d.seasons.flatMap((s) => s.episodes.map((e) => ({ ...e, season: s.n })));
+        const ep = nu || flat[0];
+        if (ep) playEpisode(d, flat, ep, ep.progress < 0.94 ? (ep.resume || 0) : 0);
+      } else {
+        playMovie(d, d.best ?? d.id, d.resume > 30 && (!d.duration || d.resume / d.duration < 0.94) ? d.resume : 0);
+      }
+    };
+    $('#pdPrevOpen', host).onclick = async () => {
+      dockPreview = null;
+      await close();
+      openDetail({ k: isS ? 's' : 'm', id: d.id, title: d.title });
+    };
+  }
+
+  async function renderDockMore(body) {
+    const me = o;
+    body.innerHTML = '<div id="pdPreviewHost"></div><div class="pd-loading"><div class="spinner" style="position:static;margin:0 auto 12px"></div>Loading recommendations…</div>';
+    renderDockPreviewBox();
+    const [d, cw] = await Promise.all([
+      ensureDockDetail(),
+      dockCwItems ? Promise.resolve(dockCwItems) : api('/api/continue').then((r) => r?.items || []).catch(() => []),
+    ]);
+    if (o !== me || dockTab !== 'more') return;
+    dockCwItems = cw;
+    const sim = (d?.similar || []).slice(0, 12);
+    const otherCw = (cw || []).filter((x) => !(x.id === o.id || (o.sid && x.sid === o.sid) || (o.item?.id && x.id === o.item.id))).slice(0, 10);
+
+    body.innerHTML = `<div id="pdPreviewHost"></div>
+      ${sim.length ? `<div class="pd-card" style="margin-bottom:18px">
+        <div class="pd-card-hd"><h4>More Like ${esc(o.title)}</h4><span class="muted">Click any title to preview &amp; play without leaving fullscreen</span></div>
+        <div class="pd-more-grid">${sim.map((it) => `<button type="button" class="pd-poster" data-pdsim-k="${esc(it.k)}" data-pdsim-id="${it.id}">
+          <div class="pd-poster-img">${it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy">` : ''}${it.uhd ? '<span class="badge4k">4K</span>' : ''}${it.rating ? `<span class="pd-pr">★ ${(+it.rating).toFixed(1)}</span>` : ''}</div>
+          <b>${esc(it.title)}</b><small>${esc(it.year || '')}</small>
+        </button>`).join('')}</div>
+      </div>` : ''}
+      ${otherCw.length ? `<div class="pd-card">
+        <div class="pd-card-hd"><h4>Jump to Continue Watching</h4><span class="muted">Switch seamlessly in fullscreen</span></div>
+        <div class="pd-cw-grid">${otherCw.map((it, idx) => `<button type="button" class="pd-cw-card" data-pdcw="${idx}">
+          <div class="pd-cw-th">${it.backdrop || it.poster ? `<img src="${esc(it.backdrop || it.poster)}" alt="" loading="lazy">` : ''}${it.progress ? `<div class="pd-ep-bar"><i style="width:${Math.round(it.progress * 100)}%"></i></div>` : ''}</div>
+          <div class="pd-cw-meta"><b>${esc(it.title)}</b><small>${esc(it.sub || (it.resume ? `Resume ${fmtTime(it.resume)}` : ''))}</small></div>
+        </button>`).join('')}</div>
+      </div>` : (!sim.length ? '<div class="pd-empty">No recommendations available yet.</div>' : '')}`;
+
+    renderDockPreviewBox();
+    $$('[data-pdsim-id]', body).forEach((b) => (b.onclick = () => openDockPreview({ k: b.dataset.pdsimK, id: +b.dataset.pdsimId })));
+    $$('[data-pdcw]', body).forEach((b) => (b.onclick = () => {
+      const it = otherCw[+b.dataset.pdcw]; if (!it) return;
+      el.scrollTop = 0;
+      resumeItem(it);
+    }));
   }
 
   async function open(opts) {
@@ -4562,12 +5637,30 @@ const Player = (() => {
     clearTimeout(hudSeekTimer); hudSeekDir = 0; hudSeekAccum = 0; clearTimeout(clickTimer); clickTimer = null; lastPosStateAt = 0;
     liveBack = 0; liveBufSecs = 0; liveBehind = 0; livePausedAt = 0; clearInterval(livePollTimer); clearTimeout(liveEpgTimer); clearTimeout(liveBannerTimer);
     attempts = buildAttempts(); ai = 0; retries = 0; failed = new Set(); hitches = 0; lastQ = null; lastFreeze = 0;
+    const hasDock = !o.live;
+    dockDetail = o.detail || null; dockDetailLoading = false; dockCwItems = null;
+    dockPreview = null; dockCastActor = null; dockEpQuery = ''; dockEpFilter = 'all'; dockShowSubOnly = false;
+    dockSeason = o.season ?? dockDetail?.seasons?.[0]?.n ?? null;
+    dockTab = o.kind === 'series' ? 'episodes' : 'chapters';
+    abLoop = { a: null, b: null };
+    clearInterval(dockStatsTimer); dockStatsTimer = null;
     const canLast = o.live && LAST_LIVE && LAST_LIVE.id !== o.id;
     const hasPip = !!(document.pictureInPictureEnabled && !document.pictureInPictureElement);
     const savedVol = Math.max(0, Math.min(1, +localGet('vol', 1)));
     const savedMuted = localGet('muted', '0') === '1';
     el.tabIndex = -1;
-    el.innerHTML = `<video playsinline></video>
+    el.scrollTop = 0;
+    el.innerHTML = `<div class="p-stage" id="pStage">
+      <div class="p-video-shell" id="pVideoShell">
+        <video playsinline></video>
+        ${hasDock ? `<div class="p-mini-ctl" id="pMiniCtl" aria-label="Corner mini player controls">
+          <button type="button" class="pmini-btn" id="pmPlay" title="Play / Pause">${I.pause}</button>
+          <button type="button" class="pmini-btn" id="pmMute" title="Mute">${volIcon(savedVol, savedMuted)}</button>
+          <span class="pmini-spacer"></span>
+          <button type="button" class="pmini-btn pmini-back" id="pmExpand" title="Return to full video (Esc)">${I.chevUp}<span>Full Video</span></button>
+          <button type="button" class="pmini-btn" id="pmHide" title="Hide corner preview">${I.close}</button>
+        </div>` : ''}
+      </div>
       <div class="spin-wrap"><div class="spinner"></div><div class="spin-lbl">Loading…</div></div>
       <div class="p-osd-center" aria-hidden="true"></div>
       <div class="p-osd-seek left" aria-hidden="true"></div>
@@ -4590,8 +5683,9 @@ const Player = (() => {
             ${canLast ? `<button class="pbtn pbtn-txt" id="pLast" title="Last channel: ${esc(LAST_LIVE.title)} (L)">⇄ Last</button>` : ''}
             ${o.live ? `<button class="pbtn pbtn-txt" id="pGuide" title="Mini-guide & live scores (G)">Guide</button>` : ''}
             ${o.live ? `<button class="pbtn pbtn-txt" id="pRec" title="Record live channel (DVR)">● REC</button>` : ''}
-            <div class="vol-wrap"><button class="pbtn" id="pMute" title="Mute (M · Scroll wheel for volume)">${volIcon(savedVol, savedMuted)}</button><input class="vol" id="pVol" type="range" min="0" max="1" step="0.01" value="${savedMuted ? 0 : savedVol}" title="Volume (Scroll wheel or ↑ / ↓)" aria-label="Volume"></div>
+            <div class="vol-wrap"><button class="pbtn" id="pMute" title="Mute (M · Scroll wheel on Vol bar or Shift+Scroll)">${volIcon(savedVol, savedMuted)}</button><input class="vol" id="pVol" type="range" min="0" max="1" step="0.01" value="${savedMuted ? 0 : savedVol}" title="Volume (Scroll here, Shift+Scroll, or ↑ / ↓)" aria-label="Volume"></div>
             <button type="button" class="time-btn" id="pTime" title="Click to toggle remaining time"></button><span class="spacer"></span>
+            ${hasDock ? `<button class="pbtn pbtn-txt" id="pDockBtn" title="${o.kind === 'series' ? 'Episodes, Chapters & Cast (E · Scroll down)' : 'Chapters, Cast & Details (E · Scroll down)'}">${I.episodes}<span>${o.kind === 'series' ? 'Episodes' : 'More'}</span></button>` : ''}
             <select id="pSubs" hidden title="Subtitles (C)"></select>
             <select id="pAudio" hidden title="Audio track (A)"></select>
             <select id="pSrc" hidden title="${o.live ? 'Backup feeds' : 'Version'}"></select>
@@ -4604,8 +5698,14 @@ const Player = (() => {
             ${hasPip ? `<button class="pbtn" id="pPip" title="Picture-in-Picture (Shift+P)">${I.pip}</button>` : ''}
             <button class="pbtn" id="pCast" title="Play on a TV">${I.cast}</button>
             <button class="pbtn" id="pFull" title="Fullscreen (F)">${document.fullscreenElement ? I.unfull : I.full}</button>
-          </div></div></div>`;
+          </div>
+          ${hasDock ? `<div class="p-cue-wrap"><button type="button" class="p-scroll-cue" id="pScrollCue" title="Scroll down or press E">${I.chevDown}<span>${o.kind === 'series' ? 'Scroll down for Episodes, Chapters & Cast' : 'Scroll down for Chapters, Cast & More'}</span></button></div>` : ''}
+        </div></div>
+    </div>
+    ${hasDock ? '<section class="p-dock" id="pDock" aria-label="In-player episodes and details"></section>' : ''}`;
     el.hidden = false;
+    el.classList.toggle('has-dock', hasDock);
+    el.classList.remove('dock-open', 'mini-hidden');
     el.classList.toggle('spoiler-free', !!o.spoilerFree);
     el.classList.remove('zoom-fill', 'zoom-110');
     el.classList.toggle('sub-sm', subSize === 'sm');
@@ -4740,6 +5840,7 @@ const Player = (() => {
       const f = +localGet('fps.' + o.id, 0); o.fps = f || 0; await matchDisplay(f, false); if (!o || o !== opts) return;
     }
     renderSources(); setMediaSession();
+    if (isDockOpen()) renderDock();
     load({ target: offset });
     saveTimer = setInterval(save, 10000);
     if (!o.live && !o.catchup) {
@@ -4871,7 +5972,7 @@ const Player = (() => {
     btn.id = 'pUndoSkip';
     btn.className = 'skip-undo';
     btn.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn btn-ghost btn-sm" id="pUndoBtn">Undo <kbd>U</kbd></button>`;
-    el.appendChild(btn);
+    stageHost().appendChild(btn);
     $('#pUndoBtn', btn).onclick = (e) => { e.stopPropagation(); undoLastSkip(); };
     const timer = setTimeout(clearUndoSkip, 7500);
     lastAutoSkip = { sk, from: fromPos, label, timer };
@@ -4995,10 +6096,16 @@ const Player = (() => {
     if (!o) return;
     if (o.live) { updateLiveEdgeUi(); return; }
     const p = pos();
+    // A-B scene loop (instant 0ms repeat inside MSE buffer)
+    if (abLoop.a !== null && abLoop.b !== null && abLoop.b > abLoop.a + 0.5 && started && p >= abLoop.b) {
+      seekTo(abLoop.a);
+      return;
+    }
     updateBufferedBar();
+    syncDockLiveBar();
     const sk = SKIPS.find((c) => p >= c.s && p < c.e - 2);
     let btn = $('#pSkip', el);
-    if (sk && !btn) { btn = document.createElement('button'); btn.id = 'pSkip'; btn.className = 'btn btn-primary skip-btn'; el.appendChild(btn); }
+    if (sk && !btn) { btn = document.createElement('button'); btn.id = 'pSkip'; btn.className = 'btn btn-primary skip-btn'; stageHost().appendChild(btn); }
     if (btn) {
       if (!sk) btn.remove();
       else {
@@ -5050,7 +6157,8 @@ const Player = (() => {
   // true end credits are detected and autoSkipCredits is on; gentle 10s on mixed-ed or unknown credits).
   function showNextUp() {
     nextShown = true;
-    const auto = localGet('autoplay', '1') === '1'; const ask = AUTOPLAY.chain >= 10;
+    const stopAfterEp = sleepMode === 'ep';
+    const auto = !stopAfterEp && localGet('autoplay', '1') === '1'; const ask = AUTOPLAY.chain >= 10;
     const hasKnownCredits = !!(credits && duration && credits > duration * 0.55);
     const fastCredits = auto && !ask && hasKnownCredits && !creditsMixed && localGet('autoSkipCredits', '1') === '1';
     const canSkipEd = !!(hasPostCredits && creditsEnd && duration && creditsEnd < duration - 12 && pos() < creditsEnd - 4);
@@ -5058,7 +6166,7 @@ const Player = (() => {
     const n = document.createElement('div'); n.className = 'next-up';
     n.innerHTML = `${o.next.still ? `<img src="${esc(o.next.still)}" alt="">` : ''}<div><small>${ask ? 'Still watching?' : fastCredits ? `Skipping ${credNoun} · Up next` : 'Up next'}</small><b>${esc(o.next.label)}</b></div>
       <div class="nu-btns"><button class="btn btn-primary btn-sm" id="nuPlay">${I.play}<span>${ask ? 'Keep watching' : 'Play now'}</span></button>${canSkipEd ? '<button class="btn btn-ghost btn-sm" id="nuPost">Post-credits →</button>' : ''}<button class="btn btn-ghost btn-sm" id="nuStay">${credits ? `Watch ${credNoun}` : 'Dismiss'}</button></div>`;
-    el.appendChild(n);
+    stageHost().appendChild(n);
     let left = fastCredits ? 3 : 10; let t = null;
     const go = (byUser) => { clearInterval(t); if (byUser) AUTOPLAY.chain = 0; else AUTOPLAY.chain++; o.next.go(); };
     $('#nuPlay', n).onclick = () => go(true);
@@ -5131,14 +6239,22 @@ const Player = (() => {
       // the stream stopped well before the end (connection dropped): that's not the end of the film
       const realEnd = credits && credits > duration * 0.55 ? credits - 30 : duration - 90;
       if (duration && pos() < realEnd && resumeHere()) return;
-      save(); if (o.next && localGet('autoplay', '1') === '1' && AUTOPLAY.chain < 10) { AUTOPLAY.chain++; o.next.go(); } else close();
+      save();
+      if (sleepMode === 'ep') {
+        clearSleepTimer(false);
+        showOsd('Sleep timer: Stopped after episode');
+        toast('⏱ Sleep timer finished at the end of the episode');
+        return;
+      }
+      if (o.next && localGet('autoplay', '1') === '1' && AUTOPLAY.chain < 10) { AUTOPLAY.chain++; o.next.go(); } else close();
     });
-    video.addEventListener('pause', () => { $('#pPlay').innerHTML = I.play; pausedSaver(); wake(); });
-    video.addEventListener('play', () => { $('#pPlay').innerHTML = I.pause; clearTimeout(saverTimer); wake(); });
-    video.addEventListener('volumechange', syncVolUi);
+    video.addEventListener('pause', () => { $('#pPlay').innerHTML = I.play; pausedSaver(); wake(); syncDockLiveBar(); });
+    video.addEventListener('play', () => { $('#pPlay').innerHTML = I.pause; clearTimeout(saverTimer); wake(); syncDockLiveBar(); });
+    video.addEventListener('volumechange', () => { syncVolUi(); syncDockLiveBar(); });
     $('#pBack').onclick = () => close();
     $('#pPlay').onclick = () => togglePlay(false);
     video.onclick = () => {
+      if (isDockOpen()) { closeDock(); return; }
       if (closePopovers()) return;
       clearTimeout(clickTimer);
       clickTimer = setTimeout(() => { clickTimer = null; togglePlay(true); }, 210);
@@ -5146,7 +6262,18 @@ const Player = (() => {
     video.ondblclick = (e) => {
       e.preventDefault();
       clearTimeout(clickTimer); clickTimer = null;
+      if (isDockOpen()) return closeDock();
       fullscreen();
+    };
+    if ($('#pDockBtn')) $('#pDockBtn').onclick = () => toggleDock();
+    if ($('#pScrollCue')) $('#pScrollCue').onclick = () => openDock();
+    if ($('#pmPlay')) $('#pmPlay').onclick = (e) => { e.stopPropagation(); togglePlay(false); syncDockLiveBar(); };
+    if ($('#pmMute')) $('#pmMute').onclick = (e) => { e.stopPropagation(); toggleMute(true); syncDockLiveBar(); };
+    if ($('#pmExpand')) $('#pmExpand').onclick = (e) => { e.stopPropagation(); closeDock(); };
+    if ($('#pmHide')) $('#pmHide').onclick = (e) => { e.stopPropagation(); el.classList.add('mini-hidden'); renderDockHeaderOnly(); };
+    el.onscroll = () => {
+      if (dockScrollRaf) return;
+      dockScrollRaf = requestAnimationFrame(() => { dockScrollRaf = 0; syncDockScrollState(); });
     };
     $('#pFull').onclick = fullscreen;
     $('#pMute').onclick = () => toggleMute(true);
@@ -5261,7 +6388,7 @@ const Player = (() => {
       el.classList.remove('idle');
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
-        if (video && !video.paused && !hoveringCtrl && !draggingSeek && !hasOpenPopover()) el.classList.add('idle');
+        if (video && !video.paused && !hoveringCtrl && !draggingSeek && !hasOpenPopover() && !isDockOpen()) el.classList.add('idle');
       }, oled() ? 2500 : 3000);
       if (video?.paused) pausedSaver();
     };
@@ -5276,7 +6403,7 @@ const Player = (() => {
   let casting = null; let castPoll;
   async function castMenu() {
     const old = $('.cast-menu', el); if (old) return old.remove();
-    const m = document.createElement('div'); m.className = 'cast-menu'; m.innerHTML = '<b>Play on</b><div class="muted">Looking for TVs…</div>'; el.appendChild(m);
+    const m = document.createElement('div'); m.className = 'cast-menu'; m.innerHTML = '<b>Play on</b><div class="muted">Looking for TVs…</div>'; stageHost().appendChild(m);
     const chrome = video?.remote && typeof video.remote.prompt === 'function';
     const r = await api('/api/cast/devices').catch(() => ({ devices: [] }));
     if (!m.isConnected) return;
@@ -5442,6 +6569,9 @@ const Player = (() => {
     Mse.destroy();
     clearAiSubJob(); clearDvrTimer(); dvrRec = null; clearTimeout(castVolTimer);
     clearInterval(livePollTimer); clearInterval(vodPollTimer); vodPollTimer = null; clearTimeout(spinDelayTimer); spinDelayTimer = null; clearTimeout(liveEpgTimer); clearTimeout(liveBannerTimer);
+    clearInterval(dockStatsTimer); dockStatsTimer = null;
+    if (!switching) clearSleepTimer(false);
+    abLoop = { a: null, b: null };
     if (casting) { casting = null; clearInterval(castPoll); post('/api/cast/control', { action: 'stop' }).catch(() => {}); }
     if (pro) { pro = null; clearInterval(proPoll); post('/api/mpv/stop', {}).catch(() => {}); }
     clearInterval(statsTimer); clearInterval(shiftTimer); clearTimeout(saverTimer); clearTimeout(replaySubTimer); replayPrevSub = null; lastBytes = null; el.style.removeProperty('--shift');
@@ -5460,7 +6590,7 @@ const Player = (() => {
       post('/api/display/restore', {}).catch(() => {});
       if (PLAYER_STATE.open) { PLAYER_STATE.open = false; if (history.state?.player) { PLAYER_STATE.ignorePop = true; history.back(); } }
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-      el.hidden = true; el.innerHTML = ''; el.classList.remove('zoom-fill', 'zoom-110', 'sub-sm', 'sub-lg'); document.body.style.overflow = modal.hidden ? '' : 'hidden'; document.body.classList.remove('playing');
+      el.hidden = true; el.innerHTML = ''; el.classList.remove('zoom-fill', 'zoom-110', 'sub-sm', 'sub-lg', 'has-dock', 'dock-open', 'mini-hidden'); document.body.style.overflow = modal.hidden ? '' : 'hidden'; document.body.classList.remove('playing');
       if (typeof pushRemoteState === 'function') pushRemoteState(true);
       if (/^#\/(home|mylist)?$/.test(location.hash) || !location.hash) route();
     }
@@ -5477,12 +6607,46 @@ const Player = (() => {
     focusPlayer();
   });
 
-  // Global wheel volume control: works anywhere on the player except inside scrollable menus/drawers
+  // Smart wheel control:
+  // - Over volume bar (.vol-wrap) or Shift+Scroll: ALWAYS volume up/down!
+  // - On VOD with default wheelMode='dock': scroll down glides smoothly into the Fullscreen Theater Panel
+  //   (Episodes, Chapters, Bookmarks, Stream, Cast X-Ray, More); scroll up from top of panel returns to full video!
+  // - On Live TV or wheelMode='vol': wheel adjusts volume over video while still allowing native scrolling inside open panels.
   window.addEventListener('wheel', (e) => {
     if (el.hidden || !o || document.querySelector('.saver')) return;
     if (e.ctrlKey || e.metaKey) return;
-    if (e.target && typeof e.target.closest === 'function' && e.target.closest('.live-drawer, .extsub-menu, .cast-menu, .p-menu, .p-help, .stats, .p-msg')) return;
+    const tgt = e.target;
+    const hasClosest = !!(tgt && typeof tgt.closest === 'function');
+    if (hasClosest && tgt.closest('.live-drawer, .extsub-menu, .cast-menu, .p-menu, .p-help, .stats, .p-msg, .pd-sleep-pop')) return;
     if (!video || !e.deltaY) return;
+
+    const onVolCtl = hasClosest && !!tgt.closest('.vol-wrap');
+    const inDock = hasClosest && !!tgt.closest('.p-dock');
+    const forceVol = onVolCtl || e.shiftKey;
+
+    if (!forceVol && !o.live && wheelMode !== 'vol') {
+      const stageH = $('#pStage', el)?.offsetHeight || el.clientHeight || window.innerHeight;
+      // At full-bleed video: deliberate scroll down glides straight into the Theater Panel
+      if (el.scrollTop < 40) {
+        if (e.deltaY > 12) {
+          e.preventDefault();
+          openDock();
+        }
+        return;
+      }
+      // At top edge of Theater Panel: scrolling up glides cleanly back to full-bleed video
+      if (el.scrollTop <= stageH + 28 && e.deltaY < -12 && performance.now() - dockOpenedAt > 420) {
+        e.preventDefault();
+        closeDock();
+        return;
+      }
+      // Deeper inside the Theater Panel: native smooth scrolling
+      return;
+    }
+
+    // In wheelMode='vol' when Theater Panel is open: let scrolling inside .p-dock scroll naturally
+    if (!forceVol && !o.live && inDock) return;
+
     e.preventDefault();
     wheelAcc += e.deltaY;
     clearTimeout(wheelResetTimer);
@@ -5505,9 +6669,12 @@ const Player = (() => {
 
     const tgt = e.target;
     const inPlayer = !!(tgt && typeof tgt.closest === 'function' && tgt.closest('#player'));
-    // Never hijack typing in an actual text input INSIDE the player; blur stray inputs outside the player
+    // Never hijack typing in an actual text input INSIDE the player; Esc blurs input cleanly
     if (tgt && ((tgt.tagName === 'INPUT' && tgt.type !== 'range') || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable)) {
-      if (inPlayer) return;
+      if (inPlayer) {
+        if (k === 'escape') { e.preventDefault(); e.stopPropagation(); tgt.blur(); focusPlayer(); }
+        return;
+      }
       try { tgt.blur(); } catch {}
     }
 
@@ -5544,18 +6711,23 @@ const Player = (() => {
 
     const stop = () => { e.preventDefault(); e.stopPropagation(); if (e.isTrusted) AUTOPLAY.chain = 0; Saver.touch?.(); };
 
-    // Escape / Backspace layered close
+    // Escape / Backspace layered close: popovers -> Theater Dock -> exit player
     if (k === 'escape') {
       if (closePopovers()) { stop(); return; }
+      if (isDockOpen()) { stop(); closeDock(); return; }
       if (!document.fullscreenElement) { stop(); close(); }
       return;
     }
     if (k === 'backspace') {
       stop();
       if (closePopovers()) return;
+      if (isDockOpen()) { closeDock(); return; }
       if (!document.fullscreenElement) close();
       return;
     }
+
+    // Episodes / Theater Dock toggle (E)
+    if (k === 'e' && !o.live) { stop(); toggleDock(); return; }
 
     // Help overlay toggle
     if (e.key === '?' || e.key === '/') { stop(); toggleShortcutsHelp(); return; }
@@ -5572,15 +6744,22 @@ const Player = (() => {
       return;
     }
 
-    // Volume & Live channel zap
+    // Volume, Theater Dock scroll & Live channel zap
     if (k === 'arrowup') {
       stop();
+      if (isDockOpen() && !e.shiftKey) {
+        const stageH = $('#pStage', el)?.offsetHeight || el.clientHeight || window.innerHeight;
+        if (el.scrollTop <= stageH + 60) closeDock();
+        else el.scrollBy({ top: -180, behavior: 'smooth' });
+        return;
+      }
       if (o.live && (e.shiftKey || isTvNav) && o.channels?.length > 1) zap(-1);
       else stepVolume(0.05);
       return;
     }
     if (k === 'arrowdown') {
       stop();
+      if (isDockOpen() && !e.shiftKey) { el.scrollBy({ top: 180, behavior: 'smooth' }); return; }
       if (o.live && (e.shiftKey || isTvNav) && o.channels?.length > 1) zap(1);
       else stepVolume(-0.05);
       return;
