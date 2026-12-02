@@ -18,7 +18,8 @@ use std::time::Duration;
 static DUB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn app_port(app: &App) -> u16 {
-    std::env::var("TV_PORT").ok().and_then(|p| p.parse().ok())
+    crate::util::env_any(&["PHOSPHOR_PORT", "TV_PORT"])
+        .and_then(|p| p.parse().ok())
         .unwrap_or_else(|| app.cfg.get("port").as_u64().unwrap_or(7878) as u16)
 }
 
@@ -805,12 +806,43 @@ pub fn dub_watch_set(app: &App, b: &Value) -> Value {
     json!({ "ok": true, "watching": on, "items": dub_watch_list(app)["items"] })
 }
 
+/// Single-connection IPTV guard: true only when NO playback, spool, slot lease, or DVR recording is active.
+fn is_playback_idle_flags(
+    stream_active: bool,
+    mpv_running: bool,
+    livebuf_active: bool,
+    livebuf_recording: bool,
+    spool_connected: bool,
+    slot_busy: bool,
+) -> bool {
+    !stream_active
+        && !mpv_running
+        && !livebuf_active
+        && !livebuf_recording
+        && !spool_connected
+        && !slot_busy
+}
+
+fn is_playback_idle(app: &Arc<App>) -> bool {
+    is_playback_idle_flags(
+        app.stream.is_active(),
+        crate::mpv::running(app),
+        crate::livebuf::is_active(),
+        crate::livebuf::is_recording(),
+        crate::spool::is_connected(),
+        crate::slot::is_busy(),
+    )
+}
+
+fn is_worker_idle(app: &Arc<App>) -> bool {
+    is_playback_idle(app) && now_ms() - app.stream.last_stop() > 120_000
+}
+
 /// Re-probes episodes/films in `state.dubWatch` once every 24h while completely idle.
 /// Fires an on-screen + Windows alert the moment an English dub track appears!
 pub async fn check_dub_watches(app: &Arc<App>) {
     use std::sync::atomic::Ordering::SeqCst;
-    let idle = |app: &Arc<App>| !app.stream.is_active() && !crate::mpv::running(app) && !crate::livebuf::is_active() && now_ms() - app.stream.last_stop() > 120_000;
-    if !idle(app) { return; }
+    if !is_worker_idle(app) { return; }
     let now = now_ms();
     let due: Vec<Value> = app.state.read(|st| {
         st["dubWatch"].as_object().map(|m| {
@@ -821,8 +853,9 @@ pub async fn check_dub_watches(app: &Arc<App>) {
     let ua = app.cfg.str("userAgent");
     let link = format!("http://localhost:{}/#/anime", app_port(app));
     for w in due.into_iter().take(4) {
-        if !idle(app) { return; }
+        if !is_worker_idle(app) { return; }
         match app.account(true).await { Ok(a) if a.active == 0 => {} _ => return }
+        if !is_worker_idle(app) { return; }
         let kind = if s(&w["kind"]) == "movie" { "movie" } else { "series" };
         let id = w["id"].as_i64().unwrap_or(0);
         let w_sid = w["sid"].as_i64().filter(|&x| x > 0);
@@ -833,6 +866,7 @@ pub async fn check_dub_watches(app: &Arc<App>) {
         let url = app.xc.stream_url(kind, &id.to_string(), &ext, false);
         let probed = {
             let _busy = BusyGuard(&app.skips.busy);
+            if !is_worker_idle(app) { return; }
             app.skips.cancel.store(false, SeqCst);
             app.stream.evict_probe(&url);
             tokio::select! {
@@ -868,7 +902,7 @@ pub async fn check_dub_watches(app: &Arc<App>) {
 /// ONLY when nothing is streaming, no other probe/intro job holds `app.skips.busy`, and account has 0 active connections.
 pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) -> Result<Value, String> {
     use std::sync::atomic::Ordering::SeqCst;
-    if app.stream.is_active() || crate::mpv::running(app) || crate::livebuf::is_active() {
+    if !is_playback_idle(app) {
         return Err("Can't verify dubs while something is playing (single-connection account).".into());
     }
     if app.skips.busy.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
@@ -876,7 +910,7 @@ pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) 
     }
     let _busy = BusyGuard(&app.skips.busy);
 
-    let test_mode = std::env::var("TV_TEST_SOURCE").map_or(false, |v| !v.is_empty());
+    let test_mode = crate::util::env_any(&["PHOSPHOR_TEST_SOURCE", "TV_TEST_SOURCE"]).is_some();
     if !test_mode {
         match app.account(true).await {
             Ok(a) if a.active == 0 => {}
@@ -927,7 +961,7 @@ pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) 
     let mut sub_only = 0usize;
     let mut results: Vec<Value> = vec![];
     for (sn, en, eid, ext) in picks.into_iter().take(3) {
-        if app.stream.is_active() || crate::mpv::running(app) || crate::livebuf::is_active() { break; }
+        if !is_playback_idle(app) { break; }
         let url = app.xc.stream_url("series", &eid.to_string(), &ext, false);
         app.skips.cancel.store(false, SeqCst);
         let probed = tokio::select! {
@@ -1091,10 +1125,9 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
 /// nothing is playing and the provider account has 0 active connections. Yields immediately.
 pub async fn dub_worker(app: &Arc<App>) {
     use std::sync::atomic::Ordering::SeqCst;
-    let idle = |app: &Arc<App>| !app.stream.is_active() && !crate::mpv::running(app) && !crate::livebuf::is_active() && now_ms() - app.stream.last_stop() > 120_000;
-    if !idle(app) { return; }
+    if !is_worker_idle(app) { return; }
     check_dub_watches(app).await;
-    if !idle(app) { return; }
+    if !is_worker_idle(app) { return; }
     let (tv, mv) = anime_pool(app);
     let top_tv: Vec<Item> = {
         let refs: Vec<&Item> = tv.iter().collect();
@@ -1104,7 +1137,7 @@ pub async fn dub_worker(app: &Arc<App>) {
     let mut todo: Vec<(&'static str, i64, Option<i64>, String)> = vec![];
     for s_it in top_tv {
         if todo.len() >= 12 { break; }
-        if !idle(app) { return; }
+        if !is_worker_idle(app) { return; }
         let info = app.xc_info("get_series_info", "series_id", s_it.id, 6 * 3_600_000).await;
         let mut by_s: std::collections::BTreeMap<i64, Vec<(i64, i64, String)>> = std::collections::BTreeMap::new();
         if let Some(m) = info["episodes"].as_object() {
@@ -1149,12 +1182,14 @@ pub async fn dub_worker(app: &Arc<App>) {
     let ua = app.cfg.str("userAgent");
     let mut changed = false;
     for (kind, id, sid_opt, ext) in todo.into_iter().take(10) {
-        if !idle(app) { return; }
+        if !is_worker_idle(app) { return; }
         match app.account(true).await { Ok(a) if a.active == 0 => {} _ => return }
+        if !is_worker_idle(app) { return; }
         if app.skips.busy.compare_exchange(false, true, SeqCst, SeqCst).is_err() { return; }
         let url = app.xc.stream_url(kind, &id.to_string(), &ext, false);
         let probed = {
             let _busy = BusyGuard(&app.skips.busy);
+            if !is_worker_idle(app) { return; }
             app.skips.cancel.store(false, SeqCst);
             tokio::select! {
                 r = app.stream.probe(&url, &ua) => r,
@@ -1242,5 +1277,16 @@ mod tests {
         assert_eq!(canonical_anime_genre(878), 10765);
         assert_eq!(canonical_anime_genre(14), 10765);
         assert_eq!(canonical_anime_genre(10752), 10768);
+    }
+
+    #[test]
+    fn single_connection_guard_blocks_when_spool_slot_or_recording_active() {
+        assert!(is_playback_idle_flags(false, false, false, false, false, false));
+        assert!(!is_playback_idle_flags(true, false, false, false, false, false));
+        assert!(!is_playback_idle_flags(false, true, false, false, false, false));
+        assert!(!is_playback_idle_flags(false, false, true, false, false, false));
+        assert!(!is_playback_idle_flags(false, false, false, true, false, false));
+        assert!(!is_playback_idle_flags(false, false, false, false, true, false));
+        assert!(!is_playback_idle_flags(false, false, false, false, false, true));
     }
 }

@@ -31,20 +31,60 @@ fn shutdown_notify() -> Arc<Notify> {
     SHUTDOWN.get_or_init(|| Arc::new(Notify::new())).clone()
 }
 
+const RECENT_FAIL_TTL_MS: i64 = 15_000;
+static RECENT_STREAM_FAILS: OnceLock<std::sync::Mutex<HashMap<String, i64>>> = OnceLock::new();
+
+fn recent_fails() -> &'static std::sync::Mutex<HashMap<String, i64>> {
+    RECENT_STREAM_FAILS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn record_stream_fail(url: &str) {
+    if url.is_empty() { return; }
+    let now = now_ms();
+    let mut g = recent_fails().lock().unwrap();
+    g.retain(|_, ts| now - *ts < RECENT_FAIL_TTL_MS);
+    g.insert(url.to_string(), now);
+}
+
+fn was_recently_failed(url: &str) -> bool {
+    if url.is_empty() { return false; }
+    let now = now_ms();
+    let mut g = recent_fails().lock().unwrap();
+    g.retain(|_, ts| now - *ts < RECENT_FAIL_TTL_MS);
+    g.contains_key(url)
+}
+
 fn is_allowed_host(host: &str) -> bool {
+    if !host.is_ascii() { return false; }
     let h = host.trim().to_ascii_lowercase();
-    if h.is_empty() { return true; }
-    let bare = if let Some(rest) = h.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+    if h.is_empty() { return false; }
+    let (bare, port_part) = if let Some(rest) = h.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else { return false };
+        let port = match after {
+            "" => None,
+            s => match s.strip_prefix(':') {
+                Some(p) => Some(p),
+                None => return false,
+            },
+        };
+        (ip, port)
+    } else if let Some((b, p)) = h.split_once(':') {
+        (b, Some(p))
     } else {
-        h.split(':').next().unwrap_or("")
+        (h.as_str(), None)
     };
+    if let Some(p) = port_part {
+        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
     matches!(bare, "localhost" | "127.0.0.1" | "::1")
 }
 
 fn is_allowed_origin(origin: &str) -> bool {
+    if !origin.is_ascii() { return false; }
     let o = origin.trim().to_ascii_lowercase();
-    if o.is_empty() { return true; }
+    if o.is_empty() { return false; }
     let Some(rest) = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")) else {
         return false;
     };
@@ -52,25 +92,78 @@ fn is_allowed_origin(origin: &str) -> bool {
     is_allowed_host(host_port)
 }
 
-async fn localhost_guard(req: Request, next: Next) -> Response {
-    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
-        if !is_allowed_host(host) {
-            return err(403, "forbidden host");
+fn is_sensitive_path(path: &str) -> bool {
+    path.starts_with("/stream/")
+        || path.starts_with("/spool/")
+        || path.starts_with("/livebuf/")
+        || path.starts_with("/api/")
+}
+
+fn check_localhost_request(
+    method: &Method,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), &'static str> {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host_val) = hosts.next() else {
+        return Err("missing host");
+    };
+    if hosts.next().is_some() {
+        return Err("duplicate host");
+    }
+    let Ok(host) = host_val.to_str() else {
+        return Err("invalid host");
+    };
+    if !is_allowed_host(host) {
+        return Err("forbidden host");
+    }
+
+    let mut origins: Vec<&str> = Vec::new();
+    for v in headers.get_all(header::ORIGIN) {
+        let Ok(s) = v.to_str() else {
+            return Err("invalid origin");
+        };
+        if !s.is_ascii() {
+            return Err("invalid origin");
+        }
+        origins.push(s);
+    }
+
+    let mut fetch_sites: Vec<String> = Vec::new();
+    for v in headers.get_all("sec-fetch-site") {
+        let Ok(s) = v.to_str() else {
+            return Err("invalid sec-fetch-site");
+        };
+        if !s.is_ascii() {
+            return Err("invalid sec-fetch-site");
+        }
+        fetch_sites.push(s.trim().to_ascii_lowercase());
+    }
+
+    if is_sensitive_path(path) {
+        if fetch_sites.iter().any(|low| low == "cross-site") {
+            return Err("cross-site request blocked");
+        }
+        if origins.iter().any(|o| !is_allowed_origin(o)) {
+            return Err("cross-origin request blocked");
         }
     }
-    let mutating = matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
+
+    let mutating = matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
     if mutating {
-        if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            if !is_allowed_origin(origin) {
-                return err(403, "cross-origin mutation blocked");
-            }
+        if origins.iter().any(|o| !is_allowed_origin(o)) {
+            return Err("cross-origin mutation blocked");
         }
-        if let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-            let low = sfs.trim().to_ascii_lowercase();
-            if !low.is_empty() && low != "same-origin" && low != "none" {
-                return err(403, "cross-site mutation blocked");
-            }
+        if fetch_sites.iter().any(|low| !low.is_empty() && low != "same-origin" && low != "none") {
+            return Err("cross-site mutation blocked");
         }
+    }
+    Ok(())
+}
+
+async fn localhost_guard(req: Request, next: Next) -> Response {
+    if let Err(msg) = check_localhost_request(req.method(), req.uri().path(), req.headers()) {
+        return err(403, msg);
     }
     next.run(req).await
 }
@@ -96,7 +189,7 @@ async fn main() {
     if args.len() == 5 && args[1] == "--subsync-at" { println!("{}", subsync::sync_at(std::path::Path::new(&args[2]), std::path::Path::new(&args[3]), args[4].parse().unwrap_or(0))); return; }
     if args.len() == 2 && args[1] == "--display" { display::self_test(); return; }
     if args.len() == 4 && args[1] == "--subsync" { println!("{}", subsync::sync(std::path::Path::new(&args[2]), std::path::Path::new(&args[3]))); return; }
-    let root = std::env::var("TV_ROOT").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::current_dir().unwrap());
+    let root = util::env_any(&["PHOSPHOR_ROOT", "TV_ROOT"]).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap());
     let data = root.join("data"); let _ = std::fs::create_dir_all(data.join("raw"));
     let cfg = Arc::new(store::Config::load(root.join("config.json")));
     let http = reqwest::Client::builder()
@@ -105,7 +198,7 @@ async fn main() {
         .pool_max_idle_per_host(16)
         .build().unwrap();
     let app = Arc::new(App {
-        public: std::env::var("TV_PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|_| root.join("public")),
+        public: util::env_any(&["PHOSPHOR_PUBLIC", "TV_PUBLIC"]).map(std::path::PathBuf::from).unwrap_or_else(|| root.join("public")),
         state: store::State::load(data.join("state.json")),
         xc: xc::Xc::new(cfg.clone(), http.clone()),
         tmdb: tmdb::Tmdb::new(cfg.clone(), http.clone(), data.join("tmdb-cache.json")),
@@ -162,6 +255,15 @@ async fn main() {
     let addr = app.port();
     spool::set_port(addr);
     livebuf::set_port(addr);
+    {
+        let fail_app = app.clone();
+        let fail_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |failed_url: &str| {
+            record_stream_fail(failed_url);
+            fail_app.xc.mark_stream_failed(failed_url);
+        });
+        spool::set_fail_hook(fail_hook.clone());
+        livebuf::set_fail_hook(fail_hook);
+    }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", addr)).await.expect("port in use");
     let sd_v4 = shutdown_notify();
     if let Ok(l6) = tokio::net::TcpListener::bind(("::1", addr)).await {
@@ -213,10 +315,19 @@ async fn backup_route(State(app): A) -> Response {
 // ---------------------------------------------------------------- background
 async fn startup(app: Arc<App>) {
     if catalog::Catalog::have_cache(&app.data) {
-        let a = app.clone(); let c = tokio::task::spawn_blocking(move || catalog::Catalog::load(&a.data)).await.unwrap();
-        *app.cat.write().unwrap() = Arc::new(c);
-        let age = std::fs::metadata(app.data.join("raw/get_vod_streams.json")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(u64::MAX);
-        if age > app.cfg.get("catalogRefreshHours").as_u64().unwrap_or(12) * 3600 { tokio::spawn(sync(app.clone())); }
+        let a = app.clone();
+        match tokio::task::spawn_blocking(move || catalog::Catalog::load(&a.data)).await {
+            Ok(c) => {
+                *app.cat.write().unwrap() = Arc::new(c);
+                let age = std::fs::metadata(app.data.join("raw/get_vod_streams.json")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(u64::MAX);
+                if age > app.cfg.get("catalogRefreshHours").as_u64().unwrap_or(12) * 3600 { tokio::spawn(sync(app.clone())); }
+            }
+            Err(e) => {
+                eprintln!("[startup] catalog load task failed: {e}");
+                *app.sync_error.lock().unwrap() = Some(format!("catalog load failed: {e}"));
+                return;
+            }
+        }
     } else { sync(app.clone()).await; }
     after_catalog(app).await;
 }
@@ -248,8 +359,15 @@ async fn sync(app: Arc<App>) {
     for n in catalog::RAW { if let Err(e) = app.xc.download(n, &dir.join(format!("{n}.json"))).await { *app.sync_error.lock().unwrap() = Some(e); ok = false; break; } }
     if ok {
         let _ = app.xc.download(&app.xc.epg_path(), &dir.join("epg.xml")).await;
-        let a = app.clone(); let c = tokio::task::spawn_blocking(move || catalog::Catalog::load(&a.data)).await.unwrap();
-        *app.cat.write().unwrap() = Arc::new(c);
+        let a = app.clone();
+        match tokio::task::spawn_blocking(move || catalog::Catalog::load(&a.data)).await {
+            Ok(c) => { *app.cat.write().unwrap() = Arc::new(c); }
+            Err(e) => {
+                eprintln!("[sync] catalog load task failed: {e}");
+                *app.sync_error.lock().unwrap() = Some(format!("catalog load failed: {e}"));
+                ok = false;
+            }
+        }
     }
     app.syncing.store(false, std::sync::atomic::Ordering::SeqCst);
     if ok { Box::pin(after_catalog(app)).await; }
@@ -373,7 +491,11 @@ async fn account(State(app): A, Query(q): Q) -> Response {
     }
 }
 async fn preflight(State(app): A, Query(q): Q) -> Response {
-    if std::env::var("TV_TEST_SOURCE").is_ok() || std::env::var("TV_TEST_LIVE_SOURCE").is_ok() { return j(json!({ "busy": false, "ours": true })); }
+    if util::env_any(&["PHOSPHOR_TEST_SOURCE", "TV_TEST_SOURCE"]).is_some()
+        || util::env_any(&["PHOSPHOR_TEST_LIVE_SOURCE", "TV_TEST_LIVE_SOURCE"]).is_some()
+    {
+        return j(json!({ "busy": false, "ours": true }));
+    }
     let pg = q.get("pg").cloned().unwrap_or_default();
     if app.stream.is_active() { let owner = app.stream.owner.lock().unwrap().clone(); if !pg.is_empty() && !owner.is_empty() && owner != pg { return j(json!({ "busy": true, "ours": true, "otherWindow": true })); } }
     if app.skips.busy.load(std::sync::atomic::Ordering::SeqCst) { return j(json!({ "busy": false, "ours": true })); }
@@ -637,54 +759,116 @@ async fn extsubs_file(State(app): A, Path(name): Path<String>) -> Response {
 async fn extsubs_sync(State(app): A, Path(key): Path<String>) -> Response {
     j(extsubs::sync_cached(&app, &key).await)
 }
+fn resolve_extsubs_source_with<F>(
+    b: &Value,
+    active_spool: Option<&str>,
+    active_mpv: Option<&str>,
+    build_upstream: F,
+) -> Result<String, &'static str>
+where
+    F: FnOnce(&str, &str, Option<&String>) -> String,
+{
+    let kind = s(&b["kind"]).trim().to_string();
+    let id = s(&b["id"]).trim().to_string();
+    if !kind.is_empty() || !id.is_empty() {
+        if !matches!(kind.as_str(), "movie" | "series")
+            || id.is_empty()
+            || !id.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err("invalid stream kind or id");
+        }
+        let ext = b["ext"]
+            .as_str()
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty() && x.len() <= 8 && x.chars().all(|c| c.is_ascii_alphanumeric()));
+        let u = build_upstream(&kind, &id, ext.as_ref());
+        if u.is_empty() {
+            return Err("missing stream source");
+        }
+        return Ok(u);
+    }
+    let client_url = s(&b["url"]).trim().to_string();
+    if !client_url.is_empty() {
+        if let Some(active) = active_spool {
+            if client_url == active {
+                return Ok(active.to_string());
+            }
+        }
+        return Err("untrusted stream url");
+    }
+    if let Some(mpv_url) = active_mpv.filter(|u| !u.is_empty()) {
+        return Ok(mpv_url.to_string());
+    }
+    if let Some(active) = active_spool.filter(|u| !u.is_empty()) {
+        return Ok(active.to_string());
+    }
+    Err("missing stream source")
+}
+
+/// Derive the media URL for `/api/extsubs/sync-mpv` and `/api/extsubs/whisper` server-side.
+/// Never blindly trusts arbitrary client `b["url"]`: only accepts `(kind, id, ext)` via `upstream()`,
+/// the active `mpv` / `spool` session, or a client `url` matching the currently active local spool URL.
+fn resolve_extsubs_source(app: &App, b: &Value) -> Result<String, &'static str> {
+    let active_spool = spool::active_local_url();
+    let active_mpv = app
+        .mpv
+        .s
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|s| !s.exited && !s.url.is_empty())
+        .map(|s| s.url.clone());
+    resolve_extsubs_source_with(
+        b,
+        active_spool.as_deref(),
+        active_mpv.as_deref(),
+        |kind, id, ext| upstream(app, kind, id, ext, false),
+    )
+}
+
 async fn extsubs_sync_mpv(State(app): A, body: Option<Json<Value>>) -> Response {
     let b = body.map(|x| x.0).unwrap_or(Value::Null);
     let key = s(&b["key"]);
-    let mut url = s(&b["url"]);
-    if url.is_empty() {
-        let kind = s(&b["kind"]);
-        let id = s(&b["id"]);
-        if !kind.is_empty() && !id.is_empty() {
-            let ext = b["ext"].as_str().map(String::from);
-            url = upstream(&app, &kind, &id, ext.as_ref(), false);
-        }
-    }
+    let url = match resolve_extsubs_source(&app, &b) {
+        Ok(u) => u,
+        Err(msg) => return err(400, msg),
+    };
     let ua = app.cfg.str("userAgent");
     match extsubs::sync_for_mpv(app.clone(), key, url, ua).await {
         Ok(v) => j(v),
         Err(e) => err(400, &e),
     }
 }
-async fn extsubs_whisper_status() -> Response {
-    let st = tokio::task::spawn_blocking(extsubs::whisper_status).await.unwrap_or_else(|_| json!({ "available": false }));
+async fn extsubs_whisper_status(State(app): A) -> Response {
+    let app_root = app.data.parent().map(|p| p.to_path_buf());
+    let st = tokio::task::spawn_blocking(move || extsubs::whisper_status(app_root.as_deref()))
+        .await
+        .unwrap_or_else(|_| json!({ "available": false }));
     j(st)
 }
 async fn extsubs_whisper_job(Path(key): Path<String>) -> Response {
     j(extsubs::whisper_job_status(&key))
 }
-async fn extsubs_whisper_get(Query(q): Q) -> Response {
+async fn extsubs_whisper_get(State(app): A, Query(q): Q) -> Response {
     if let Some(key) = q.get("key").filter(|x| !x.trim().is_empty()) {
         return j(extsubs::whisper_job_status(key));
     }
-    extsubs_whisper_status().await
+    extsubs_whisper_status(State(app)).await
 }
 async fn extsubs_whisper_post(State(app): A, Json(b): Json<Value>) -> Response {
     let key = s(&b["key"]);
     if key.is_empty() { return err(400, "missing key"); }
-    let status = tokio::task::spawn_blocking(extsubs::whisper_status).await.unwrap_or_else(|_| json!({ "available": false }));
+    let url = match resolve_extsubs_source(&app, &b) {
+        Ok(u) => u,
+        Err(msg) => return err(400, msg),
+    };
+    let app_root = app.data.parent().map(|p| p.to_path_buf());
+    let status = tokio::task::spawn_blocking(move || extsubs::whisper_status(app_root.as_deref()))
+        .await
+        .unwrap_or_else(|_| json!({ "available": false }));
     if status["available"].as_bool() != Some(true) {
         return err(503, status["installHint"].as_str().unwrap_or("Local Whisper GPU backend not installed"));
     }
-    let mut url = s(&b["url"]);
-    if url.is_empty() {
-        let kind = s(&b["kind"]);
-        let id = s(&b["id"]);
-        if !kind.is_empty() && !id.is_empty() {
-            let ext = b["ext"].as_str().map(String::from);
-            url = upstream(&app, &kind, &id, ext.as_ref(), false);
-        }
-    }
-    if url.is_empty() { return err(400, "missing stream source"); }
     let lang = { let l = s(&b["lang"]); if l.is_empty() { "en".to_string() } else { l } };
     let ua = app.cfg.str("userAgent");
     let a = app.clone();
@@ -771,8 +955,22 @@ async fn genres() -> Response {
     let doc_topics: Vec<Value> = docs::DOC_TOPICS.iter().map(|(id, label)| json!({ "id": id, "label": label })).collect();
     j(json!({ "movie": m(meta::MOVIE_GENRES), "tv": m(meta::TV_GENRES), "all": Value::Object(all_map), "docTopics": doc_topics }))
 }
-async fn collection(State(app): A, Path(id): Path<String>) -> Response { j(discover::collection(&app, &id).await) }
-async fn person(State(app): A, Path(id): Path<String>) -> Response { match discover::person(&app, &id).await { Some(p) => j(p), None => err(404, "not found") } }
+fn is_valid_tmdb_media_type(mt: &str) -> bool {
+    matches!(mt, "movie" | "tv")
+}
+
+fn is_valid_tmdb_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())
+}
+
+async fn collection(State(app): A, Path(id): Path<String>) -> Response {
+    if !is_valid_tmdb_id(&id) { return err(400, "invalid collection id"); }
+    j(discover::collection(&app, &id).await)
+}
+async fn person(State(app): A, Path(id): Path<String>) -> Response {
+    if !is_valid_tmdb_id(&id) { return err(400, "invalid person id"); }
+    match discover::person(&app, &id).await { Some(p) => j(p), None => err(404, "not found") }
+}
 async fn peek(State(app): A, Path((k, id)): Path<(String, i64)>) -> Response {
     let v = discover::peek(&app, &k, id);
     let (a, tm, pid) = (app.clone(), s(&v["tmdb"]), v["id"].as_i64().unwrap_or(id));
@@ -784,6 +982,7 @@ async fn peek(State(app): A, Path((k, id)): Path<(String, i64)>) -> Response {
 }
 async fn surprise(State(app): A, Query(q): Q) -> Response { j(discover::surprise(&app, q.get("kind").map(|x| x.as_str()).unwrap_or("")).await) }
 async fn external(State(app): A, Path((mt, id)): Path<(String, String)>) -> Response {
+    if !is_valid_tmdb_media_type(&mt) || !is_valid_tmdb_id(&id) { return err(400, "invalid tmdb params"); }
     let Some(d) = app.tmdb.get(format!("/{mt}/{id}"), [sp("append_to_response", "videos,credits")], TTL_D).await else { return err(404, "not found") };
     let wanted = app.state.read(|st| st["wanted"].get(format!("{mt}:{id}")).is_some());
     let mut x = discover::external(&mt, &d, wanted);
@@ -946,7 +1145,10 @@ async fn sys_health(State(app): A) -> Response {
     });
     let total_health = app.state.read(|st| st["health"].as_object().map(|m| m.len()).unwrap_or(0));
     let mpv_path = mpv::find(&app).map(|p| p.to_string_lossy().to_string());
-    let whisper = tokio::task::spawn_blocking(extsubs::whisper_status).await.unwrap_or_else(|_| json!({ "available": false }));
+    let app_root = app.data.parent().map(|p| p.to_path_buf());
+    let whisper = tokio::task::spawn_blocking(move || extsubs::whisper_status(app_root.as_deref()))
+        .await
+        .unwrap_or_else(|_| json!({ "available": false }));
     j(json!({
         "net": net,
         "hdrCal": hdr_cal,
@@ -966,10 +1168,12 @@ async fn sys_health(State(app): A) -> Response {
 }
 async fn saved_rows(State(app): A, Json(b): Json<Value>) -> Response {
     app.state.with(|st| {
-        let rows = st["savedRows"].as_array_mut().unwrap();
-        if let Some(r) = b["remove"].as_str() { rows.retain(|x| x["id"] != r); }
-        else if b["name"].is_string() && b["kind"].is_string() {
-            rows.push(json!({ "id": format!("{:x}", now_ms()), "name": s(&b["name"]).chars().take(60).collect::<String>(), "kind": if b["kind"] == "tv" { "tv" } else { "movie" }, "params": if b["params"].is_object() { b["params"].clone() } else { json!({}) } }));
+        if !st["savedRows"].is_array() { st["savedRows"] = json!([]); }
+        if let Some(rows) = st["savedRows"].as_array_mut() {
+            if let Some(r) = b["remove"].as_str() { rows.retain(|x| x["id"] != r); }
+            else if b["name"].is_string() && b["kind"].is_string() {
+                rows.push(json!({ "id": format!("{:x}", now_ms()), "name": s(&b["name"]).chars().take(60).collect::<String>(), "kind": if b["kind"] == "tv" { "tv" } else { "movie" }, "params": if b["params"].is_object() { b["params"].clone() } else { json!({}) } }));
+            }
         }
     });
     app.state.save(); j(json!({ "ok": true, "savedRows": app.state.read(|st| st["savedRows"].clone()) }))
@@ -1016,9 +1220,11 @@ async fn teams_get(State(app): A, Path(league): Path<String>) -> Response {
 async fn teams_post(State(app): A, Json(b): Json<Value>) -> Response {
     let t = &b["team"]; if s(&t["league"]).is_empty() || s(&t["id"]).is_empty() { return err(400, "bad team"); }
     app.state.with(|st| {
-        let a = st["teams"].as_array_mut().unwrap();
-        a.retain(|x| !(x["league"] == t["league"] && s(&x["id"]) == s(&t["id"])));
-        if b["on"].as_bool().unwrap_or(false) { a.push(json!({ "league": t["league"], "id": s(&t["id"]), "name": t["name"], "short": t["short"], "logo": t["logo"] })); }
+        if !st["teams"].is_array() { st["teams"] = json!([]); }
+        if let Some(a) = st["teams"].as_array_mut() {
+            a.retain(|x| !(x["league"] == t["league"] && s(&x["id"]) == s(&t["id"])));
+            if b["on"].as_bool().unwrap_or(false) { a.push(json!({ "league": t["league"], "id": s(&t["id"]), "name": t["name"], "short": t["short"], "logo": t["logo"] })); }
+        }
     });
     app.state.save(); j(json!({ "ok": true, "teams": app.state.read(|st| st["teams"].clone()) }))
 }
@@ -1137,7 +1343,11 @@ async fn search(State(app): A, Query(q): Q) -> Response {
 }
 
 fn duration_of(i: &Value) -> i64 {
-    if let Some(c) = crate::re!(r"^(\d+):(\d\d):(\d\d)$").captures(&s(&i["duration"])) { return c[1].parse::<i64>().unwrap() * 3600 + c[2].parse::<i64>().unwrap() * 60 + c[3].parse::<i64>().unwrap(); }
+    if let Some(c) = crate::re!(r"^(\d+):(\d\d):(\d\d)$").captures(&s(&i["duration"])) {
+        return c[1].parse::<i64>().unwrap_or(0).saturating_mul(3600)
+            .saturating_add(c[2].parse::<i64>().unwrap_or(0).saturating_mul(60))
+            .saturating_add(c[3].parse::<i64>().unwrap_or(0));
+    }
     let d = util::i(&i["duration_secs"]); if d > 0 && d < 400 { d * 60 } else { d }
 }
 fn cert_of(d: &Value, movie: bool) -> String {
@@ -1523,7 +1733,12 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
         if let Some(t) = p["t"].as_i64() { if t > last_t { last_t = t; let dur = p["dur"].as_f64().unwrap_or(1.0); next_up = if p["pos"].as_f64().unwrap_or(0.0) / dur > 0.94 { playable.get(ix + 1).cloned().unwrap_or(Value::Null) } else { e.clone() }; } }
     }
     if next_up.is_null() { next_up = playable.first().cloned().unwrap_or(Value::Null); }
-    app.state.with(|st| if let Some(m) = st["newEps"].as_object_mut() { m.remove(&sid); }); app.state.save();
+    let cleared_new = app.state.with(|st| {
+        st["newEps"].as_object_mut().and_then(|m| m.remove(&sid)).is_some()
+    });
+    if cleared_new {
+        app.state.save();
+    }
     let similar = match &tm { Some(t) => { let r = app.tmdb.get(format!("/tv/{t}/recommendations"), crate::tmdb::NO, TTL_D).await; rec::match_results(&app, r.as_ref().and_then(|r| r["results"].as_array()).map(|a| a.as_slice()).unwrap_or(&[]), Some("tv"), 18) } None => vec![] };
     let imdb = tm.as_ref().and_then(|t| app.meta_get("tv", t)).map(|m| m.im).unwrap_or_default();
     let mut out = app.card(&it, d.as_deref());
@@ -1676,8 +1891,16 @@ async fn fav(State(app): A, Json(b): Json<Value>) -> Response {
 // ---------------------------------------------------------------- playback
 pub(crate) fn upstream(app: &App, kind: &str, id: &str, ext: Option<&String>, alt: bool) -> String {
     // Test hooks: play a local HTTP source instead of the provider (never set in normal use).
-    if kind == "live" { if let Ok(p) = std::env::var("TV_TEST_LIVE_SOURCE") { return p; } }
-    if let Ok(p) = std::env::var("TV_TEST_SOURCE") { if kind != "live" { return p; } }
+    if kind == "live" {
+        if let Some(p) = util::env_any(&["PHOSPHOR_TEST_LIVE_SOURCE", "TV_TEST_LIVE_SOURCE"]) {
+            return p;
+        }
+    }
+    if let Some(p) = util::env_any(&["PHOSPHOR_TEST_SOURCE", "TV_TEST_SOURCE"]) {
+        if kind != "live" {
+            return p;
+        }
+    }
     match kind {
         "live" => app.xc.stream_url("live", id, "ts", alt),
         "movie" => { let e = ext.cloned().filter(|x| !x.is_empty()).or_else(|| id.parse().ok().and_then(|i| app.catalog().movie_raw.get(&i).map(|m| m.ext.clone()))).unwrap_or_else(|| "mp4".into()); app.xc.stream_url("movie", id, &e, alt) }
@@ -1748,7 +1971,7 @@ async fn skips_resolve(State(app): A, Query(q): Q) -> Response {
 }
 
 async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q): Q) -> Response {
-    let url = upstream(&app, &kind, &id, q.get("ext"), false);
+    let mut url = upstream(&app, &kind, &id, q.get("ext"), false);
     yield_background(&app).await;
     let num = |k: &str| q.get(k).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
     let (sid, sn, en, abs_ep) = (num("sid"), num("s"), num("n"), num("abs"));
@@ -1763,12 +1986,33 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
     // Run public skipdb lookup (IntroDB + TheIntroDB v2 + AniSkip) IN PARALLEL with stream probe
     // so resolving crowd-sourced intro/recap/credits adds 0ms to playback startup!
     let probe_fut = async {
+        let ua = app.cfg.str("userAgent");
         if kind == "movie" || kind == "series" {
             if !app.stream.is_active() || spool::attached(&url) {
-                spool::attach(&url, &app.cfg.str("userAgent")).await;
+                if !was_recently_failed(&url) {
+                    let attached = spool::attach(&url, &ua).await;
+                    if attached.is_none() && was_recently_failed(&url) {
+                        // Fail hook may have rotated xc to a backup server; try it once.
+                        let rotated = upstream(&app, &kind, &id, q.get("ext"), false);
+                        if rotated != url && !was_recently_failed(&rotated) {
+                            url = rotated;
+                            let _ = spool::attach(&url, &ua).await;
+                        }
+                    }
+                } else {
+                    let rotated = upstream(&app, &kind, &id, q.get("ext"), false);
+                    if rotated != url && !was_recently_failed(&rotated) {
+                        url = rotated;
+                        let _ = spool::attach(&url, &ua).await;
+                    }
+                }
             }
         }
-        match app.stream.probe(&url, &app.cfg.str("userAgent")).await { Some(mut p) => { p["subs"] = stream::pick_subs(&p["subs"]); p } None => json!({}) }
+        // Skip hammering a URL that just returned 403/404/410 via spool with an extra ffprobe call.
+        if was_recently_failed(&url) && !spool::attached(&url) {
+            return json!({});
+        }
+        match app.stream.probe(&url, &ua).await { Some(mut p) => { p["subs"] = stream::pick_subs(&p["subs"]); p } None => json!({}) }
     };
     let skip_fut = async {
         if kind == "series" && sn >= 0 && en > 0 {
@@ -1826,10 +2070,21 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     let ts = q.get("fmt").map_or(false, |x| x == "ts");
     // catch-up: a past programme via the provider's timeshift (minute resolution; played like live TV)
     let catchup = kind == "catchup";
-    let url = if catchup && std::env::var("TV_TEST_SOURCE").is_ok() { std::env::var("TV_TEST_SOURCE").unwrap() } else if catchup {
-        let n = |k: &str| q.get(k).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
-        let skip_min = (n("t") / 60.0).floor() as i64;
-        guide::timeshift_url(&app, id.parse().unwrap_or(0), n("cs") as i64 + skip_min * 60_000, n("dur") as i64 - skip_min)
+    let mut url = if catchup {
+        if let Some(p) = util::env_any(&["PHOSPHOR_TEST_SOURCE", "TV_TEST_SOURCE"]) {
+            p
+        } else {
+            let n = |k: &str| q.get(k).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            let skip_min = (n("t").max(0.0) / 60.0).floor() as i64;
+            let pad = skip_min == 0;
+            guide::timeshift_url_ex(
+                &app,
+                id.parse().unwrap_or(0),
+                n("cs") as i64 + skip_min * 60_000,
+                (n("dur") as i64 - skip_min).max(1),
+                pad,
+            )
+        }
     } else { upstream(&app, &kind, &id, q.get("ext"), q.get("alt").map_or(false, |x| x == "1")) };
     let ua = app.cfg.str("userAgent"); let live = kind == "live" || catchup;
     let is_live_ch = kind == "live";
@@ -1842,6 +2097,21 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     app.stream.stop("replaced");
     if mpv::running(&app) { let _ = mpv::stop(State(app.clone())).await; }
     yield_background(&app).await;
+    // Verify stream_gen BEFORE detaching/attaching spool or livebuf so stale requests never clobber newer streams.
+    if app.stream_gen.load(std::sync::atomic::Ordering::SeqCst) != gen { return err(409, "superseded"); }
+    // Avoid double-attaching a dead 403/404/410 URL already rejected during /api/probe:
+    // switch to a rotated/alt server if available, else fail fast without amplifying 403 storms.
+    if !catchup && was_recently_failed(&url) && !spool::attached(&url) {
+        let rotated = upstream(&app, &kind, &id, q.get("ext"), false);
+        let alt = upstream(&app, &kind, &id, q.get("ext"), true);
+        if rotated != url && !was_recently_failed(&rotated) {
+            url = rotated;
+        } else if alt != url && !was_recently_failed(&alt) {
+            url = alt;
+        } else {
+            return err(502, "upstream stream recently rejected");
+        }
+    }
     // films/episodes play through the read-ahead spool; live channels play through the live TS ring buffer.
     // Detach any conflicting holder first so the single-slot arbiter enforces one exact cooldown (no double sleeps!).
     if live { spool::detach(); }
@@ -1851,9 +2121,19 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     }
     let live_local = if is_live_ch && !ts { livebuf::attach(&url, &ua, num("back").max(0.0)).await } else { None };
     let spooled = !live && !ts_cast_only(&q) && spool::attach(&url, &ua).await.is_some();
+    // Re-check stream_gen right after attach() before probing or starting ffmpeg.
+    if app.stream_gen.load(std::sync::atomic::Ordering::SeqCst) != gen { return err(409, "superseded"); }
+    if !spooled && live_local.is_none() && was_recently_failed(&url) {
+        return err(502, "upstream stream rejected");
+    }
     let mut info = if live { None } else { app.stream.probe(&url, &ua).await };
     // the provider sometimes still holds the previous connection (e.g. straight after an episode ends): retry once
-    if !live && info.is_none() { tokio::time::sleep(std::time::Duration::from_millis(2000)).await; info = app.stream.probe(&url, &ua).await; }
+    if !live && info.is_none() {
+        if app.stream_gen.load(std::sync::atomic::Ordering::SeqCst) != gen { return err(409, "superseded"); }
+        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+        if app.stream_gen.load(std::sync::atomic::Ordering::SeqCst) != gen { return err(409, "superseded"); }
+        info = app.stream.probe(&url, &ua).await;
+    }
     // Direct upstream fallback (no spool/livebuf): honour remaining single-slot cooldown once.
     if !spooled && live_local.is_none() {
         let wait_ms = slot::cooldown_remaining_ms(Some(&url));
@@ -1918,13 +2198,48 @@ fn tokio_stream_rx<T>(mut rx: tokio::sync::mpsc::Receiver<T>) -> impl futures_ut
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
 }
 
+struct BusyGuard<'a> {
+    busy: &'a std::sync::atomic::AtomicBool,
+    stream: Option<&'a stream::Streamer>,
+    mark_stop_on_drop: bool,
+}
+impl<'a> BusyGuard<'a> {
+    fn try_acquire(app: &'a App) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        app.skips
+            .busy
+            .compare_exchange(false, true, SeqCst, SeqCst)
+            .ok()?;
+        app.skips.cancel.store(false, SeqCst);
+        Some(Self { busy: &app.skips.busy, stream: Some(&app.stream), mark_stop_on_drop: false })
+    }
+    fn arm_mark_stop(&mut self) {
+        self.mark_stop_on_drop = true;
+    }
+    #[cfg(test)]
+    fn try_acquire_flag(busy: &'a std::sync::atomic::AtomicBool) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        busy.compare_exchange(false, true, SeqCst, SeqCst).ok()?;
+        Some(Self { busy, stream: None, mark_stop_on_drop: false })
+    }
+}
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        if self.mark_stop_on_drop {
+            if let Some(stream) = self.stream {
+                stream.mark_stop();
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- intro/credits: idle-time fingerprinting
 /// While nothing is playing and the account is idle, grab short audio clips (head/tail) of the
 /// episodes around where the viewer is in each show they're watching, so intros and credits are
 /// known before they get there. Yields instantly if playback starts (see stream_route).
 async fn intro_worker(app: &Arc<App>) {
-    use std::sync::atomic::Ordering::SeqCst;
-    let idle = |app: &Arc<App>| !app.stream.is_active() && !mpv::running(app) && !livebuf::is_active() && !spool::is_connected() && !slot::is_busy() && now_ms() - app.stream.last_stop() > 120_000;
+    let idle = |app: &Arc<App>| !app.stream.is_active() && !mpv::running(app) && !livebuf::is_active() && !livebuf::is_recording() && !spool::is_connected() && !slot::is_busy() && now_ms() - app.stream.last_stop() > 120_000;
     if !idle(app) { return; }
     quality_worker(app).await;
     if !idle(app) { return; }
@@ -1967,9 +2282,12 @@ async fn intro_worker(app: &Arc<App>) {
                 match app.account(true).await { Ok(a) if a.active == 0 => {} _ => return }
                 let url = app.xc.stream_url("series", &ep.to_string(), &ext, false);
                 let (from, len) = if which == "h" { (0.0, intro::HEAD_SECS) } else { (dur - intro::TAIL_SECS, intro::TAIL_SECS) };
-                app.skips.cancel.store(false, SeqCst); app.skips.busy.store(true, SeqCst);
+                let Some(mut busy) = BusyGuard::try_acquire(app) else { return };
+                if !idle(app) { return; }
+                busy.arm_mark_stop();
                 let pcm = intro::grab(&app.skips, &url, &ua, from, len).await;
-                app.skips.busy.store(false, SeqCst); app.stream.mark_stop(); grabs += 1;
+                drop(busy);
+                grabs += 1;
                 let Some(pcm) = pcm else { return };
                 let a = app.clone(); let fp = tokio::task::spawn_blocking(move || { let _ = &a; intro::fingerprint(&pcm) }).await.unwrap_or_default();
                 app.skips.put(ep, which, &fp, from); changed = true;
@@ -2107,7 +2425,7 @@ fn quality_label(q: &Value) -> Option<String> {
 /// Wanted, top 4K/DV Showcase films, and newest UFC PPV replays so playback starts instantly and
 /// real verified 4K/HDR10/Dolby Vision bitrates outrank fake upscales. Yields immediately on any play.
 async fn quality_worker(app: &Arc<App>) {
-    if std::env::var("TV_TEST_SOURCE").map_or(false, |v| !v.is_empty()) { return; }
+    if util::env_any(&["PHOSPHOR_TEST_SOURCE", "TV_TEST_SOURCE"]).is_some() { return; }
     let cat = app.catalog();
     let (cw_m_ids, list_m_ids, s_ids): (Vec<i64>, Vec<i64>, Vec<i64>) = app.state.read(|st| {
         let mut cw_mv: Vec<i64> = vec![];
@@ -2220,11 +2538,13 @@ async fn quality_worker(app: &Arc<App>) {
     }
     let ua = app.cfg.str("userAgent");
     for (kind, vid, ext) in todo.into_iter().take(10) {
-        if app.stream.is_active() || mpv::running(app) || livebuf::is_active() || spool::is_connected() || slot::is_busy() || now_ms() - app.stream.last_stop() < 120_000 { return; }
+        if app.stream.is_active() || mpv::running(app) || livebuf::is_active() || livebuf::is_recording() || spool::is_connected() || slot::is_busy() || now_ms() - app.stream.last_stop() < 120_000 { return; }
         match app.account(true).await { Ok(a) if a.active == 0 => {} _ => return }
         let url = app.xc.stream_url(kind, &vid.to_string(), &ext, false);
         use std::sync::atomic::Ordering::SeqCst;
-        app.skips.cancel.store(false, SeqCst); app.skips.busy.store(true, SeqCst);
+        let Some(mut busy) = BusyGuard::try_acquire(app) else { return };
+        if app.stream.is_active() || mpv::running(app) || livebuf::is_active() || livebuf::is_recording() || spool::is_connected() || slot::is_busy() { return; }
+        busy.arm_mark_stop();
         let got = tokio::select! {
             r = app.stream.probe(&url, &ua) => {
                 if let Some(p) = r {
@@ -2234,7 +2554,7 @@ async fn quality_worker(app: &Arc<App>) {
             }
             _ = async { while !app.skips.cancel.load(SeqCst) { tokio::time::sleep(std::time::Duration::from_millis(100)).await; } } => false,
         };
-        app.skips.busy.store(false, SeqCst); app.stream.mark_stop();
+        drop(busy);
         if got { println!("[quality] pre-probed {kind} {vid}"); }
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
     }
@@ -2357,8 +2677,11 @@ async fn extra_guide(app: Arc<App>) {
     let changed = epgx::save_aliases(&app.data, &aliases);
     println!("[epgx] {} channels matched to the extra guide{}", aliases.len(), if changed { " (updated)" } else { "" });
     if changed {
-        let a = app.clone(); let c = tokio::task::spawn_blocking(move || catalog::Catalog::load(&a.data)).await.unwrap();
-        *app.cat.write().unwrap() = Arc::new(c);
+        let a = app.clone();
+        match tokio::task::spawn_blocking(move || catalog::Catalog::load(&a.data)).await {
+            Ok(c) => { *app.cat.write().unwrap() = Arc::new(c); }
+            Err(e) => { eprintln!("[epgx] catalog reload task failed: {e}"); }
+        }
     }
     if changed || fresh { let a = app.clone(); let _ = tokio::task::spawn_blocking(move || sports::load_epg(&a)).await; app.memo.clear(); }
 }
@@ -2476,5 +2799,253 @@ mod quality_tests {
         assert!(!is_allowed_origin("https://evil.example"));
         assert!(!is_allowed_origin("http://localhost.evil.example:7878"));
         assert!(!is_allowed_origin("null"));
+        assert!(!is_allowed_host(""));
+        assert!(!is_allowed_host("   "));
+        assert!(!is_allowed_host("localhost:notaport"));
+        assert!(!is_allowed_origin(""));
+    }
+
+    #[test]
+    fn localhost_guard_enforces_host_ascii_and_cross_site_get_blocks() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        // Missing or empty Host rejected
+        let empty = HeaderMap::new();
+        assert!(check_localhost_request(&Method::GET, "/api/status", &empty).is_err());
+
+        let mut blank_host = HeaderMap::new();
+        blank_host.insert(header::HOST, HeaderValue::from_static(""));
+        assert!(check_localhost_request(&Method::GET, "/api/status", &blank_host).is_err());
+
+        // Non-ASCII Host / Origin / Sec-Fetch-Site rejected
+        let mut non_ascii_host = HeaderMap::new();
+        non_ascii_host.insert(header::HOST, HeaderValue::from_bytes(b"local\xffhost:7878").unwrap());
+        assert!(check_localhost_request(&Method::GET, "/api/status", &non_ascii_host).is_err());
+
+        let mut non_ascii_origin = HeaderMap::new();
+        non_ascii_origin.insert(header::HOST, HeaderValue::from_static("localhost:7878"));
+        non_ascii_origin.insert(header::ORIGIN, HeaderValue::from_bytes(b"http://local\xffhost").unwrap());
+        assert!(check_localhost_request(&Method::GET, "/api/status", &non_ascii_origin).is_err());
+
+        let mut non_ascii_sfs = HeaderMap::new();
+        non_ascii_sfs.insert(header::HOST, HeaderValue::from_static("localhost:7878"));
+        non_ascii_sfs.insert("sec-fetch-site", HeaderValue::from_bytes(b"same-\xfforigin").unwrap());
+        assert!(check_localhost_request(&Method::GET, "/api/status", &non_ascii_sfs).is_err());
+
+        // Cross-site GET on /stream/*, /spool/*, /livebuf/*, /api/* blocked
+        for path in ["/stream/movie/123", "/spool/7", "/livebuf/4", "/api/status"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("localhost:7878"));
+            h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+            assert!(
+                check_localhost_request(&Method::GET, path, &h).is_err(),
+                "cross-site GET must be blocked on {path}"
+            );
+        }
+
+        // Same-origin GET and local tool requests (no Origin / Sec-Fetch-Site) allowed
+        let mut same_origin = HeaderMap::new();
+        same_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7878"));
+        same_origin.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(check_localhost_request(&Method::GET, "/stream/movie/123", &same_origin).is_ok());
+
+        let mut local_client = HeaderMap::new();
+        local_client.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7878"));
+        assert!(check_localhost_request(&Method::GET, "/spool/1", &local_client).is_ok());
+        assert!(check_localhost_request(&Method::POST, "/api/stop", &local_client).is_ok());
+    }
+
+    #[test]
+    fn tmdb_path_param_validation_rejects_traversal_and_bad_types() {
+        assert!(is_valid_tmdb_media_type("movie"));
+        assert!(is_valid_tmdb_media_type("tv"));
+        assert!(!is_valid_tmdb_media_type("person"));
+        assert!(!is_valid_tmdb_media_type("../account"));
+        assert!(!is_valid_tmdb_media_type(""));
+
+        assert!(is_valid_tmdb_id("12345"));
+        assert!(!is_valid_tmdb_id(""));
+        assert!(!is_valid_tmdb_id("123/credits"));
+        assert!(!is_valid_tmdb_id("../123"));
+        assert!(!is_valid_tmdb_id("123?api_key=x"));
+    }
+
+    #[test]
+    fn duration_of_handles_valid_and_overflow_without_panic() {
+        assert_eq!(duration_of(&json!({ "duration": "01:30:15" })), 5415);
+        assert_eq!(duration_of(&json!({ "duration": "99999999999999999999999999:00:00" })), 0);
+        assert_eq!(duration_of(&json!({ "duration_secs": 90 })), 5400);
+    }
+
+    #[test]
+    fn busy_guard_prevents_overlap_and_releases_on_drop_or_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let busy = AtomicBool::new(false);
+        {
+            let g1 = BusyGuard::try_acquire_flag(&busy);
+            assert!(g1.is_some());
+            assert!(busy.load(SeqCst));
+            // Second concurrent acquirer must fail rather than clobber
+            assert!(BusyGuard::try_acquire_flag(&busy).is_none());
+        }
+        assert!(!busy.load(SeqCst));
+
+        // Even across an unwind/panic, busy is restored to false
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = BusyGuard::try_acquire_flag(&busy).unwrap();
+            assert!(busy.load(SeqCst));
+            panic!("simulated worker panic");
+        }));
+        assert!(res.is_err());
+        assert!(!busy.load(SeqCst));
+    }
+
+    #[test]
+    fn recent_stream_fail_tracks_urls() {
+        let u = "http://unit-test.invalid/movie/u/p/999999.mkv";
+        assert!(!was_recently_failed(u));
+        record_stream_fail(u);
+        assert!(was_recently_failed(u));
+    }
+
+    #[test]
+    fn extsubs_source_resolution_rejects_untrusted_client_urls() {
+        let mk = |k: &str, id: &str, ext: Option<&String>| {
+            format!("http://provider.invalid/{k}/u/p/{id}.{}", ext.map(|x| x.as_str()).unwrap_or("mkv"))
+        };
+        // Valid (kind, id, ext) derives server-side upstream URL and ignores any untrusted url field
+        let res = resolve_extsubs_source_with(
+            &json!({ "kind": "movie", "id": 42, "ext": "mp4", "url": r"\\evil\share\secret.mkv" }),
+            None,
+            None,
+            mk,
+        );
+        assert_eq!(res.unwrap(), "http://provider.invalid/movie/u/p/42.mp4");
+
+        // Invalid kind or non-numeric id rejected
+        assert!(resolve_extsubs_source_with(&json!({ "kind": "live", "id": "42" }), None, None, mk).is_err());
+        assert!(resolve_extsubs_source_with(&json!({ "kind": "movie", "id": "../42" }), None, None, mk).is_err());
+
+        // Raw client url blocked unless it matches active local spool URL exactly
+        let active_spool = Some("http://127.0.0.1:7878/spool/9");
+        assert!(resolve_extsubs_source_with(&json!({ "url": r"\\evil\share\x.mkv" }), active_spool, None, mk).is_err());
+        assert!(resolve_extsubs_source_with(&json!({ "url": r"C:\Windows\win.ini" }), active_spool, None, mk).is_err());
+        assert!(resolve_extsubs_source_with(&json!({ "url": "http://127.0.0.1:7878/spool/999" }), active_spool, None, mk).is_err());
+        assert_eq!(
+            resolve_extsubs_source_with(&json!({ "url": "http://127.0.0.1:7878/spool/9" }), active_spool, None, mk).unwrap(),
+            "http://127.0.0.1:7878/spool/9"
+        );
+
+        // Omitted kind/id/url resolves from active mpv session or active spool
+        assert_eq!(
+            resolve_extsubs_source_with(&json!({ "key": "m:42" }), active_spool, Some("http://provider.invalid/movie/u/p/42.mkv"), mk).unwrap(),
+            "http://provider.invalid/movie/u/p/42.mkv"
+        );
+        assert_eq!(
+            resolve_extsubs_source_with(&json!({ "key": "m:42" }), active_spool, None, mk).unwrap(),
+            "http://127.0.0.1:7878/spool/9"
+        );
+        assert!(resolve_extsubs_source_with(&json!({ "key": "m:42" }), None, None, mk).is_err());
+    }
+
+    #[test]
+    fn localhost_guard_unit_checks_host_origin_and_fetch_site() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        // Missing Host -> blocked
+        let empty = HeaderMap::new();
+        assert!(check_localhost_request(&Method::GET, "/api/status", &empty).is_err());
+
+        // Evil Host -> blocked
+        let mut evil_host = HeaderMap::new();
+        evil_host.insert(header::HOST, HeaderValue::from_static("evil.example:7878"));
+        assert!(check_localhost_request(&Method::GET, "/api/status", &evil_host).is_err());
+
+        let mut spoofed_host = HeaderMap::new();
+        spoofed_host.insert(header::HOST, HeaderValue::from_static("localhost.evil.example:7878"));
+        assert!(check_localhost_request(&Method::GET, "/api/status", &spoofed_host).is_err());
+
+        // Cross-site GET /stream/movie/1 -> blocked
+        let mut cross_site = HeaderMap::new();
+        cross_site.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7878"));
+        cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(check_localhost_request(&Method::GET, "/stream/movie/1", &cross_site).is_err());
+
+        // Cross-origin GET /stream/movie/1 -> blocked
+        let mut cross_origin = HeaderMap::new();
+        cross_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7878"));
+        cross_origin.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(check_localhost_request(&Method::GET, "/stream/movie/1", &cross_origin).is_err());
+
+        // Cross-site POST mutation -> blocked
+        let mut cross_post = HeaderMap::new();
+        cross_post.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7878"));
+        cross_post.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(check_localhost_request(&Method::POST, "/api/settings", &cross_post).is_err());
+
+        // Valid 127.0.0.1:7878 same-origin -> allowed (GET stream & POST api)
+        let mut ok_hdrs = HeaderMap::new();
+        ok_hdrs.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7878"));
+        ok_hdrs.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:7878"));
+        ok_hdrs.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(check_localhost_request(&Method::GET, "/stream/movie/1", &ok_hdrs).is_ok());
+        assert!(check_localhost_request(&Method::POST, "/api/settings", &ok_hdrs).is_ok());
+
+        // Valid IPv6 loopback host -> allowed
+        let mut v6_hdrs = HeaderMap::new();
+        v6_hdrs.insert(header::HOST, HeaderValue::from_static("[::1]:7878"));
+        assert!(check_localhost_request(&Method::GET, "/api/status", &v6_hdrs).is_ok());
+    }
+
+    #[tokio::test]
+    async fn localhost_guard_middleware_enforces_403_and_allows_same_origin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = Router::new()
+            .route("/stream/movie/1", get(|| async { "ok" }))
+            .route("/api/status", get(|| async { "ok" }))
+            .layer(middleware::from_fn(localhost_guard));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let send_raw = |raw_req: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            let txt = String::from_utf8_lossy(&resp).to_string();
+            let status_line = txt.lines().next().unwrap_or("").to_string();
+            status_line
+        };
+
+        // 1. Missing Host (HTTP/1.0 omits Host cleanly) -> 403
+        let r1 = send_raw("GET /api/status HTTP/1.0\r\nConnection: close\r\n\r\n".into()).await;
+        assert!(r1.contains("403"), "expected 403 for missing Host, got: {r1}");
+
+        // 2. Evil Host -> 403
+        let r2 = send_raw("GET /api/status HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n".into()).await;
+        assert!(r2.contains("403"), "expected 403 for evil Host, got: {r2}");
+
+        // 3. Cross-site GET /stream/movie/1 -> 403
+        let r3 = send_raw(
+            "GET /stream/movie/1 HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+                .into(),
+        )
+        .await;
+        assert!(r3.contains("403"), "expected 403 for cross-site /stream/movie/1, got: {r3}");
+
+        // 4. Valid 127.0.0.1:7878 same-origin GET /stream/movie/1 -> 200
+        let r4 = send_raw(
+            "GET /stream/movie/1 HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://127.0.0.1:7878\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+                .into(),
+        )
+        .await;
+        assert!(r4.contains("200"), "expected 200 for valid same-origin request, got: {r4}");
+
+        srv.abort();
     }
 }

@@ -182,12 +182,12 @@ fn date_to_ts(y: i32, m: u32, d: u32) -> Option<i64> {
 
 fn parse_iso_date_ts(iso: &str) -> Option<i64> {
     let b = iso.as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' || !b[..10].is_ascii() {
         return None;
     }
-    let y: i32 = iso[0..4].parse().ok()?;
-    let m: u32 = iso[5..7].parse().ok()?;
-    let d: u32 = iso[8..10].parse().ok()?;
+    let y: i32 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
+    let m: u32 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
+    let d: u32 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
     date_to_ts(y, m, d)
 }
 
@@ -1837,5 +1837,17 @@ mod tests {
         assert_eq!(weekly.sport_key, "wwe");
         assert_eq!(weekly.event_kind, "weekly");
         assert_eq!(weekly.date_str.as_deref(), Some("2025-07-11"));
+    }
+
+    #[test]
+    fn parse_iso_date_ts_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_iso_date_ts("2025-04-12"), date_to_ts(2025, 4, 12));
+        assert_eq!(parse_iso_date_ts("2025-04-12T10:00:00—UTC"), date_to_ts(2025, 4, 12));
+        // Multi-byte UTF-8 aligned across byte indices 0..10 must return None, never panic
+        assert_eq!(parse_iso_date_ts("2025-04-€"), None);
+        assert_eq!(parse_iso_date_ts("2025-04-1€"), None);
+        assert_eq!(parse_iso_date_ts("2025-€-12"), None);
+        assert_eq!(parse_iso_date_ts("2025-🔥-12"), None);
+        assert_eq!(parse_iso_date_ts("€25-04-12"), None);
     }
 }

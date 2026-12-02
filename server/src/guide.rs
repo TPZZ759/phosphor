@@ -217,9 +217,19 @@ pub fn feeds_for(app: &App, ch: &Item) -> Vec<Value> {
     matches.into_iter().map(|(c, l)| json!({ "id": c.id, "label": if l.is_empty() { c.title.clone() } else { format!("{l} · {}", c.title) }, "channel": c.title, "archive": c.archive })).collect()
 }
 
-/// Compute safely clamped ±3-minute padded timeshift `(start_ms, minutes)`.
-pub(crate) fn pad_timeshift_window(start_ms: i64, minutes: i64, archive_days: i64, now: i64) -> (i64, i64) {
-    let pad_before: i64 = 180 * 1000; // 3 minutes before
+/// Compute safely clamped timeshift `(start_ms, minutes)`.
+/// When `pad` is `true` (starting from the beginning of a programme, i.e. `skip_min == 0`),
+/// subtracts a 3-minute `pad_before` lead-in so EPG clock drift never clips the opening.
+/// When `pad` is `false` (seeking / resuming mid-programme), starts at the exact `start_ms`
+/// without subtracting 3 minutes so seeks never jump backwards.
+pub(crate) fn pad_timeshift_window(
+    start_ms: i64,
+    minutes: i64,
+    archive_days: i64,
+    now: i64,
+    pad: bool,
+) -> (i64, i64) {
+    let pad_before: i64 = if pad { 180 * 1000 } else { 0 }; // 3 minutes before only on initial start
     let pad_after: i64 = 180 * 1000;  // 3 minutes after
     let days = archive_days.max(1);
     let earliest = (now - days * 86_400_000).min(start_ms);
@@ -242,8 +252,9 @@ pub(crate) fn pad_timeshift_window(start_ms: i64, minutes: i64, archive_days: i6
 
 /// Provider timeshift URL for a past programme. `start_ms` UTC; `minutes` length.
 /// Automatically resolves an archive-capable sibling feed when `id` is a 4K-primary feed without archive,
-/// applies safe ±3-minute padding, and URL-encodes credentials cleanly.
-pub fn timeshift_url(app: &App, id: i64, start_ms: i64, minutes: i64) -> String {
+/// applies safe 3-minute lead-in padding only when `pad == true` (start from beginning, `skip_min == 0`),
+/// and URL-encodes credentials cleanly.
+pub fn timeshift_url_ex(app: &App, id: i64, start_ms: i64, minutes: i64, pad: bool) -> String {
     let cat = app.catalog();
     let requested = cat.live_item(id);
     let effective = match requested {
@@ -269,7 +280,7 @@ pub fn timeshift_url(app: &App, id: i64, start_ms: i64, minutes: i64) -> String 
     };
     let eff_id = effective.map(|c| c.id).unwrap_or(id);
     let archive_days = effective.map(|c| c.archive).filter(|&a| a > 0).unwrap_or(7);
-    let (padded_start, total_mins) = pad_timeshift_window(start_ms, minutes, archive_days, now_ms());
+    let (padded_start, total_mins) = pad_timeshift_window(start_ms, minutes, archive_days, now_ms(), pad);
 
     let tz: chrono_tz::Tz = app.cfg.str("serverTimezone").parse().unwrap_or(chrono_tz::Europe::Amsterdam);
     use chrono::TimeZone;
@@ -278,6 +289,11 @@ pub fn timeshift_url(app: &App, id: i64, start_ms: i64, minutes: i64) -> String 
     let u = crate::util::enc(&app.cfg.str("username"));
     let p = crate::util::enc(&app.cfg.str("password"));
     format!("{base}/timeshift/{u}/{p}/{total_mins}/{}/{eff_id}.ts", t.format("%Y-%m-%d:%H-%M"))
+}
+
+/// Provider timeshift URL for a past programme starting from the beginning (with 3-minute lead-in pad).
+pub fn timeshift_url(app: &App, id: i64, start_ms: i64, minutes: i64) -> String {
+    timeshift_url_ex(app, id, start_ms, minutes, true)
 }
 
 pub(crate) fn tonight_end_ms<Tz: chrono::TimeZone>(local: chrono::DateTime<Tz>) -> i64 {
@@ -380,16 +396,33 @@ mod tests {
     #[test]
     fn timeshift_padding_adds_3min_each_side_and_clamps_to_now() {
         let now = 1_700_000_000_000i64;
-        // Programme finished 1 hour ago (60m long) -> padded 3m before + 3m after = 66m
+        // Programme finished 1 hour ago (60m long) -> padded 3m before + 3m after = 66m when pad=true
         let start = now - 2 * 3_600_000;
-        let (ps, mins) = pad_timeshift_window(start, 60, 7, now);
+        let (ps, mins) = pad_timeshift_window(start, 60, 7, now, true);
         assert_eq!(ps, start - 180_000);
         assert_eq!(mins, 66);
 
         // Programme finished 1 minute ago -> after-padding clamps at `now` (60 + 3 + 1 = 64m)
         let start2 = now - 61 * 60_000;
-        let (ps2, mins2) = pad_timeshift_window(start2, 60, 7, now);
+        let (ps2, mins2) = pad_timeshift_window(start2, 60, 7, now, true);
         assert_eq!(ps2, start2 - 180_000);
         assert_eq!(mins2, 64);
+    }
+
+    #[test]
+    fn timeshift_seek_does_not_overshoot_backwards_by_3min() {
+        let now = 1_700_000_000_000i64;
+        let prog_start = now - 2 * 3_600_000;
+        // Seeking 15 minutes into a 60m programme (45m remaining) with pad=false must start at exact seek_ms
+        let seek_ms = prog_start + 15 * 60_000;
+        let (ps, mins) = pad_timeshift_window(seek_ms, 45, 7, now, false);
+        assert_eq!(ps, seek_ms, "seek/resume must NOT subtract 3 minutes before seek_ms");
+        assert_eq!(mins, 48, "remaining 45m + 3m end pad = 48m without backward overshoot");
+
+        // Seeking near `now` (1m after programme end) clamps end to `now` cleanly with zero backward shift
+        let seek_near = now - 10 * 60_000;
+        let (ps2, mins2) = pad_timeshift_window(seek_near, 9, 7, now, false);
+        assert_eq!(ps2, seek_near);
+        assert_eq!(mins2, 10);
     }
 }

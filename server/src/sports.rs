@@ -453,10 +453,20 @@ fn parse_xmltv_ts(raw: &str) -> i64 {
         .map(|d| d.timestamp_millis())
         .unwrap_or(0);
     let rest = t[digits.len()..].trim();
-    if rest.len() >= 5 && (rest.starts_with('+') || rest.starts_with('-')) {
-        let sign: i64 = if rest.starts_with('-') { -1 } else { 1 };
-        let h: i64 = rest[1..3].parse().unwrap_or(0);
-        let m: i64 = rest[3..5].parse().unwrap_or(0);
+    let rb = rest.as_bytes();
+    if rb.len() >= 5
+        && (rb[0] == b'+' || rb[0] == b'-')
+        && rb[1..5].iter().all(|b| b.is_ascii_digit())
+    {
+        let sign: i64 = if rb[0] == b'-' { -1 } else { 1 };
+        let h: i64 = std::str::from_utf8(&rb[1..3])
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
+        let m: i64 = std::str::from_utf8(&rb[3..5])
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
         ms -= sign * (h * 60 + m) * 60_000;
     }
     ms
@@ -799,5 +809,24 @@ mod tests {
         let p_us = parse_event_at("NBA: Celtics vs Knicks (05.03 7:30pm)", "US | NBA", mid).unwrap();
         let dt_us = chrono::DateTime::from_timestamp_millis(p_us.start.unwrap()).unwrap().with_timezone(&ET);
         assert_eq!((dt_us.month(), dt_us.day()), (5, 3), "US category should treat 05.03 as May 3");
+    }
+
+    #[test]
+    fn parse_xmltv_ts_handles_multibyte_utf8_without_panicking() {
+        let base_utc = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        // Normal offsets
+        assert_eq!(parse_xmltv_ts("20261120120000 +0000"), base_utc);
+        assert_eq!(parse_xmltv_ts("20261120120000 +1000"), base_utc - 10 * 3_600_000);
+        assert_eq!(parse_xmltv_ts("20261120120000 -0530"), base_utc + (5 * 60 + 30) * 60_000);
+        // Valid offset followed by multi-byte UTF-8 still applies offset cleanly
+        assert_eq!(parse_xmltv_ts("20261120120000 +1000 — AEST"), base_utc - 10 * 3_600_000);
+        // Multi-byte UTF-8 inside timezone slice must NEVER panic
+        assert_eq!(parse_xmltv_ts("20261120120000 +€€"), base_utc);
+        assert_eq!(parse_xmltv_ts("20261120120000 -🔥00"), base_utc);
+        assert_eq!(parse_xmltv_ts("20261120120000 +1€00"), base_utc);
+        assert_eq!(parse_xmltv_ts("20261120120000 +10€"), base_utc);
     }
 }

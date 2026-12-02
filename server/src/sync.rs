@@ -591,3 +591,97 @@ pub fn season_episodes_body(tmdb: &str, season: i64, episodes: &[i64]) -> Option
     let eps: Vec<Value> = episodes.iter().map(|n| json!({ "number": n })).collect();
     Some(json!({ "shows": [{ "ids": { "tmdb": t }, "seasons": [{ "number": season, "episodes": eps }] }] }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn letterboxd_csv_handles_bom_crlf_quotes_and_commas() {
+        let sample = "\u{feff}Date,Name,Year,Letterboxd URI,Rating\r\n\
+            2025-01-10,\"Good, the Bad and the Ugly, The\",1966,https://boxd.it/1,4.5\r\n\
+            2025-02-14,\"Say \"\"Anything\"\"\",1989,https://boxd.it/2,4.0\r\n\
+            \r\n";
+        let rows = csv(sample);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("Name").map(String::as_str), Some("Good, the Bad and the Ugly, The"));
+        assert_eq!(rows[0].get("Year").map(String::as_str), Some("1966"));
+        assert_eq!(rows[0].get("Rating").map(String::as_str), Some("4.5"));
+        assert_eq!(rows[1].get("Name").map(String::as_str), Some("Say \"Anything\""));
+        assert_eq!(rows[1].get("Date").map(String::as_str), Some("2025-02-14"));
+        assert!(csv("").is_empty());
+    }
+
+    #[test]
+    fn letterboxd_files_from_extracts_zip_and_skips_deleted_and_orphaned() {
+        let mut zbuf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zbuf);
+            let opt = zip::write::SimpleFileOptions::default();
+            zw.start_file("letterboxd-export/watched.csv", opt).unwrap();
+            zw.write_all(b"Date,Name,Year\n2025-01-01,Dune,2021\n").unwrap();
+            zw.start_file("letterboxd-export/deleted/diary.csv", opt).unwrap();
+            zw.write_all(b"Date,Name,Year\n2025-01-01,Removed,2020\n").unwrap();
+            zw.start_file("letterboxd-export/orphaned/ratings.csv", opt).unwrap();
+            zw.write_all(b"Date,Name,Year\n2025-01-01,Orphan,2019\n").unwrap();
+            zw.start_file("letterboxd-export/readme.txt", opt).unwrap();
+            zw.write_all(b"ignore me").unwrap();
+            zw.finish().unwrap();
+        }
+        let files = files_from(&zbuf.into_inner());
+        assert!(files.contains_key("watched.csv"));
+        assert!(!files.contains_key("diary.csv"));
+        assert!(!files.contains_key("ratings.csv"));
+        assert!(!files.contains_key("readme.txt"));
+
+        // JSON payload variant lowercases filenames
+        let json_body = serde_json::to_vec(&json!({
+            "files": { "Watchlist.CSV": "Date,Name,Year\n2025-03-01,Arrival,2016\n" }
+        })).unwrap();
+        let jfiles = files_from(&json_body);
+        assert!(jfiles.contains_key("watchlist.csv"));
+    }
+
+    #[test]
+    fn pick_best_movie_hit_prefers_exact_title_year_and_respects_tolerance() {
+        let hits = vec![
+            json!({ "id": 100, "title": "Dune: Part Two", "original_title": "Dune: Part Two", "release_date": "2024-02-27", "popularity": 900.0, "poster_path": "/p2.jpg" }),
+            json!({ "id": 101, "title": "Dune", "original_title": "Dune", "release_date": "1984-12-14", "popularity": 300.0, "poster_path": "/1984.jpg" }),
+            json!({ "id": 102, "title": "Dune", "original_title": "Dune", "release_date": "2021-09-15", "popularity": 200.0, "poster_path": "/2021.jpg" }),
+            json!({ "id": 103, "title": "Dune", "original_title": "Dune", "release_date": "2022-01-05", "popularity": 500.0, "poster_path": "/2022.jpg" }),
+        ];
+
+        // Exact title + exact year (2021) beats higher-popularity off-by-1 (2022) and rejects 1984
+        assert_eq!(
+            pick_best_movie_hit(&hits, "Dune", Some(2021)),
+            Some(("102".to_string(), "/2021.jpg".to_string()))
+        );
+
+        // Year +/-1 tolerance accepts 2021 release when Letterboxd lists 2020 festival year
+        assert_eq!(
+            pick_best_movie_hit(&hits, "Dune", Some(2020)),
+            Some(("102".to_string(), "/2021.jpg".to_string()))
+        );
+
+        // Year more than +/-1 away from every candidate returns None
+        assert_eq!(pick_best_movie_hit(&hits, "Dune", Some(2005)), None);
+
+        // Original title match works for non-English titles + skips entries missing numeric id
+        let intl = vec![
+            json!({ "title": "Broken", "release_date": "2019-05-30", "popularity": 999.0 }),
+            json!({ "id": 496243, "title": "Parasite", "original_title": "Gisaengchung", "release_date": "2019-05-30", "popularity": 120.0, "poster_path": "/para.jpg" }),
+            json!({ "id": 999999, "title": "Other Film", "original_title": "Other Film", "release_date": "2019-06-01", "popularity": 500.0, "poster_path": "/other.jpg" }),
+        ];
+        assert_eq!(
+            pick_best_movie_hit(&intl, "Gisaengchung", Some(2019)),
+            Some(("496243".to_string(), "/para.jpg".to_string()))
+        );
+
+        // Without target_year, ties on score break by popularity
+        assert_eq!(
+            pick_best_movie_hit(&hits, "Dune", None),
+            Some(("103".to_string(), "/2022.jpg".to_string()))
+        );
+    }
+}

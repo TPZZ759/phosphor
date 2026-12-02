@@ -48,6 +48,7 @@ pub struct Session {
     pub next_label: String,
     pub audios: Vec<Value>,
     pub cur_audio: i64,
+    pub lease: Option<crate::slot::SlotLease>,
 }
 
 pub struct Mpv {
@@ -67,13 +68,10 @@ impl Mpv {
     }
 }
 
-fn parse_early_exit_error(app: &App, url: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(app.data.join("mpv-last.log")).ok()?;
+fn parse_early_exit_log(raw: &str, username: &str, password: &str) -> (Option<String>, bool) {
     let low = raw.to_lowercase();
-    if low.contains("403 forbidden") || low.contains("404 not found") || low.contains("460") {
-        app.xc.mark_stream_failed(url);
-    }
-    let pick = raw
+    let mark_failed = low.contains("403 forbidden") || low.contains("404 not found") || low.contains("460");
+    let Some(pick) = raw
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with("Exiting"))
@@ -85,7 +83,10 @@ fn parse_early_exit_error(app: &App, url: &str) -> Option<String> {
                 || l.contains("403")
                 || l.contains("404")
                 || l.contains("460")
-        })?;
+        })
+    else {
+        return (None, mark_failed);
+    };
     // Never leak provider credentials in logs or UI toasts
     let clean = if pick.contains("403") {
         "Provider returned 403 Forbidden (check VPN / split tunneling)".to_string()
@@ -94,35 +95,69 @@ fn parse_early_exit_error(app: &App, url: &str) -> Option<String> {
     } else if pick.contains("460") {
         "Provider connection busy (460 — 1/1 active slot)".to_string()
     } else {
-        let u = app.cfg.str("username");
-        let p = app.cfg.str("password");
         let mut c = pick.to_string();
-        if !u.is_empty() {
-            c = c.replace(&u, "***");
-        }
-        if !p.is_empty() {
-            c = c.replace(&p, "***");
+        for secret in [username, password] {
+            if !secret.is_empty() {
+                c = c.replace(secret, "***");
+                let encoded = crate::util::enc(secret);
+                if encoded != secret {
+                    c = c.replace(&encoded, "***");
+                }
+            }
         }
         c.chars().take(160).collect()
     };
-    Some(clean)
+    (Some(clean), mark_failed)
+}
+
+fn parse_early_exit_error(app: &App, url: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(app.data.join("mpv-last.log")).ok()?;
+    let u = app.cfg.str("username");
+    let p = app.cfg.str("password");
+    let (clean, mark_failed) = parse_early_exit_log(&raw, &u, &p);
+    if mark_failed {
+        app.xc.mark_stream_failed(url);
+    }
+    clean
+}
+
+fn build_done_summary_fields(
+    gen: u64,
+    key: &str,
+    live: bool,
+    pos: f64,
+    dur: f64,
+    credits: Option<f64>,
+    next_triggered: bool,
+    err_msg: Option<String>,
+) -> Value {
+    let finished = next_triggered
+        || (!live
+            && dur > 60.0
+            && (pos / dur >= 0.90
+                || credits.map_or(false, |c| c > dur * 0.55 && pos >= c - 5.0)));
+    json!({
+        "gen": gen,
+        "key": key,
+        "finished": finished,
+        "nextNow": next_triggered,
+        "pos": pos,
+        "dur": dur,
+        "error": err_msg
+    })
 }
 
 fn build_done_summary(s: &Session, err_msg: Option<String>) -> Value {
-    let finished = s.next_triggered
-        || (!s.live
-            && s.dur > 60.0
-            && (s.pos / s.dur >= 0.90
-                || s.credits.map_or(false, |c| c > s.dur * 0.55 && s.pos >= c - 5.0)));
-    json!({
-        "gen": s.gen,
-        "key": s.key,
-        "finished": finished,
-        "nextNow": s.next_triggered,
-        "pos": s.pos,
-        "dur": s.dur,
-        "error": err_msg
-    })
+    build_done_summary_fields(
+        s.gen,
+        &s.key,
+        s.live,
+        s.pos,
+        s.dur,
+        s.credits,
+        s.next_triggered,
+        err_msg,
+    )
 }
 
 fn store_done_summary(app: &App, summary: Value) {
@@ -151,6 +186,9 @@ pub fn running(app: &App) -> bool {
                 Ok(None) => return true,
                 Ok(Some(st)) => {
                     s.exited = true;
+                    if let Some(l) = s.lease.take() {
+                        l.release();
+                    }
                     if st.code() == Some(42) {
                         s.next_triggered = true;
                     }
@@ -163,6 +201,9 @@ pub fn running(app: &App) -> bool {
                 }
                 Err(_) => {
                     s.exited = true;
+                    if let Some(l) = s.lease.take() {
+                        l.release();
+                    }
                     Some(build_done_summary(s, None))
                 }
             },
@@ -512,6 +553,95 @@ fn resolve_oled_peak(raw: &str) -> Option<String> {
     }
 }
 
+struct MpvColorCfg<'a> {
+    hdr: bool,
+    hdr_now: bool,
+    dv: i64,
+    bits: i64,
+    oled_peak: &'a str,
+    mpv_icc_auto: bool,
+    use_vsr: bool,
+    deint: bool,
+    is_anime: bool,
+    mpv_anime_sharp: bool,
+}
+
+/// Append HDR / Dolby Vision / SDR color, debanding, and upscaling flags for `vo=gpu-next`.
+fn append_video_color_args(a: &mut Vec<String>, cfg: &MpvColorCfg<'_>) {
+    // HDR vs SDR OLED black-level pipeline:
+    //  - Never run --deband=yes with default grain (32) — grain destroys #000000 pixel-off OLED blacks!
+    //  - Under vo=gpu-next with --target-colorspace-hint=yes, drop redundant --d3d11-output-csp=pq.
+    //  - SDR: pure power-law gamma 2.2 (never lifted Windows sRGB piecewise!) + grain-free deband on 8-bit.
+    if cfg.hdr && cfg.hdr_now {
+        a.push("--d3d11-output-format=rgb10_a2".into());
+        a.push("--target-colorspace-hint=yes".into());
+        // Static 'target' hint mode so Windows DWM does NOT drop per-app SetHDRMetaData on focus loss
+        // (prevents visible brightness/contrast snap when clicking onto a second monitor!).
+        a.push("--target-colorspace-hint-mode=target".into());
+        a.push("--target-trc=pq".into());
+        a.push("--target-prim=bt.2020".into());
+        if cfg.dv > 0 {
+            // Dolby Vision already supplies per-frame dynamic metadata; skip redundant 4K compute passes.
+            a.push("--hdr-compute-peak=no".into());
+        } else {
+            a.push("--hdr-compute-peak=auto".into());
+            a.push("--allow-delayed-peak-detect=yes".into());
+        }
+        a.push("--hdr-contrast-recovery=0".into());
+        a.push("--tone-mapping=bt.2390".into());
+        a.push("--gamut-mapping-mode=perceptual".into());
+        if let Some(nits) = resolve_oled_peak(cfg.oled_peak) {
+            a.push(format!("--target-peak={nits}"));
+        }
+        a.push("--deband=no".into());
+    } else if cfg.hdr {
+        // HDR title when user disabled Windows HDR: tone-map cleanly to OLED SDR gamma 2.2
+        a.push("--target-colorspace-hint=no".into());
+        a.push("--d3d11-output-csp=srgb".into());
+        a.push("--target-trc=gamma2.2".into());
+        if cfg.dv > 0 {
+            a.push("--hdr-compute-peak=no".into());
+        } else {
+            a.push("--hdr-compute-peak=auto".into());
+            a.push("--allow-delayed-peak-detect=yes".into());
+        }
+        a.push("--hdr-contrast-recovery=0".into());
+        a.push("--tone-mapping=bt.2390".into());
+        a.push("--gamut-mapping-mode=perceptual".into());
+        a.push("--deband=no".into());
+    } else {
+        a.push("--target-colorspace-hint=no".into());
+        a.push("--d3d11-output-csp=srgb".into());
+        a.push("--target-trc=gamma2.2".into());
+        if cfg.mpv_icc_auto {
+            a.push("--icc-profile-auto".into());
+        }
+        if cfg.bits <= 8 {
+            a.push("--deband=yes".into());
+            a.push("--deband-grain=0".into());
+        } else {
+            a.push("--deband=no".into());
+        }
+        // GPU upscaling & live deinterlace
+        if cfg.use_vsr {
+            if cfg.deint {
+                a.push("--vf-append=d3d11vpp=deint=yes:mode=bob:scale=2:scaling-mode=nvidia".into());
+            } else {
+                a.push("--vf-append=d3d11vpp=scale=2:scaling-mode=nvidia".into());
+            }
+        } else {
+            if cfg.deint {
+                a.push("--vf-append=lavfi=[bwdif=mode=send_field]".into());
+            }
+            if cfg.is_anime && cfg.mpv_anime_sharp {
+                a.push("--scale=ewa_lanczossharp".into());
+                a.push("--cscale=bilinear".into());
+                a.push("--sharpen=0.15".into());
+            }
+        }
+    }
+}
+
 /// POST /api/mpv/play {kind,id,ext,t,a,sub,title,dur,fps,hdr,dv,bits,h,w,ch,sc,night,deint,isAnime,
 ///   skips,credits,autoskip,audioDelay,subDelay,progress:{key,item,tmdb,historyKind,historyTitle}}
 pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response {
@@ -532,21 +662,13 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
             b["durMin"].as_i64().unwrap_or(60),
         )
     } else if !live {
-        if let Ok(test_url) = std::env::var("TV_TEST_SOURCE") {
-            if !test_url.is_empty() {
-                test_url
-            } else {
-                crate::upstream(&app, &kind, &id, b["ext"].as_str().map(String::from).as_ref(), false)
-            }
+        if let Some(test_url) = crate::util::env_any(&["PHOSPHOR_TEST_SOURCE", "TV_TEST_SOURCE"]) {
+            test_url
         } else {
             crate::upstream(&app, &kind, &id, b["ext"].as_str().map(String::from).as_ref(), false)
         }
-    } else if let Ok(test_live) = std::env::var("TV_TEST_LIVE_SOURCE") {
-        if !test_live.is_empty() {
-            test_live
-        } else {
-            crate::upstream(&app, &kind, &id, b["ext"].as_str().map(String::from).as_ref(), false)
-        }
+    } else if let Some(test_live) = crate::util::env_any(&["PHOSPHOR_TEST_LIVE_SOURCE", "TV_TEST_LIVE_SOURCE"]) {
+        test_live
     } else {
         crate::upstream(&app, &kind, &id, b["ext"].as_str().map(String::from).as_ref(), false)
     };
@@ -586,6 +708,17 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
     };
 
     crate::yield_background(&app).await;
+
+    // Acquire exclusive Owner::Mpv slot lease whenever mpv connects directly to the provider
+    // (non-spool / non-livebuf) so single-connection discipline and cooldown math stay unified.
+    let (lease, acquire_t0) = if used_spool || used_livebuf {
+        (None, Instant::now())
+    } else {
+        (
+            Some(crate::slot::acquire(crate::slot::Owner::Mpv, &url)),
+            Instant::now(),
+        )
+    };
 
     let t = if live { 0.0 } else { b["t"].as_f64().unwrap_or(0.0) };
     let title = b["title"].as_str().unwrap_or("").to_string();
@@ -643,14 +776,35 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
     } else {
         0
     };
-    let slot_wait_ms: i64 = if used_spool || used_livebuf {
-        0
+    let slot_wait_ms: u64 = if let Some(ref l) = lease {
+        l.wait_ms()
+            .saturating_sub(acquire_t0.elapsed().as_millis() as u64)
     } else {
-        (1500 - (crate::util::now_ms() - app.stream.last_stop())).max(0)
+        0
     };
-    let settle_ms = disp_wait_ms.max(slot_wait_ms);
+    let settle_ms = (disp_wait_ms.max(0) as u64).max(slot_wait_ms);
     if settle_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(settle_ms as u64)).await;
+        let still_ok = if let Some(ref l) = lease {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => !l.is_cancelled(),
+                _ = l.cancelled() => false,
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+            true
+        };
+        if !still_ok {
+            if let Some(l) = lease {
+                l.release();
+            }
+            return crate::err(409, "superseded");
+        }
+    }
+    if lease.as_ref().map_or(false, |l| l.is_cancelled()) {
+        if let Some(l) = lease {
+            l.release();
+        }
+        return crate::err(409, "superseded");
     }
     let gdi = dm["gdi"].as_str().unwrap_or("").to_string();
     let hdr_now = dm["hdrOn"].as_bool().unwrap_or(hdr);
@@ -751,78 +905,21 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
         a.push(format!("--fs-screen-name={gdi}"));
     }
 
-    // HDR vs SDR OLED black-level pipeline:
-    //  - Never run --deband=yes with default grain (32) — grain destroys #000000 pixel-off OLED blacks!
-    //  - Under vo=gpu-next with --target-colorspace-hint=yes, drop redundant --d3d11-output-csp=pq.
-    //  - SDR: pure power-law gamma 2.2 (never lifted Windows sRGB piecewise!) + grain-free deband on 8-bit.
-    if hdr && hdr_now {
-        a.push("--d3d11-output-format=rgb10_a2".into());
-        a.push("--target-colorspace-hint=yes".into());
-        // Static 'target' hint mode so Windows DWM does NOT drop per-app SetHDRMetaData on focus loss
-        // (prevents visible brightness/contrast snap when clicking onto a second monitor!).
-        a.push("--target-colorspace-hint-mode=target".into());
-        a.push("--target-trc=pq".into());
-        a.push("--target-prim=bt.2020".into());
-        if dv > 0 {
-            // Dolby Vision already supplies per-frame dynamic metadata; skip redundant 4K compute passes.
-            a.push("--hdr-compute-peak=no".into());
-        } else {
-            a.push("--hdr-compute-peak=auto".into());
-            a.push("--allow-delayed-peak-detect=yes".into());
-        }
-        a.push("--hdr-contrast-recovery=0".into());
-        a.push("--tone-mapping=bt.2390".into());
-        a.push("--gamut-mapping-mode=perceptual".into());
-        if let Some(nits) = resolve_oled_peak(&oled_peak) {
-            a.push(format!("--target-peak={nits}"));
-        }
-        a.push("--deband=no".into());
-    } else if hdr {
-        // HDR title when user disabled Windows HDR: tone-map cleanly to OLED SDR gamma 2.2
-        a.push("--target-colorspace-hint=no".into());
-        a.push("--d3d11-output-csp=srgb".into());
-        a.push("--target-trc=gamma2.2".into());
-        if dv > 0 {
-            a.push("--hdr-compute-peak=no".into());
-        } else {
-            a.push("--hdr-compute-peak=auto".into());
-            a.push("--allow-delayed-peak-detect=yes".into());
-        }
-        a.push("--hdr-contrast-recovery=0".into());
-        a.push("--tone-mapping=bt.2390".into());
-        a.push("--gamut-mapping-mode=perceptual".into());
-        a.push("--deband=no".into());
-    } else {
-        a.push("--target-colorspace-hint=no".into());
-        a.push("--d3d11-output-csp=srgb".into());
-        a.push("--target-trc=gamma2.2".into());
-        if mpv_icc_auto {
-            a.push("--icc-profile-auto".into());
-        }
-        if bits <= 8 {
-            a.push("--deband=yes".into());
-            a.push("--deband-grain=0".into());
-        } else {
-            a.push("--deband=no".into());
-        }
-        // GPU upscaling & live deinterlace
-        if use_vsr {
-            if deint {
-                a.push("--vf-append=d3d11vpp=deint=yes:mode=bob:scale=2:scaling-mode=nvidia".into());
-            } else {
-                a.push("--vf-append=d3d11vpp=scale=2:scaling-mode=nvidia".into());
-            }
-        } else {
-            if deint {
-                a.push("--vf-append=lavfi=[bwdif=mode=send_field]".into());
-            }
-            if is_anime && mpv_anime_sharp {
-                a.push("--scale=ewa_lanczossharp".into());
-                a.push("--cscale=bilinear".into());
-                a.push("--sharpen=0.15".into());
-            }
-        }
-    }
+    append_video_color_args(
+        &mut a,
+        &MpvColorCfg {
+            hdr,
+            hdr_now,
+            dv,
+            bits,
+            oled_peak: &oled_peak,
+            mpv_icc_auto,
+            use_vsr,
+            deint,
+            is_anime,
+            mpv_anime_sharp,
+        },
+    );
 
     // Parse intro/recap/ending skips BEFORE spawning mpv so we can pass them into tv_osd.lua!
     let skips: Vec<(f64, f64, String, String, bool)> = b["skips"]
@@ -944,8 +1041,7 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
         add_opt("prefer_ext_sub", if prefer_ext_sub { "yes" } else { "no" }.into());
         add_opt("smooth_cadence", if mpv_smooth_cadence { "yes" } else { "no" }.into());
         add_opt("is_live", if live { "yes" } else { "no" }.into());
-        let port = std::env::var("TV_PORT")
-            .ok()
+        let port = crate::util::env_any(&["PHOSPHOR_PORT", "TV_PORT"])
             .unwrap_or_else(|| app.cfg.get("port").as_u64().unwrap_or(7878).to_string());
         add_opt("api_base", format!("http://127.0.0.1:{port}"));
     }
@@ -1002,9 +1098,15 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
         .stderr(stderr_io);
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return crate::err(500, &format!("mpv failed to start: {e}")),
+        Err(e) => {
+            if let Some(l) = lease {
+                l.release();
+            }
+            return crate::err(500, &format!("mpv failed to start: {e}"));
+        }
     };
 
+    let cancel_tok = lease.as_ref().map(|l| l.cancel_token());
     let stream_id = id.parse::<i64>().unwrap_or(0);
     let gen = app.mpv.gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     *app.mpv.last_done.lock().unwrap() = None;
@@ -1043,23 +1145,70 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
         next_label,
         audios: vec![],
         cur_audio: b["a"].as_i64().unwrap_or(0),
+        lease,
     });
     println!(
         "[mpv] playing {kind}:{id} from {t:.0}s (hdr={hdr} hdr_now={hdr_now} spool={used_spool} livebuf={used_livebuf} shader={shader_preset} osd={has_osd} vsr={use_vsr} oled={gdi})"
     );
     let a2 = app.clone();
-    tokio::spawn(async move { watch(a2, gen).await });
+    tokio::spawn(async move { watch(a2, gen, cancel_tok).await });
     crate::j(json!({ "ok": true, "gen": gen }))
+}
+
+fn should_restore_display(
+    next_triggered: bool,
+    cur_gen: u64,
+    my_gen: u64,
+    has_active_mpv: bool,
+    has_active_stream: bool,
+) -> bool {
+    !next_triggered && cur_gen == my_gen && !has_active_mpv && !has_active_stream
 }
 
 /// Follow the mpv session: real-time player state & intro-skip/next-ep check every 2 s, progress
 /// saved every 10 s, natural-finish detection for auto-next episode, cleanup & display restore.
-async fn watch(app: Arc<App>, gen: u64) {
+async fn watch(app: Arc<App>, gen: u64, cancel_tok: Option<crate::slot::CancelToken>) {
     let mut n = 0u32;
     let mut history = false;
     let mine = |app: &App| app.mpv.s.lock().unwrap().as_ref().map_or(false, |s| s.gen == gen);
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let superseded = if let Some(ref tok) = cancel_tok {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+                c = tok.wait_cancelled() => c,
+            }
+        } else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            false
+        };
+        if superseded {
+            let taken = {
+                let mut g = app.mpv.s.lock().unwrap();
+                if g.as_ref().map_or(false, |x| x.gen == gen) {
+                    g.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(mut s) = taken {
+                let mut child = s.child;
+                let lease = s.lease.take();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                })
+                .await;
+                if let Some(l) = lease {
+                    l.mark_released();
+                    l.release();
+                } else {
+                    crate::slot::mark_released();
+                }
+                app.stream.mark_stop();
+                println!("[mpv] closed (slot superseded)");
+            }
+            return;
+        }
         n += 1;
         if !mine(&app) {
             return;
@@ -1228,7 +1377,10 @@ async fn watch(app: Arc<App>, gen: u64) {
             None
         }
     };
-    if let Some(s) = s {
+    if let Some(mut s) = s {
+        if let Some(l) = s.lease.take() {
+            l.release();
+        }
         let watched = if s.live {
             s.first_live_pos
                 .map_or(0.0, |fp| (s.pos - fp).max(0.0))
@@ -1246,23 +1398,46 @@ async fn watch(app: Arc<App>, gen: u64) {
                 err_msg = Some(clean);
             }
         }
+        // Detach ONLY this episode's URL so any pre-spooled next episode (`PRE`) survives intact!
         if s.used_spool && crate::spool::attached(&s.url) {
-            crate::spool::detach();
+            crate::spool::detach_if_url(&s.url);
         }
         if s.used_livebuf && crate::livebuf::attached(&s.url) {
             crate::livebuf::detach();
         }
+        let next_triggered = s.next_triggered;
         let summary = build_done_summary(&s, err_msg);
         let finished = summary["finished"].as_bool().unwrap_or(false);
         store_done_summary(&app, summary);
         println!(
             "[mpv] closed at {:.0}s (finished={finished} next_now={})",
-            s.pos, s.next_triggered
+            s.pos, next_triggered
         );
+        app.stream.mark_stop();
+        // Skip OLED restore on auto-next AND re-check session ownership right before restoring
+        // so an old watch task can NEVER revert Hz/HDR for a newly started episode.
+        if should_restore_display(
+            next_triggered,
+            app.mpv.gen.load(std::sync::atomic::Ordering::SeqCst),
+            gen,
+            app.mpv.s.lock().unwrap().is_some(),
+            app.stream.is_active(),
+        ) {
+            let a = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if should_restore_display(
+                    false,
+                    a.mpv.gen.load(std::sync::atomic::Ordering::SeqCst),
+                    gen,
+                    a.mpv.s.lock().unwrap().is_some(),
+                    a.stream.is_active(),
+                ) {
+                    crate::display::restore(&a);
+                }
+            })
+            .await;
+        }
     }
-    app.stream.mark_stop();
-    let a = app.clone();
-    let _ = tokio::task::spawn_blocking(move || crate::display::restore(&a)).await;
 }
 
 async fn save(app: &Arc<App>, history: &mut bool) {
@@ -1293,18 +1468,28 @@ async fn stop_inner(app: &Arc<App>, restore: bool) {
     let mut h = false;
     save(app, &mut h).await;
     let s = app.mpv.s.lock().unwrap().take();
-    if let Some(s) = s {
+    if let Some(mut s) = s {
         let used_spool = s.used_spool;
         let used_livebuf = s.used_livebuf;
         let url = s.url;
+        let lease = s.lease.take();
         let mut child = s.child;
         let _ = tokio::task::spawn_blocking(move || {
             let _ = child.kill();
             let _ = child.wait();
         })
         .await;
+        // Release direct upstream lease AFTER child.wait() so mpv's TCP socket is already closed
+        if let Some(l) = lease {
+            l.mark_released();
+            l.release();
+        }
         if used_spool && crate::spool::attached(&url) {
-            crate::spool::detach();
+            if restore {
+                crate::spool::detach();
+            } else {
+                crate::spool::detach_if_url(&url);
+            }
         }
         if used_livebuf && crate::livebuf::attached(&url) {
             crate::livebuf::detach();
@@ -1355,4 +1540,219 @@ pub async fn install(State(app): State<Arc<App>>) -> Response {
         }
     });
     crate::j(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_guard_skips_auto_next_and_superseded_sessions() {
+        // Auto-next triggered -> MUST NOT restore OLED display
+        assert!(!should_restore_display(true, 5, 5, false, false));
+        // Newer mpv session already started (gen advanced) -> MUST NOT restore
+        assert!(!should_restore_display(false, 6, 5, false, false));
+        // Another mpv session currently active -> MUST NOT restore
+        assert!(!should_restore_display(false, 5, 5, true, false));
+        // Browser stream active -> MUST NOT restore
+        assert!(!should_restore_display(false, 5, 5, false, true));
+        // Normal exit with no replacement -> restore OLED display
+        assert!(should_restore_display(false, 5, 5, false, false));
+    }
+
+    #[test]
+    fn resolve_oled_peak_presets_and_bounds() {
+        assert_eq!(resolve_oled_peak(""), None);
+        assert_eq!(resolve_oled_peak("auto"), None);
+        assert_eq!(resolve_oled_peak("tb400").as_deref(), Some("450"));
+        assert_eq!(resolve_oled_peak("TrueBlack 400").as_deref(), Some("450"));
+        assert_eq!(resolve_oled_peak("peak1000").as_deref(), Some("1000"));
+        assert_eq!(resolve_oled_peak("Peak 1000").as_deref(), Some("1000"));
+        assert_eq!(resolve_oled_peak("800").as_deref(), Some("800"));
+        assert_eq!(resolve_oled_peak("825.6").as_deref(), Some("826"));
+        assert_eq!(resolve_oled_peak("50"), None);
+        assert_eq!(resolve_oled_peak("5000"), None);
+        assert_eq!(resolve_oled_peak("NaN"), None);
+        assert_eq!(resolve_oled_peak("inf"), None);
+    }
+
+    #[test]
+    fn hdr_dv_and_sdr_flag_assembly() {
+        // 1. Native HDR10 (hdr=true, hdr_now=true, dv=0, peak=tb400)
+        let mut hdr10 = vec![];
+        append_video_color_args(
+            &mut hdr10,
+            &MpvColorCfg {
+                hdr: true,
+                hdr_now: true,
+                dv: 0,
+                bits: 10,
+                oled_peak: "tb400",
+                mpv_icc_auto: false,
+                use_vsr: false,
+                deint: false,
+                is_anime: false,
+                mpv_anime_sharp: false,
+            },
+        );
+        assert!(hdr10.contains(&"--d3d11-output-format=rgb10_a2".to_string()));
+        assert!(hdr10.contains(&"--target-colorspace-hint=yes".to_string()));
+        assert!(hdr10.contains(&"--target-colorspace-hint-mode=target".to_string()));
+        assert!(hdr10.contains(&"--target-trc=pq".to_string()));
+        assert!(hdr10.contains(&"--target-prim=bt.2020".to_string()));
+        assert!(hdr10.contains(&"--hdr-compute-peak=auto".to_string()));
+        assert!(hdr10.contains(&"--allow-delayed-peak-detect=yes".to_string()));
+        assert!(hdr10.contains(&"--target-peak=450".to_string()));
+        assert!(hdr10.contains(&"--deband=no".to_string()));
+
+        // 2. Dolby Vision (dv=5) skips dynamic peak compute passes
+        let mut dv_args = vec![];
+        append_video_color_args(
+            &mut dv_args,
+            &MpvColorCfg {
+                hdr: true,
+                hdr_now: true,
+                dv: 5,
+                bits: 10,
+                oled_peak: "auto",
+                mpv_icc_auto: false,
+                use_vsr: false,
+                deint: false,
+                is_anime: false,
+                mpv_anime_sharp: false,
+            },
+        );
+        assert!(dv_args.contains(&"--hdr-compute-peak=no".to_string()));
+        assert!(!dv_args.contains(&"--allow-delayed-peak-detect=yes".to_string()));
+        assert!(!dv_args.iter().any(|x| x.starts_with("--target-peak=")));
+
+        // 3. HDR tone-mapped to SDR gamma 2.2 when Windows HDR is off
+        let mut hdr_to_sdr = vec![];
+        append_video_color_args(
+            &mut hdr_to_sdr,
+            &MpvColorCfg {
+                hdr: true,
+                hdr_now: false,
+                dv: 0,
+                bits: 10,
+                oled_peak: "auto",
+                mpv_icc_auto: false,
+                use_vsr: false,
+                deint: false,
+                is_anime: false,
+                mpv_anime_sharp: false,
+            },
+        );
+        assert!(hdr_to_sdr.contains(&"--target-colorspace-hint=no".to_string()));
+        assert!(hdr_to_sdr.contains(&"--d3d11-output-csp=srgb".to_string()));
+        assert!(hdr_to_sdr.contains(&"--target-trc=gamma2.2".to_string()));
+        assert!(hdr_to_sdr.contains(&"--tone-mapping=bt.2390".to_string()));
+        assert!(hdr_to_sdr.contains(&"--deband=no".to_string()));
+
+        // 4. SDR 8-bit anime with ICC auto and anime sharpness -> grain-free deband + sharpen
+        let mut sdr_anime = vec![];
+        append_video_color_args(
+            &mut sdr_anime,
+            &MpvColorCfg {
+                hdr: false,
+                hdr_now: false,
+                dv: 0,
+                bits: 8,
+                oled_peak: "auto",
+                mpv_icc_auto: true,
+                use_vsr: false,
+                deint: false,
+                is_anime: true,
+                mpv_anime_sharp: true,
+            },
+        );
+        assert!(sdr_anime.contains(&"--target-trc=gamma2.2".to_string()));
+        assert!(sdr_anime.contains(&"--icc-profile-auto".to_string()));
+        assert!(sdr_anime.contains(&"--deband=yes".to_string()));
+        assert!(sdr_anime.contains(&"--deband-grain=0".to_string()));
+        assert!(sdr_anime.contains(&"--sharpen=0.15".to_string()));
+
+        // 5. SDR 10-bit with VSR + live deinterlace
+        let mut sdr_vsr = vec![];
+        append_video_color_args(
+            &mut sdr_vsr,
+            &MpvColorCfg {
+                hdr: false,
+                hdr_now: false,
+                dv: 0,
+                bits: 10,
+                oled_peak: "auto",
+                mpv_icc_auto: false,
+                use_vsr: true,
+                deint: true,
+                is_anime: false,
+                mpv_anime_sharp: false,
+            },
+        );
+        assert!(sdr_vsr.contains(&"--deband=no".to_string()));
+        assert!(sdr_vsr.contains(&"--vf-append=d3d11vpp=deint=yes:mode=bob:scale=2:scaling-mode=nvidia".to_string()));
+    }
+
+    #[test]
+    fn parse_early_exit_error_classifies_http_codes_and_redacts_credentials() {
+        let (msg403, mark403) = parse_early_exit_log(
+            "[ffmpeg] http: HTTP error 403 Forbidden\nExiting... (Errors when loading file)",
+            "alice",
+            "p@ss!",
+        );
+        assert!(mark403);
+        assert!(msg403.unwrap().contains("403 Forbidden"));
+
+        let (msg404, mark404) = parse_early_exit_log("[ffmpeg] HTTP error 404 Not Found", "alice", "p@ss!");
+        assert!(mark404);
+        assert!(msg404.unwrap().contains("404 Not Found"));
+
+        let (msg460, mark460) = parse_early_exit_log("[ffmpeg] HTTP error 460", "alice", "p@ss!");
+        assert!(mark460);
+        assert!(msg460.unwrap().contains("460"));
+
+        // Generic error redacts both plaintext and URL-encoded credentials
+        let raw = "Failed to open http://iptv.example/movie/alice_user/p%40ss%21/99.mkv (fallback p@ss!)";
+        let (clean, mark) = parse_early_exit_log(raw, "alice_user", "p@ss!");
+        assert!(!mark);
+        let clean = clean.unwrap();
+        assert!(!clean.contains("alice_user"), "leaked username: {clean}");
+        assert!(!clean.contains("p@ss!"), "leaked raw password: {clean}");
+        assert!(!clean.contains("p%40ss%21"), "leaked encoded password: {clean}");
+        assert!(clean.contains("***"));
+        assert!(clean.chars().count() <= 160);
+
+        // Exiting-only log returns None
+        assert_eq!(parse_early_exit_log("Exiting... (Quit)\n", "alice", "p@ss!"), (None, false));
+    }
+
+    #[test]
+    fn build_done_summary_handles_progress_credits_live_and_next_triggered() {
+        // 90% VOD -> finished
+        let s1 = build_done_summary_fields(1, "m:10", false, 5400.0, 6000.0, None, false, None);
+        assert_eq!(s1["finished"], json!(true));
+        assert_eq!(s1["nextNow"], json!(false));
+
+        // 80% VOD without credits -> not finished
+        let s2 = build_done_summary_fields(2, "m:10", false, 4800.0, 6000.0, None, false, None);
+        assert_eq!(s2["finished"], json!(false));
+
+        // Reached valid credits (> 55% of dur) within 5s -> finished
+        let s3 = build_done_summary_fields(3, "e:20", false, 2496.0, 2700.0, Some(2500.0), false, None);
+        assert_eq!(s3["finished"], json!(true));
+
+        // Bogus early credits (<= 55% of dur) -> not finished
+        let s4 = build_done_summary_fields(4, "e:20", false, 1000.0, 2700.0, Some(1000.0), false, None);
+        assert_eq!(s4["finished"], json!(false));
+
+        // Live stream never marks finished unless next_triggered
+        let s5 = build_done_summary_fields(5, "l:1", true, 9999.0, 10000.0, None, false, None);
+        assert_eq!(s5["finished"], json!(false));
+
+        // next_triggered forces finished & nextNow
+        let s6 = build_done_summary_fields(6, "e:21", false, 120.0, 2700.0, None, true, Some("err".into()));
+        assert_eq!(s6["finished"], json!(true));
+        assert_eq!(s6["nextNow"], json!(true));
+        assert_eq!(s6["error"], json!("err"));
+    }
 }

@@ -32,7 +32,7 @@ const MEM_CAP: u64 = 2048 << 20; // 2 GiB gigabit RAM cache (whole episodes/1080
 const BEHIND: u64 = 256 << 20; // 256 MiB kept behind playhead for instant rewinds
 const PRIME_BYTES: u64 = 4 << 20; // fast 4 MiB header prime before first reader attaches
 const REUSE_GAP: u64 = 8 << 20; // stream through up to 8 MiB rather than reconnecting; jump directly on larger seeks
-const PIN_EDGE_BLOCKS: u64 = 4; // pin first 4 MiB + last 4 MiB (MKV Cues / MP4 moov-at-EOF never evicted)
+const PIN_EDGE_BLOCKS: u64 = 8; // pin first 8 MiB + last 8 MiB (MKV Cues / MP4 moov-at-EOF never evicted)
 const READER_GAP_GRACE_MS: i64 = 5_000; // keep warm TCP socket across ffprobe -> mpv HDR settle
 const AHEAD_SECS: f64 = 600.0; // 10 minutes read-ahead on large 4K films
 const CAP_MIN: u64 = 192 << 20;
@@ -67,16 +67,10 @@ fn slot_backoff_ms(consecutive: u32) -> u64 {
 /// Parse HTTP `Content-Range: bytes <first>-<last>/<total|*>` -> `(first, last, total)`.
 fn parse_content_range(val: &str) -> Option<(u64, u64, Option<u64>)> {
     let trimmed = val.trim();
-    let rest = trimmed
-        .strip_prefix("bytes ")
-        .or_else(|| trimmed.strip_prefix("BYTES "))
-        .or_else(|| {
-            if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("bytes ") {
-                Some(&trimmed[6..])
-            } else {
-                None
-            }
-        })?;
+    let rest = match trimmed.as_bytes().get(..6) {
+        Some(p) if p.eq_ignore_ascii_case(b"bytes ") => trimmed.get(6..)?,
+        _ => return None,
+    };
     let (range_part, total_part) = rest.trim().split_once('/')?;
     let (first_s, last_s) = range_part.trim().split_once('-')?;
     let first = first_s.trim().parse::<u64>().ok()?;
@@ -101,10 +95,11 @@ fn parse_http_range(val: &str, total: u64) -> Result<(u64, u64), ()> {
         return Err(());
     }
     let trimmed = val.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
-        return Err(());
-    }
-    let spec = trimmed[6..].split(',').next().unwrap_or("").trim();
+    let after_prefix = match trimmed.as_bytes().get(..6) {
+        Some(p) if p.eq_ignore_ascii_case(b"bytes=") => trimmed.get(6..).ok_or(())?,
+        _ => return Err(()),
+    };
+    let spec = after_prefix.split(',').next().unwrap_or("").trim();
     let (s_str, e_str) = spec.split_once('-').ok_or(())?;
     let s_str = s_str.trim();
     let e_str = e_str.trim();
@@ -137,9 +132,21 @@ static LAST_CLOSE: AtomicI64 = AtomicI64::new(0);
 static CUR: Mutex<Option<Arc<Spool>>> = Mutex::new(None);
 /// Secondary pre-spooled next episode (primed only after `CUR` reaches EOF & releases upstream).
 static PRE: Mutex<Option<Arc<Spool>>> = Mutex::new(None);
+static FAIL_HOOK: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
 
 pub fn set_port(p: u16) {
     PORT.store(p, SeqCst);
+}
+
+pub fn set_fail_hook(hook: Arc<dyn Fn(&str) + Send + Sync>) {
+    *FAIL_HOOK.lock().unwrap() = Some(hook);
+}
+
+fn notify_stream_failed(url: &str) {
+    let hook = FAIL_HOOK.lock().unwrap().clone();
+    if let Some(f) = hook {
+        f(url);
+    }
 }
 
 struct Reader {
@@ -160,6 +167,7 @@ struct St {
     refilling: bool, // high/low-water hysteresis: fill to cap_high, stay closed until ahead < cap_low
     connected: bool,
     upstream_pos: u64,
+    pending_block: Option<u64>,
     reconnects: u32,
     failing_since: Option<i64>,
     unsupported: bool,
@@ -273,35 +281,55 @@ impl St {
     }
 
     fn store(&mut self, mut pos: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let start_blk = pos / BLOCK;
         let mut i = 0;
         while i < data.len() {
             let idx = pos / BLOCK;
             let off = (pos % BLOCK) as usize;
             let room = (BLOCK as usize - off).min(data.len() - i);
-            let b = self
-                .blocks
-                .entry(idx)
-                .or_insert_with(|| Vec::with_capacity(BLOCK as usize));
-            if b.len() == off {
-                b.extend_from_slice(&data[i..i + room]);
-                self.mem += room as u64;
+            if off == 0 {
+                let b = self
+                    .blocks
+                    .entry(idx)
+                    .or_insert_with(|| Vec::with_capacity(BLOCK as usize));
+                if b.len() < room {
+                    let existing = b.len();
+                    b.extend_from_slice(&data[i + existing..i + room]);
+                    self.mem += (room - existing) as u64;
+                }
+            } else if let Some(b) = self.blocks.get_mut(&idx) {
+                if b.len() >= off && b.len() < off + room {
+                    let skip = b.len() - off;
+                    let add = room - skip;
+                    b.extend_from_slice(&data[i + skip..i + room]);
+                    self.mem += add as u64;
+                }
             }
-            // (already have these bytes, or a gap before them: skip; blocks always fill from their start)
+            // (already have these bytes, or a gap before them: skip without inserting an empty ghost block)
             i += room;
             pos += room as u64;
         }
-        self.evict();
+        let end_blk = pos.saturating_sub(1) / BLOCK;
+        self.evict_protecting(Some((start_blk, end_blk)));
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn evict(&mut self) {
+        self.evict_protecting(None);
+    }
+
+    fn evict_protecting(&mut self, active_write: Option<(u64, u64)>) {
         if self.mem <= MEM_CAP {
             return;
         }
         let p = self.primary().unwrap_or(0);
         let keep_from = p.saturating_sub(BEHIND) / BLOCK;
         let keep_to = (p + self.cap_high()) / BLOCK + 1;
-        // Pin first 4 MiB (container headers) and last 4 MiB (MKV Cues / MP4 moov-at-EOF)
-        // permanently so deep seeks never require 2 extra provider reconnects!
+        // Pin first 8 MiB (container headers) and last 8 MiB (MKV Cues / MP4 moov-at-EOF)
+        // permanently so deep seeks never require extra provider reconnects!
         let tail_pin_from = self
             .total
             .filter(|&t| t > 0)
@@ -316,11 +344,20 @@ impl St {
                 reader_windows.push((wb.saturating_sub(4), wb.saturating_add(4)));
             }
         }
+        let upstream_blk = if self.connected {
+            Some(self.upstream_pos / BLOCK)
+        } else {
+            None
+        };
+        let pending_blk = self.pending_block;
         let is_protected = |k: u64| -> bool {
             k < PIN_EDGE_BLOCKS
                 || tail_pin_from.map_or(false, |tf| k >= tf)
                 || (k >= keep_from && k <= keep_to)
                 || reader_windows.iter().any(|&(lo, hi)| k >= lo && k <= hi)
+                || upstream_blk == Some(k)
+                || pending_blk == Some(k)
+                || active_write.map_or(false, |(lo, hi)| k >= lo && k <= hi)
         };
         let mut idx: Vec<u64> = self
             .blocks
@@ -539,11 +576,13 @@ impl Spool {
                 if let Some(l) = lease.take() {
                     l.release();
                 }
-                let start = t / BLOCK * BLOCK
-                    + {
-                        let st = self.st.lock().unwrap();
-                        st.blocks.get(&(t / BLOCK)).map_or(0, |b| b.len() as u64)
-                    };
+                let start = {
+                    let mut st = self.st.lock().unwrap();
+                    let blk = t / BLOCK;
+                    // Guard against mid-block eviction while connecting/opening at a partial block offset
+                    st.pending_block = Some(blk);
+                    blk * BLOCK + st.blocks.get(&blk).map_or(0, |b| b.len() as u64)
+                };
                 let new_lease = crate::slot::acquire(Owner::Spool, &self.url);
                 let ready = tokio::select! {
                     ok = new_lease.wait_cooldown() => ok,
@@ -580,6 +619,7 @@ impl Spool {
                             let mut st = self.st.lock().unwrap();
                             st.connected = true;
                             st.upstream_pos = start;
+                            st.pending_block = None;
                             st.failing_since = None;
                         }
                         // Wake attach() immediately as soon as headers & total size are ready
@@ -591,6 +631,7 @@ impl Spool {
                         {
                             let mut st = self.st.lock().unwrap();
                             st.connected = false;
+                            st.pending_block = None;
                             st.reconnects += 1;
                             st.unsupported = true;
                         }
@@ -599,19 +640,23 @@ impl Spool {
                     }
                     Some(Err(OpenErr::RateOrSlot(code))) => {
                         slot_errs += 1;
+                        if matches!(code, 403 | 404 | 410) {
+                            notify_stream_failed(&self.url);
+                        }
                         crate::slot::mark_released();
                         LAST_CLOSE.store(now_ms(), SeqCst);
                         new_lease.release();
                         let have_total = {
                             let mut st = self.st.lock().unwrap();
                             st.connected = false;
+                            st.pending_block = None;
                             st.reconnects += 1;
                             if st.failing_since.is_none() {
                                 st.failing_since = Some(now_ms());
                             }
-                            // After 2 consecutive 509/460/429 rejections on a cached 302 CDN edge,
-                            // clear resolved_url so the next retry obtains a fresh edge token/node.
-                            if slot_errs >= 2 && matches!(code, 429 | 460 | 509) {
+                            // Clear stale cached 302 CDN edge URL on the FIRST 509/460/429 rejection
+                            // so the next retry obtains a fresh edge token/node (no paired 509 stalls!).
+                            if slot_errs >= 1 && matches!(code, 429 | 460 | 509) {
                                 st.resolved_url = None;
                             }
                             st.total.is_some()
@@ -648,6 +693,7 @@ impl Spool {
                         {
                             let mut st = self.st.lock().unwrap();
                             st.connected = false;
+                            st.pending_block = None;
                             st.reconnects += 1;
                             if st.failing_since.is_none() {
                                 st.failing_since = Some(now_ms());
@@ -1091,6 +1137,13 @@ pub fn local_for(url: &str) -> Option<String> {
     find_active_by_url(url).map(|s| s.local_url())
 }
 
+/// Local `/spool/{gen}` URL of the currently active spool, if open and ready.
+pub fn active_local_url() -> Option<String> {
+    let cur = CUR.lock().unwrap().clone();
+    cur.filter(|s| !s.closed.load(SeqCst) && s.st.lock().unwrap().total.is_some())
+        .map(|s| s.local_url())
+}
+
 pub fn attached(url: &str) -> bool {
     local_for(url).is_some()
 }
@@ -1392,6 +1445,11 @@ mod tests {
         );
         assert_eq!(parse_content_range("bytes 0-99/*"), Some((0, 99, None)));
         assert_eq!(parse_content_range("bytes 200-100/500"), None);
+        // Multi-byte UTF-8 headers must never panic on prefix slicing
+        assert_eq!(parse_content_range("🔥🔥🔥 0-99/100"), None);
+        assert_eq!(parse_content_range("äääää0-99/100"), None);
+        assert!(parse_http_range("🔥🔥🔥=0-99", 1000).is_err());
+        assert!(parse_http_range("äääää=0-99", 1000).is_err());
     }
 
     #[test]
@@ -1416,8 +1474,8 @@ mod tests {
                 waiting: Some(1999 * BLOCK),
             },
         );
-        // Populate > MEM_CAP across distant middle blocks + head + EOF blocks
-        for k in 0..4u64 {
+        // Populate > MEM_CAP across distant middle blocks + head (8 MiB) + EOF (8 MiB) blocks
+        for k in 0..PIN_EDGE_BLOCKS {
             st.blocks.insert(k, vec![0u8; BLOCK as usize]);
             st.mem += BLOCK;
         }
@@ -1426,23 +1484,55 @@ mod tests {
             st.mem += BLOCK;
         }
         st.total = Some(3000 * BLOCK);
-        for k in 2996..3000u64 {
+        for k in (3000 - PIN_EDGE_BLOCKS)..3000u64 {
             st.blocks.insert(k, vec![0u8; BLOCK as usize]);
             st.mem += BLOCK;
         }
+        // Protect an active pending_block outside normal reader windows
+        st.pending_block = Some(2350);
         assert!(st.mem > MEM_CAP);
         st.evict();
         assert!(st.mem <= MEM_CAP * 9 / 10);
-        // Pinned head (0..4) and tail (last 4 blocks) + reader 2's blocks MUST survive eviction!
-        for k in 0..4u64 {
+        // Pinned head (0..8) and tail (last 8 blocks) + reader 2's blocks + pending_block MUST survive!
+        for k in 0..PIN_EDGE_BLOCKS {
             assert!(st.blocks.contains_key(&k), "head block {k} was evicted");
         }
-        for k in 2996..3000u64 {
+        for k in (3000 - PIN_EDGE_BLOCKS)..3000u64 {
             assert!(st.blocks.contains_key(&k), "tail block {k} was evicted");
         }
         for k in 1995..=2000u64 {
             assert!(st.blocks.contains_key(&k), "EOF reader block {k} was evicted");
         }
+        assert!(st.blocks.contains_key(&2350), "pending block was evicted");
+    }
+
+    #[test]
+    fn store_guards_mid_block_eviction_and_avoids_ghost_blocks() {
+        let mut st = St::default();
+        st.total = Some(3000 * BLOCK);
+        st.readers.insert(
+            1,
+            Reader {
+                pos: 10 * BLOCK,
+                served: 10 * BLOCK,
+                waiting: None,
+            },
+        );
+        // Fill > MEM_CAP with blocks far from primary reader
+        for k in 300..2400u64 {
+            st.blocks.insert(k, vec![0u8; BLOCK as usize]);
+            st.mem += BLOCK;
+        }
+        // Write first half of block 2500 (triggers eviction!), then second half -> must NOT drop bytes
+        let half = (BLOCK / 2) as usize;
+        st.store(2500 * BLOCK, &vec![0xAAu8; half]);
+        assert_eq!(st.blocks.get(&2500).map(|b| b.len()), Some(half));
+        st.store(2500 * BLOCK + half as u64, &vec![0xBBu8; half]);
+        assert_eq!(st.blocks.get(&2500).map(|b| b.len()), Some(BLOCK as usize));
+
+        // Writing at a non-zero offset into a missing block must NOT insert a 0-byte ghost entry
+        st.store(2600 * BLOCK + 1024, &[1, 2, 3, 4]);
+        assert!(!st.blocks.contains_key(&2600));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,7 +24,211 @@ const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) tv-rs/1.0";
 static SEARCH_CACHE: OnceLock<Mutex<HashMap<String, (i64, Value)>>> = OnceLock::new();
 static WHISPER_JOBS: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
 static WHISPER_PROBE_CACHE: OnceLock<Mutex<(i64, Value)>> = OnceLock::new();
+static SUB_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Explicit allowlist of external subtitle provider domains returned by our search providers.
+const ALLOWED_SUB_HOSTS: &[&str] = &[
+    "opensubtitles.org",
+    "opensubtitles.com",
+    "strem.io",
+    "wyzie.io",
+    "wyzie.ru",
+    "subdl.com",
+    "subsource.net",
+    "podnapisi.net",
+    "yifysubtitles.ch",
+    "yifysubtitles.org",
+    "subf2m.co",
+    "kitsunekko.net",
+    "jimaku.cc",
+];
+
+fn is_private_or_special_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+        || o[0] == 0
+        || o[0] >= 240
+}
+
+fn is_private_or_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_special_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_special_v4(v4);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        }
+    }
+}
+
+fn parse_ip_host(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().ok()
+}
+
+fn is_allowed_subtitle_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h.contains("..") {
+        return false;
+    }
+    ALLOWED_SUB_HOSTS.iter().any(|&allowed| {
+        h == allowed || (h.len() > allowed.len() && h.ends_with(allowed) && h.as_bytes()[h.len() - allowed.len() - 1] == b'.')
+    })
+}
+
+/// Strictly validate external subtitle download URLs against SSRF:
+/// requires `http://` or `https://`, rejects embedded credentials, IP literals, loopback/private/
+/// link-local addresses, and any host outside `ALLOWED_SUB_HOSTS`.
+fn validate_subtitle_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err("invalid subtitle URL".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "invalid subtitle URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("subtitle URL must use http:// or https://".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("subtitle URL must not contain credentials".into());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("subtitle URL missing host".into());
+    };
+    if parse_ip_host(host).is_some() {
+        return Err("IP literal subtitle URLs are not allowed".into());
+    }
+    let norm_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if norm_host == "localhost" || norm_host.ends_with(".localhost") || norm_host.ends_with(".local") {
+        return Err("local subtitle URLs are not allowed".into());
+    }
+    if !is_allowed_subtitle_host(&norm_host) {
+        return Err(format!("subtitle host '{norm_host}' is not allowed"));
+    }
+    Ok(parsed)
+}
+
+fn subtitle_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = SUB_HTTP.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "too many subtitle redirects",
+                ));
+            }
+            match validate_subtitle_url(attempt.url().as_str()) {
+                Ok(_) => attempt.follow(),
+                Err(msg) => attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                )),
+            }
+        }))
+        .build()
+        .map_err(|e| format!("subtitle HTTP client init failed: {e}"))?;
+    let _ = SUB_HTTP.set(built);
+    Ok(SUB_HTTP.get().unwrap())
+}
+
+fn redact_credentials(msg: &str, user: &str, pass: &str) -> String {
+    let mut out = msg.to_string();
+    let enc_u = enc(user);
+    let enc_p = enc(pass);
+    for secret in [pass, enc_p.as_str(), user, enc_u.as_str()] {
+        if secret.len() >= 2 {
+            out = out.replace(secret, "***");
+        }
+    }
+    let out = crate::re!(r"(?i)(username|password)=[^&\s\)\]]+")
+        .replace_all(&out, "$1=***")
+        .into_owned();
+    crate::re!(r"(?i)(/(?:movie|series|live|timeshift)/)[^/\s]+/[^/\s]+/")
+        .replace_all(&out, "${1}***/***/")
+        .into_owned()
+}
+
+fn redact_app_creds(app: &App, msg: &str) -> String {
+    let u = app.cfg.str("username");
+    let p = app.cfg.str("password");
+    redact_credentials(msg, &u, &p)
+}
+
+/// Strictly validate any media source URL before passing to `ffmpeg -i`.
+/// Returns `Ok(true)` if the URL is the local spool/livebuf (`http://127.0.0.1:<local_port>/spool/...`
+/// or `/livebuf/...`), or `Ok(false)` if it is an `http(s)://` URL matching a configured provider
+/// server host. Rejects local filesystem paths, `file://`, UNC paths (`\\host\share`), arbitrary
+/// localhost ports/endpoints, link-local IPs, and unconfigured external hosts.
+fn validate_ffmpeg_media_src(
+    src: &str,
+    allowed_servers: &[String],
+    local_port: u16,
+) -> Result<bool, String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("\\\\")
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err("invalid media source URL".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "media source must be a valid http(s):// URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("media source must use http:// or https://".into());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("media source missing host".into());
+    };
+    // Allow strictly the local read-ahead spool / livebuf on 127.0.0.1:<local_port>
+    if parsed.scheme() == "http" && host == "127.0.0.1" {
+        if parsed.port() == Some(local_port)
+            && (parsed.path().starts_with("/spool/") || parsed.path().starts_with("/livebuf/"))
+        {
+            return Ok(true);
+        }
+        return Err("loopback media source must be an active local spool URL".into());
+    }
+    // Reject loopback/link-local hosts as provider targets
+    if let Some(ip) = parse_ip_host(host) {
+        if ip.is_loopback() || ip.is_unspecified() || matches!(ip, IpAddr::V4(v4) if v4.is_link_local()) {
+            return Err("loopback or link-local media source is not allowed".into());
+        }
+    }
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc == "localhost" || host_lc.ends_with(".localhost") {
+        return Err("localhost media source is not allowed".into());
+    }
+    // Otherwise must match a configured IPTV provider server host
+    let matches_provider = allowed_servers.iter().any(|srv| {
+        reqwest::Url::parse(srv.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+            .map_or(false, |srv_host| !srv_host.is_empty() && srv_host == host_lc)
+    });
+    if !matches_provider {
+        return Err("media source host does not match any configured provider server".into());
+    }
+    Ok(false)
+}
 
 struct TempFile(PathBuf);
 impl Drop for TempFile {
@@ -1233,22 +1438,38 @@ pub async fn fetch_with_hint(
     } else {
         url.trim().to_string()
     };
-    if !dl_url.starts_with("http://") && !dl_url.starts_with("https://") {
-        return Err("invalid subtitle URL".into());
+    let parsed_url = validate_subtitle_url(&dl_url)?;
+    if let Some(host) = parsed_url.host_str() {
+        let port = parsed_url.port_or_known_default().unwrap_or(443);
+        if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+            for addr in addrs {
+                if is_private_or_special_ip(addr.ip()) {
+                    return Err("subtitle host resolved to a private or loopback IP".into());
+                }
+            }
+        }
     }
-    let ua = if dl_url.contains("opensubtitles.org") {
+    let ua = if parsed_url
+        .host_str()
+        .map_or(false, |h| h.eq_ignore_ascii_case("opensubtitles.org") || h.to_ascii_lowercase().ends_with(".opensubtitles.org"))
+    {
         OS_LEGACY_UA
     } else {
         BROWSER_UA
     };
-    let resp = app
-        .http
-        .get(&dl_url)
+    let resp = subtitle_http_client()?
+        .get(parsed_url.as_str())
         .header("User-Agent", ua)
         .timeout(Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| format!("subtitle download failed: {e}"))?;
+    validate_subtitle_url(resp.url().as_str())?;
+    if let Some(ra) = resp.remote_addr() {
+        if is_private_or_special_ip(ra.ip()) {
+            return Err("subtitle download connected to a private or loopback IP".into());
+        }
+    }
     if !resp.status().is_success() {
         return Err(format!("subtitle download HTTP {}", resp.status()));
     }
@@ -1309,14 +1530,6 @@ pub async fn sync_cached(app: &Arc<App>, key: &str) -> Value {
 
 // ---------------------------------------------------------------- mpv external sub sync (zero provider connections)
 
-fn is_local_or_loopback(src: &str) -> bool {
-    let l = src.trim().to_ascii_lowercase();
-    !l.starts_with("http://") && !l.starts_with("https://")
-        || l.starts_with("http://127.0.0.1")
-        || l.starts_with("http://localhost")
-        || l.starts_with("http://[::1]")
-}
-
 /// Extract first 180s of 8kHz mono PCM from local `spool` (0 provider connections!), align against
 /// the cached external subtitle with `subsync`, and atomically rewrite `.srt` & `.vtt` so
 /// `tv_osd.lua` can hot-reload via `sub-reload`.
@@ -1361,19 +1574,40 @@ pub async fn sync_for_mpv(app: Arc<App>, key: String, url: String, ua: String) -
     }
 
     // Prefer local spool so 0 extra IPTV connections are opened!
-    let spool_src = crate::spool::local_for(&resolved_url);
-    let src = match spool_src {
-        Some(local_url) => local_url,
-        None => {
-            if !is_local_or_loopback(&resolved_url)
-                && (crate::mpv::running(&app) || app.stream.is_active())
-            {
-                return Err(
-                    "Local spool not active — skipped audio tap to protect single 1/1 IPTV slot".into(),
-                );
-            }
-            resolved_url.clone()
+    let servers = app.cfg.servers();
+    let local_port = app.port();
+    let (src, is_local_spool) = match crate::spool::local_for(&resolved_url) {
+        Some(local_url) => {
+            let is_loc = validate_ffmpeg_media_src(&local_url, &servers, local_port)?;
+            (local_url, is_loc)
         }
+        None => {
+            let is_loc = validate_ffmpeg_media_src(&resolved_url, &servers, local_port)?;
+            (resolved_url.clone(), is_loc)
+        }
+    };
+
+    // Acquire an Owner::Background slot lease when falling back to a direct provider URL.
+    let bg_lease = if !is_local_spool {
+        if crate::mpv::running(&app)
+            || app.stream.is_active()
+            || crate::livebuf::is_active()
+            || crate::livebuf::is_recording()
+            || crate::spool::is_connected()
+            || crate::slot::is_busy()
+        {
+            return Err(
+                "Local spool not active — skipped audio tap to protect single 1/1 IPTV slot".into(),
+            );
+        }
+        let lease = crate::slot::acquire(crate::slot::Owner::Background, &src);
+        if !lease.wait_cooldown().await {
+            lease.release();
+            return Err("Cancelled background audio tap — active playback took priority".into());
+        }
+        Some(lease)
+    } else {
+        None
     };
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1388,7 +1622,7 @@ pub async fn sync_for_mpv(app: Arc<App>, key: String, url: String, ua: String) -
         "-loglevel".into(),
         "error".into(),
     ];
-    if !is_local_or_loopback(&src) {
+    if !is_local_spool {
         let use_ua = if ua.trim().is_empty() {
             app.cfg.str("userAgent")
         } else {
@@ -1402,6 +1636,8 @@ pub async fn sync_for_mpv(app: Arc<App>, key: String, url: String, ua: String) -
         ff_args.push("15000000".into());
     }
     for x in [
+        "-protocol_whitelist",
+        "http,https,tcp,tls,crypto",
         "-t",
         "180",
         "-i",
@@ -1420,7 +1656,7 @@ pub async fn sync_for_mpv(app: Arc<App>, key: String, url: String, ua: String) -
     }
     ff_args.push(pcm_path.to_string_lossy().to_string());
 
-    let out = tokio::time::timeout(Duration::from_secs(45), {
+    let ff_fut = async {
         let mut c = tokio::process::Command::new("ffmpeg");
         c.args(&ff_args)
             .stdin(std::process::Stdio::null())
@@ -1429,14 +1665,30 @@ pub async fn sync_for_mpv(app: Arc<App>, key: String, url: String, ua: String) -
             .kill_on_drop(true);
         #[cfg(windows)]
         c.creation_flags(0x08000000);
-        c.output()
-    })
-    .await
-    .map_err(|_| "ffmpeg audio extraction timed out".to_string())?
-    .map_err(|e| format!("ffmpeg failed to start: {e}"))?;
+        tokio::time::timeout(Duration::from_secs(45), c.output()).await
+    };
+    let out_res = if let Some(ref lease) = bg_lease {
+        tokio::select! {
+            r = ff_fut => Some(r),
+            _ = lease.cancelled() => None,
+        }
+    } else {
+        Some(ff_fut.await)
+    };
+    if let Some(lease) = bg_lease {
+        lease.release();
+    }
+
+    let out = match out_res {
+        None => return Err("Cancelled background audio tap — active playback took priority".into()),
+        Some(Err(_)) => return Err("ffmpeg audio extraction timed out".into()),
+        Some(Ok(Err(e))) => return Err(redact_app_creds(&app, &format!("ffmpeg failed to start: {e}"))),
+        Some(Ok(Ok(o))) => o,
+    };
 
     if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let raw_msg = String::from_utf8_lossy(&out.stderr);
+        let msg = redact_app_creds(&app, raw_msg.trim());
         return Err(if msg.is_empty() {
             "ffmpeg audio extraction failed".into()
         } else {
@@ -1526,23 +1778,36 @@ pub async fn sync_for_mpv(app: Arc<App>, key: String, url: String, ua: String) -
     }))
 }
 
-// ---------------------------------------------------------------- Local Local GPU AI Subtitles (Whisper)
+// ---------------------------------------------------------------- Local GPU AI Subtitles (Whisper)
 
-fn find_whisper_cli() -> Option<PathBuf> {
+fn whisper_cli_candidates(
+    app_root: Option<&Path>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut cands: Vec<PathBuf> = vec![];
     if let Ok(env_p) = std::env::var("WHISPER_CLI") {
         if !env_p.trim().is_empty() {
             cands.push(PathBuf::from(env_p.trim()));
         }
     }
+    if let Some(root) = app_root.filter(|p| !p.as_os_str().is_empty()) {
+        cands.push(root.join("whisper").join("whisper-cli.exe"));
+    }
+    if let Some(dir) = exe_dir.filter(|p| !p.as_os_str().is_empty()) {
+        cands.push(dir.join("whisper").join("whisper-cli.exe"));
+    }
+    if let Some(dir) = cwd.filter(|p| !p.as_os_str().is_empty()) {
+        cands.push(dir.join("whisper").join("whisper-cli.exe"));
+    }
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    if let Ok(cwd) = std::env::current_dir() {
-        cands.push(cwd.join("whisper").join("whisper-cli.exe"));
+    if !home.is_empty() {
+        cands.push(PathBuf::from(&home).join("scoop").join("apps").join("whisper-cpp").join("current").join("whisper-cli.exe"));
     }
-    cands.push(PathBuf::from(&home).join("Documents").join("tv").join("whisper").join("whisper-cli.exe"));
-    cands.push(PathBuf::from(&home).join("scoop").join("apps").join("whisper-cpp").join("current").join("whisper-cli.exe"));
-    cands.push(PathBuf::from(&local).join("Programs").join("whisper").join("whisper-cli.exe"));
+    if !local.is_empty() {
+        cands.push(PathBuf::from(&local).join("Programs").join("whisper").join("whisper-cli.exe"));
+    }
     cands.push(PathBuf::from(r"C:\Program Files\whisper.cpp\whisper-cli.exe"));
     if let Ok(path) = std::env::var("PATH") {
         for d in path.split(';') {
@@ -1551,24 +1816,51 @@ fn find_whisper_cli() -> Option<PathBuf> {
             }
         }
     }
-    cands.into_iter().find(|p| p.is_file())
+    cands
 }
 
-fn find_whisper_ggml_model(cli_path: &Path) -> Option<PathBuf> {
+fn find_whisper_cli(app_root: Option<&Path>) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    whisper_cli_candidates(app_root, exe_dir.as_deref(), cwd.as_deref())
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+fn whisper_model_dirs(
+    cli_path: &Path,
+    app_root: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = vec![];
+    if let Some(root) = app_root.filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(root.join("whisper"));
+        dirs.push(root.join("whisper").join("models"));
+    }
+    if let Some(dir) = exe_dir.filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(dir.join("whisper"));
+        dirs.push(dir.join("whisper").join("models"));
+    }
+    if let Some(parent) = cli_path.parent() {
+        dirs.push(parent.to_path_buf());
+        dirs.push(parent.join("models"));
+    }
+    if !home.is_empty() {
+        dirs.push(PathBuf::from(&home).join(".cache").join("whisper"));
+    }
+    dirs
+}
+
+fn find_whisper_ggml_model(cli_path: &Path, app_root: Option<&Path>) -> Option<PathBuf> {
     if let Ok(env_m) = std::env::var("WHISPER_MODEL") {
         let p = PathBuf::from(env_m.trim());
         if p.is_file() {
             return Some(p);
         }
     }
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = vec![];
-    if let Some(parent) = cli_path.parent() {
-        dirs.push(parent.to_path_buf());
-        dirs.push(parent.join("models"));
-    }
-    dirs.push(PathBuf::from(&home).join("Documents").join("tv").join("whisper").join("models"));
-    dirs.push(PathBuf::from(&home).join(".cache").join("whisper"));
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let dirs = whisper_model_dirs(cli_path, app_root, exe_dir.as_deref());
     let names = [
         "ggml-large-v3-turbo.bin",
         "ggml-large-v3-turbo-q8_0.bin",
@@ -1616,7 +1908,7 @@ fn probe_faster_whisper() -> (bool, bool, String) {
 
 /// Detect local `whisper-cli.exe` (whisper.cpp CUDA) or Python `faster-whisper` availability.
 /// Cached for 60 seconds so status endpoint calls stay instantaneous.
-pub fn whisper_status() -> Value {
+pub fn whisper_status(app_root: Option<&Path>) -> Value {
     let cache = WHISPER_PROBE_CACHE.get_or_init(|| Mutex::new((0, Value::Null)));
     {
         let g = cache.lock().unwrap();
@@ -1625,8 +1917,8 @@ pub fn whisper_status() -> Value {
         }
     }
 
-    let cli = find_whisper_cli();
-    let model = cli.as_deref().and_then(find_whisper_ggml_model);
+    let cli = find_whisper_cli(app_root);
+    let model = cli.as_deref().and_then(|p| find_whisper_ggml_model(p, app_root));
     let val = if let (Some(cli_p), Some(mod_p)) = (&cli, &model) {
         json!({
             "available": true,
@@ -1653,7 +1945,7 @@ pub fn whisper_status() -> Value {
                 "cuda": false,
                 "cliFound": cli.is_some(),
                 "modelFound": model.is_some(),
-                "installHint": "Install faster-whisper (`pip install faster-whisper`) or place whisper-cli.exe + ggml-large-v3-turbo.bin in tv/whisper/",
+                "installHint": "Install faster-whisper (`pip install faster-whisper`) or place whisper-cli.exe + ggml-large-v3-turbo.bin in the app's whisper/ folder",
             })
         }
     };
@@ -1741,7 +2033,7 @@ with open(out_srt, "w", encoding="utf-8") as f:
 print(f"DONE:{chosen}:{idx}")
 "#;
 
-/// Generate local AI subtitles on a CUDA GPU using `whisper-cli.exe` (whisper.cpp CUDA) or
+/// Generate local AI subtitles on the local GPU using `whisper-cli.exe` (whisper.cpp CUDA) or
 /// `faster-whisper` (CUDA float16 `large-v3-turbo` with `small.en` fallback + VAD filter).
 /// Prefers `spool::local_for` so 0 extra IPTV connections are opened, writes both `.srt` and `.vtt`
 /// atomically into `data/ext-subs/{safe_key}.*`, and tracks progress in `WHISPER_JOBS`.
@@ -1768,7 +2060,8 @@ pub async fn generate_whisper(
         }
     }
 
-    let status = tokio::task::spawn_blocking(whisper_status)
+    let app_root = app.data.parent().map(|p| p.to_path_buf());
+    let status = tokio::task::spawn_blocking(move || whisper_status(app_root.as_deref()))
         .await
         .unwrap_or_else(|_| json!({ "available": false }));
     if status["available"].as_bool() != Some(true) {
@@ -1786,21 +2079,60 @@ pub async fn generate_whisper(
     let use_lang = if lang.trim().is_empty() { "en" } else { lang.trim() }.to_string();
 
     // Prefer local read-ahead spool -> 0 extra IPTV connections!
-    let src = match crate::spool::local_for(&local_or_url) {
-        Some(sp) => sp,
-        None => {
-            if !is_local_or_loopback(&local_or_url)
-                && (crate::mpv::running(&app) || app.stream.is_active())
-            {
-                let msg = "Local spool not active — pause/stop remote stream or enable spool before Whisper extraction to protect 1/1 IPTV slot".to_string();
+    let servers = app.cfg.servers();
+    let local_port = app.port();
+    let (src, is_local_spool) = match crate::spool::local_for(&local_or_url) {
+        Some(sp) => match validate_ffmpeg_media_src(&sp, &servers, local_port) {
+            Ok(is_loc) => (sp, is_loc),
+            Err(msg) => {
                 update_whisper_job(
                     &safe,
                     json!({ "key": key, "status": "error", "progress": 0, "error": msg, "startedAt": started_at, "updatedAt": now_ms() }),
                 );
                 return Err(msg);
             }
-            local_or_url.clone()
+        },
+        None => match validate_ffmpeg_media_src(&local_or_url, &servers, local_port) {
+            Ok(is_loc) => (local_or_url.clone(), is_loc),
+            Err(msg) => {
+                update_whisper_job(
+                    &safe,
+                    json!({ "key": key, "status": "error", "progress": 0, "error": msg, "startedAt": started_at, "updatedAt": now_ms() }),
+                );
+                return Err(msg);
+            }
+        },
+    };
+
+    // Acquire an Owner::Background slot lease when falling back to a direct provider URL.
+    let bg_lease = if !is_local_spool {
+        if crate::mpv::running(&app)
+            || app.stream.is_active()
+            || crate::livebuf::is_active()
+            || crate::livebuf::is_recording()
+            || crate::spool::is_connected()
+            || crate::slot::is_busy()
+        {
+            let msg = "Local spool not active — pause/stop remote stream or enable spool before Whisper extraction to protect 1/1 IPTV slot".to_string();
+            update_whisper_job(
+                &safe,
+                json!({ "key": key, "status": "error", "progress": 0, "error": msg, "startedAt": started_at, "updatedAt": now_ms() }),
+            );
+            return Err(msg);
         }
+        let lease = crate::slot::acquire(crate::slot::Owner::Background, &src);
+        if !lease.wait_cooldown().await {
+            lease.release();
+            let msg = "Cancelled Whisper extraction — active playback took priority".to_string();
+            update_whisper_job(
+                &safe,
+                json!({ "key": key, "status": "error", "progress": 0, "error": msg, "startedAt": started_at, "updatedAt": now_ms() }),
+            );
+            return Err(msg);
+        }
+        Some(lease)
+    } else {
+        None
     };
 
     let dir = sub_dir(&app);
@@ -1832,7 +2164,7 @@ pub async fn generate_whisper(
         "-loglevel".into(),
         "error".into(),
     ];
-    if !is_local_or_loopback(&src) {
+    if !is_local_spool {
         let use_ua = if ua.trim().is_empty() {
             app.cfg.str("userAgent")
         } else {
@@ -1845,12 +2177,24 @@ pub async fn generate_whisper(
         ff_args.push("-rw_timeout".into());
         ff_args.push("15000000".into());
     }
-    for x in ["-i", src.as_str(), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"] {
+    for x in [
+        "-protocol_whitelist",
+        "http,https,tcp,tls,crypto",
+        "-i",
+        src.as_str(),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+    ] {
         ff_args.push(x.into());
     }
     ff_args.push(wav_path.to_string_lossy().to_string());
 
-    let ff_out = tokio::time::timeout(Duration::from_secs(600), {
+    let ff_fut = async {
         let mut c = tokio::process::Command::new("ffmpeg");
         c.args(&ff_args)
             .stdin(std::process::Stdio::null())
@@ -1859,16 +2203,33 @@ pub async fn generate_whisper(
             .kill_on_drop(true);
         #[cfg(windows)]
         c.creation_flags(0x08000000);
-        c.output()
-    })
-    .await
-    .map_err(|_| "ffmpeg WAV extraction timed out".to_string())
-    .and_then(|r| r.map_err(|e| format!("ffmpeg failed to start: {e}")));
+        tokio::time::timeout(Duration::from_secs(600), c.output()).await
+    };
+    let ff_raw = if let Some(ref lease) = bg_lease {
+        tokio::select! {
+            r = ff_fut => Some(r),
+            _ = lease.cancelled() => None,
+        }
+    } else {
+        Some(ff_fut.await)
+    };
+    // Release upstream slot lease immediately after ffmpeg finishes (before GPU transcription).
+    if let Some(lease) = bg_lease {
+        lease.release();
+    }
+
+    let ff_out = match ff_raw {
+        None => Err("Cancelled Whisper extraction — active playback took priority".to_string()),
+        Some(Err(_)) => Err("ffmpeg WAV extraction timed out".to_string()),
+        Some(Ok(Err(e))) => Err(redact_app_creds(&app, &format!("ffmpeg failed to start: {e}"))),
+        Some(Ok(Ok(o))) => Ok(o),
+    };
 
     let ff_out = match ff_out {
         Ok(o) if o.status.success() => o,
         Ok(o) => {
-            let msg: String = String::from_utf8_lossy(&o.stderr).trim().chars().take(180).collect();
+            let raw_msg = String::from_utf8_lossy(&o.stderr);
+            let msg: String = redact_app_creds(&app, raw_msg.trim()).chars().take(180).collect();
             let err_s = if msg.is_empty() { "ffmpeg WAV extraction failed".into() } else { msg };
             update_whisper_job(
                 &safe,
@@ -2150,5 +2511,126 @@ mod tests {
         assert!(detect_hi("Show.S01E01.SDH.en.srt"));
         assert!(!detect_hi("Breaking.Bad.S01E01.NonHI.cc.en.srt"));
         assert!(!detect_hi("Dune.Part.Two.2024.1080p.AMZN.WEB-DL.srt"));
+    }
+
+    #[test]
+    fn validate_subtitle_url_allows_known_providers_and_blocks_ssrf() {
+        // Allowed external subtitle providers
+        assert!(validate_subtitle_url("https://dl.opensubtitles.org/en/download/subad/12345").is_ok());
+        assert!(validate_subtitle_url("https://opensubtitles-v3.strem.io/subtitles/movie/tt0133093.json").is_ok());
+        assert!(validate_subtitle_url("https://subs5.strem.io/en/download/file/999").is_ok());
+        assert!(validate_subtitle_url("https://www.opensubtitles.com/download/abc123").is_ok());
+        assert!(validate_subtitle_url("https://sub.wyzie.io/dl/123.srt").is_ok());
+        assert!(validate_subtitle_url("https://dl.subdl.com/subtitle/123.zip").is_ok());
+        assert!(validate_subtitle_url("https://subsource.net/download/999").is_ok());
+        assert!(validate_subtitle_url("https://www.podnapisi.net/subtitles/en-123/download").is_ok());
+
+        // Rejected SSRF, IP literals, private/link-local, non-http schemes, random hosts
+        assert!(validate_subtitle_url("http://127.0.0.1:7878/api/config").is_err());
+        assert!(validate_subtitle_url("http://127.1:7878/api/config").is_err());
+        assert!(validate_subtitle_url("http://2130706433/api/config").is_err());
+        assert!(validate_subtitle_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_subtitle_url("http://10.0.0.1/admin").is_err());
+        assert!(validate_subtitle_url("http://192.168.1.1/router").is_err());
+        assert!(validate_subtitle_url("http://[::1]:7878/api/config").is_err());
+        assert!(validate_subtitle_url("http://localhost:7878/api/config").is_err());
+        assert!(validate_subtitle_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_subtitle_url(r"\\192.168.1.5\share\sub.srt").is_err());
+        assert!(validate_subtitle_url("https://evil.example/sub.srt").is_err());
+        assert!(validate_subtitle_url("https://opensubtitles.org.evil.example/sub.srt").is_err());
+        assert!(validate_subtitle_url("https://opensubtitles.org@127.0.0.1/sub.srt").is_err());
+    }
+
+    #[test]
+    fn validate_ffmpeg_media_src_blocks_local_paths_unc_and_unconfigured_hosts() {
+        let servers = vec!["http://iptv.provider.example:8080".to_string()];
+        // Local spool / livebuf allowed
+        assert_eq!(
+            validate_ffmpeg_media_src("http://127.0.0.1:7878/spool/42", &servers, 7878).unwrap(),
+            true
+        );
+        assert_eq!(
+            validate_ffmpeg_media_src("http://127.0.0.1:7878/livebuf/7?back=0", &servers, 7878).unwrap(),
+            true
+        );
+        // Configured provider host allowed (not local spool)
+        assert_eq!(
+            validate_ffmpeg_media_src("http://iptv.provider.example:8080/movie/u/p/123.mkv", &servers, 7878).unwrap(),
+            false
+        );
+
+        // Local filesystem, UNC, file://, arbitrary loopback, metadata IP, random hosts BLOCKED
+        assert!(validate_ffmpeg_media_src(r"C:\Users\alice\secret.mkv", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src("/etc/passwd", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src(r"\\fileserver\share\movie.mkv", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src("file:///C:/Windows/win.ini", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src("concat:foo|bar", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src("http://127.0.0.1:7878/api/config", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src("http://127.0.0.1:9999/spool/1", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src("http://localhost:7878/spool/1", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src("http://169.254.169.254/latest/meta-data/", &servers, 7878).is_err());
+        assert!(validate_ffmpeg_media_src("https://evil.example/movie.mkv", &servers, 7878).is_err());
+    }
+
+    #[test]
+    fn redact_credentials_scrubs_ffmpeg_stderr() {
+        let stderr = "http://iptv.example:8080/movie/alice_user/s3cr%40t/999.mkv: Server returned 403 Forbidden (username=alice_user&password=s3cr%40t)";
+        let clean = redact_credentials(stderr, "alice_user", "s3cr@t");
+        assert!(!clean.contains("alice_user"));
+        assert!(!clean.contains("s3cr@t"));
+        assert!(!clean.contains("s3cr%40t"));
+        assert!(clean.contains("/movie/***/***/999.mkv"));
+    }
+
+    #[test]
+    fn whisper_paths_prefer_app_root_and_exe_dir_without_hardcoded_personal_paths() {
+        let app_root = PathBuf::from(r"C:\opt\phosphor");
+        let exe_dir = PathBuf::from(r"C:\bin\phosphor");
+        let cwd = PathBuf::from(r"C:\work\cwd");
+
+        let cands = whisper_cli_candidates(Some(&app_root), Some(&exe_dir), Some(&cwd));
+        let app_idx = cands
+            .iter()
+            .position(|p| *p == app_root.join("whisper").join("whisper-cli.exe"))
+            .expect("app_root whisper-cli candidate missing");
+        let exe_idx = cands
+            .iter()
+            .position(|p| *p == exe_dir.join("whisper").join("whisper-cli.exe"))
+            .expect("exe_dir whisper-cli candidate missing");
+        let cwd_idx = cands
+            .iter()
+            .position(|p| *p == cwd.join("whisper").join("whisper-cli.exe"))
+            .expect("cwd whisper-cli candidate missing");
+        assert!(app_idx < exe_idx && exe_idx < cwd_idx);
+
+        for c in &cands {
+            let comps: Vec<String> = c
+                .components()
+                .map(|x| x.as_os_str().to_string_lossy().to_ascii_lowercase())
+                .collect();
+            assert!(
+                !comps.windows(3).any(|w| w[0] == "documents" && w[1] == "tv" && w[2] == "whisper"),
+                "hardcoded personal path found: {}",
+                c.display()
+            );
+        }
+
+        let cli_path = app_root.join("whisper").join("whisper-cli.exe");
+        let mdirs = whisper_model_dirs(&cli_path, Some(&app_root), Some(&exe_dir));
+        assert_eq!(mdirs[0], app_root.join("whisper"));
+        assert_eq!(mdirs[1], app_root.join("whisper").join("models"));
+        assert_eq!(mdirs[2], exe_dir.join("whisper"));
+        assert_eq!(mdirs[3], exe_dir.join("whisper").join("models"));
+        for d in &mdirs {
+            let comps: Vec<String> = d
+                .components()
+                .map(|x| x.as_os_str().to_string_lossy().to_ascii_lowercase())
+                .collect();
+            assert!(
+                !comps.windows(3).any(|w| w[0] == "documents" && w[1] == "tv" && w[2] == "whisper"),
+                "hardcoded personal model dir found: {}",
+                d.display()
+            );
+        }
     }
 }

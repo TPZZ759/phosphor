@@ -31,9 +31,19 @@ static LAST_CLOSE: AtomicI64 = AtomicI64::new(0);
 static CUR: Mutex<Option<Arc<LiveBuf>>> = Mutex::new(None);
 static REC: Mutex<Option<ActiveRec>> = Mutex::new(None);
 static LAST_REC: Mutex<Option<Value>> = Mutex::new(None);
+static FAIL_HOOK: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
 
 pub fn set_port(p: u16) {
     PORT.store(p, SeqCst);
+}
+pub fn set_fail_hook(hook: Arc<dyn Fn(&str) + Send + Sync>) {
+    *FAIL_HOOK.lock().unwrap() = Some(hook);
+}
+fn notify_stream_failed(url: &str) {
+    let hook = FAIL_HOOK.lock().unwrap().clone();
+    if let Some(f) = hook {
+        f(url);
+    }
 }
 pub fn last_close() -> i64 {
     LAST_CLOSE.load(SeqCst)
@@ -116,6 +126,18 @@ impl St {
     }
 
     fn push_chunk(&mut self, bytes: Vec<u8>, has_pat: bool, has_rai: bool, ts_ms: i64) {
+        self.push_chunk_with_limits(bytes, has_pat, has_rai, ts_ms, MEM_CAP, MAX_AGE_MS);
+    }
+
+    fn push_chunk_with_limits(
+        &mut self,
+        bytes: Vec<u8>,
+        has_pat: bool,
+        has_rai: bool,
+        ts_ms: i64,
+        mem_cap: usize,
+        max_age_ms: i64,
+    ) {
         if bytes.is_empty() {
             return;
         }
@@ -140,10 +162,10 @@ impl St {
             has_pat,
             has_rai,
         });
-        while self.mem > MEM_CAP
+        while self.mem > mem_cap
             || (self.chunks.len() > 2
-                && (ts_ms - self.oldest_wall_ms() > MAX_AGE_MS
-                    || media_ms - self.oldest_media_ms() > MAX_AGE_MS))
+                && (ts_ms - self.oldest_wall_ms() > max_age_ms
+                    || media_ms - self.oldest_media_ms() > max_age_ms))
         {
             if let Some(old) = self.chunks.pop_front() {
                 self.mem = self.mem.saturating_sub(old.bytes.len());
@@ -151,6 +173,46 @@ impl St {
                 break;
             }
         }
+    }
+
+    fn attach_rec_tap(
+        &mut self,
+        tx: std::sync::mpsc::Sender<Bytes>,
+        retroactive_secs: f64,
+        now: i64,
+    ) -> Result<(Vec<u8>, Vec<Bytes>, f64), &'static str> {
+        if self.rec_tx.is_some() {
+            return Err("A live recording is already attached");
+        }
+        let hdr = self.header_bytes();
+        let retro_req = retroactive_secs.max(0.0);
+        let mut chunks: Vec<Bytes> = Vec::new();
+        let mut covered_secs = 0.0;
+        if retro_req > 0.0 && !self.chunks.is_empty() {
+            let start_seq = if retro_req >= self.buffered_secs() {
+                self.chunks.front().map(|c| c.seq)
+            } else {
+                self.chunk_for_back(retro_req)
+            };
+            if let Some(sseq) = start_seq {
+                let newest_m = self.newest_media_ms();
+                let mut first_m: Option<i64> = None;
+                for c in &self.chunks {
+                    if c.seq >= sseq {
+                        if first_m.is_none() {
+                            first_m = Some(c.media_ms);
+                        }
+                        chunks.push(c.bytes.clone());
+                    }
+                }
+                if let Some(fm) = first_m {
+                    covered_secs = ((newest_m - fm).max(0) as f64) / 1000.0;
+                }
+            }
+        }
+        self.rec_tx = Some(tx);
+        self.last_touch = now;
+        Ok((hdr, chunks, (covered_secs * 10.0).round() / 10.0))
     }
 
     /// Inspect a single 188-byte MPEG-TS packet.
@@ -555,6 +617,9 @@ impl LiveBuf {
                 Some(Ok(r)) => {
                     let code = r.status().as_u16();
                     println!("[livebuf] provider said {}", r.status());
+                    if matches!(code, 403 | 404 | 410) {
+                        notify_stream_failed(&self.url);
+                    }
                     crate::slot::mark_released();
                     LAST_CLOSE.store(now_ms(), SeqCst);
                     lease.release();
@@ -1022,41 +1087,15 @@ pub fn start_record(data_dir: &FsPath, title: &str, retroactive_secs: f64) -> Re
     // Snapshot PAT/PMT + retroactive ring chunks + attach live channel atomically under St lock
     let (hdr, retro_chunks, retro_actual_secs) = {
         let mut st = lb.st.lock().unwrap();
-        if st.rec_tx.is_some() {
-            drop(st);
-            drop(file);
-            let _ = std::fs::remove_file(&ts_path);
-            return Err("A live recording is already attached".into());
-        }
-        let hdr = st.header_bytes();
-        let retro_req = retroactive_secs.max(0.0);
-        let mut chunks: Vec<Bytes> = Vec::new();
-        let mut covered_secs = 0.0;
-        if retro_req > 0.0 && !st.chunks.is_empty() {
-            let start_seq = if retro_req >= st.buffered_secs() {
-                st.chunks.front().map(|c| c.seq)
-            } else {
-                st.chunk_for_back(retro_req)
-            };
-            if let Some(sseq) = start_seq {
-                let newest_m = st.newest_media_ms();
-                let mut first_m: Option<i64> = None;
-                for c in &st.chunks {
-                    if c.seq >= sseq {
-                        if first_m.is_none() {
-                            first_m = Some(c.media_ms);
-                        }
-                        chunks.push(c.bytes.clone());
-                    }
-                }
-                if let Some(fm) = first_m {
-                    covered_secs = ((newest_m - fm).max(0) as f64) / 1000.0;
-                }
+        match st.attach_rec_tap(tx, retroactive_secs, now_ms()) {
+            Ok(res) => res,
+            Err(msg) => {
+                drop(st);
+                drop(file);
+                let _ = std::fs::remove_file(&ts_path);
+                return Err(msg.into());
             }
         }
-        st.rec_tx = Some(tx);
-        st.last_touch = now_ms();
-        (hdr, chunks, (covered_secs * 10.0).round() / 10.0)
     };
 
     let started_ms = now_ms();
@@ -1466,5 +1505,93 @@ mod tests {
         ts[10] = 0x47;
         ts[10 + TS_PKT] = 0x47;
         assert_eq!(find_ts_sync_pair(&ts), Some(10));
+    }
+
+    #[test]
+    fn ring_buffer_wraparound_enforces_mem_and_age_caps_and_clamps_readers() {
+        let mut st = St::default();
+        // Push 10 chunks of 100 bytes each with a 350-byte memory cap -> retains last 3 chunks (seqs 7, 8, 9)
+        for i in 0..10u64 {
+            let payload = vec![i as u8; 100];
+            let has_rai = i % 2 == 0;
+            let has_pat = i % 3 == 0;
+            st.push_chunk_with_limits(payload, has_pat, has_rai, 10_000 + (i as i64) * 1000, 350, 60_000);
+        }
+        assert_eq!(st.chunks.len(), 3);
+        assert_eq!(st.mem, 300);
+        assert_eq!(st.chunks.front().unwrap().seq, 7);
+        assert_eq!(st.chunks.back().unwrap().seq, 9);
+
+        // Requesting an evicted sequence clamps forward to front.seq (7)
+        let (got_seq, _, bytes) = st.get_chunk(2).unwrap();
+        assert_eq!(got_seq, 7);
+        assert_eq!(bytes[0], 7);
+        // Requesting an existing sequence returns exact chunk; future sequence returns None
+        assert_eq!(st.get_chunk(9).unwrap().0, 9);
+        assert!(st.get_chunk(10).is_none());
+
+        // Age-based wraparound eviction (max_age_ms = 5_000 ms)
+        let mut st_age = St::default();
+        for i in 0..10u64 {
+            let has_rai = i == 6 || i == 8;
+            st_age.push_chunk_with_limits(vec![i as u8; 16], false, has_rai, 1_000 + (i as i64) * 1000, 1024 * 1024, 5_000);
+        }
+        // Oldest retained chunk must be within 5s of newest (ts 10_000 -> oldest >= 5_000, seq >= 4)
+        assert!(st_age.buffered_secs() <= 5.0);
+        assert!(st_age.chunks.front().unwrap().seq >= 4);
+        // Live edge (~1.5s back from newest=9000 -> target=7500) prefers nearby RAI keyframe
+        let live_seq = st_age.chunk_for_back(0.0).unwrap();
+        assert!(live_seq == 6 || live_seq == 8);
+    }
+
+    #[test]
+    fn dvr_recording_tap_retroactive_snapshot_live_forward_and_meta_flush() {
+        let mut st = St::default();
+        st.pat = Some(vec![0x47; TS_PKT]);
+        st.pmt = Some(vec![0x47; TS_PKT]);
+        for i in 0..6u64 {
+            st.push_chunk_with_limits(vec![i as u8; 32], i == 0, i % 2 == 0, 1_000 + (i as i64) * 1000, 1024 * 1024, 60_000);
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<Bytes>();
+        let (hdr, retro, covered) = st.attach_rec_tap(tx, 3.0, 7_000).unwrap();
+        assert_eq!(hdr.len(), TS_PKT * 2);
+        assert!(!retro.is_empty());
+        assert!(covered >= 2.0 && covered <= 5.0);
+
+        // Second concurrent attach must fail while tap is active
+        let (tx2, _rx2) = std::sync::mpsc::channel::<Bytes>();
+        assert!(st.attach_rec_tap(tx2, 0.0, 7_100).is_err());
+
+        // Live incoming chunks forward to the recording receiver
+        st.push_chunk_with_limits(vec![99u8; 32], false, false, 7_500, 1024 * 1024, 60_000);
+        let live_chunk = rx.try_recv().unwrap();
+        assert_eq!(live_chunk[0], 99);
+
+        // Dropping receiver clears rec_tx cleanly on next push
+        drop(rx);
+        st.push_chunk_with_limits(vec![100u8; 32], false, false, 8_000, 1024 * 1024, 60_000);
+        assert!(st.rec_tx.is_none());
+
+        // Title sanitization & atomic sidecar metadata flush
+        assert_eq!(sanitize_title("ESPN HD: Live Match! (4K)"), "ESPN_HD_Live_Match_4K");
+        assert_eq!(sanitize_title("   !!!   "), "live");
+        assert!(sanitize_title(&"A".repeat(120)).len() <= 64);
+
+        let dir = std::env::temp_dir().join(format!("tv_livebuf_dvr_test_{}_{}", std::process::id(), now_ms()));
+        let _ = std::fs::create_dir_all(&dir);
+        let meta_path = dir.join("clip_1.json");
+        let meta = json!({ "id": "clip_1", "status": "ready", "durationSecs": 12.0 });
+        write_rec_meta(&meta_path, &meta);
+        assert!(meta_path.is_file());
+        assert!(!meta_path.with_extension("json.tmp").exists());
+        let saved: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(saved["status"], "ready");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Idle DVR state checks
+        assert!(!is_recording());
+        assert_eq!(stop_record()["ok"], json!(false));
+        assert_eq!(record_status()["recording"], json!(false));
     }
 }

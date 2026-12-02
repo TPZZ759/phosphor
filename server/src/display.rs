@@ -5,6 +5,7 @@
 use crate::app::App;
 use axum::{extract::State, response::Response, Json};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Default)]
@@ -24,7 +25,7 @@ pub struct Display {
 }
 
 /// What we changed and must undo: (gdi device, original hz if changed, original HDR state if changed).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Changes {
     pub gdi: String,
     pub hz: Option<u32>,
@@ -34,6 +35,8 @@ pub struct Changes {
 
 pub struct DisplayCtl {
     pub changed: Mutex<Option<Changes>>,
+    op_lock: Mutex<()>,
+    gen: AtomicU64,
     file: std::path::PathBuf,
 }
 
@@ -62,6 +65,8 @@ impl DisplayCtl {
             });
         DisplayCtl {
             changed: Mutex::new(changed),
+            op_lock: Mutex::new(()),
+            gen: AtomicU64::new(0),
             file,
         }
     }
@@ -561,6 +566,13 @@ pub async fn info(State(app): State<Arc<App>>) -> Response {
     }))
 }
 
+/// True when Windows is already driving a high-refresh mode (>= 50 Hz, >= target `want`)
+/// whose exact rational refresh rate (`d.hz_exact`) already hits exact integer cadence for `fps`.
+/// Prevents a true 239.760 Hz 240Hz OLED mode from forcing a black-screen switch down to 119 Hz.
+fn is_already_exact(mr: bool, fps: f64, cur_hz: u32, cur_hz_exact: f64, want: u32) -> bool {
+    mr && fps > 0.0 && cur_hz >= 50 && cur_hz >= want && cadence_err(cur_hz_exact, fps) < 0.0003
+}
+
 /// Apply HDR toggle FIRST -> 250ms settle -> refresh rate switch so NVIDIA DP 1.4 DSC never drops
 /// one of the two transitions. Returns JSON with changed[], gdi, hz (actual), hdrOn.
 pub async fn match_for(app: &Arc<App>, fps: f64, hdr: bool) -> Value {
@@ -569,17 +581,29 @@ pub async fn match_for(app: &Arc<App>, fps: f64, hdr: bool) -> Value {
         pref(app, "autoHdr", true),
         pref(app, "sdrOffHdr", true),
     );
+    // Bump generation BEFORE entering spawn_blocking so any concurrent/pending restore() aborts
+    // immediately instead of clobbering this newer match_for().
+    let my_gen = app.display.gen.fetch_add(1, SeqCst) + 1;
     let a = app.clone();
     tokio::task::spawn_blocking(move || {
+        let _op = a.display.op_lock.lock().unwrap();
+        if a.display.gen.load(SeqCst) != my_gen {
+            return json!({ "ok": false, "superseded": true, "changed": [], "gdi": "", "hdrOn": false });
+        }
         let Some(d) = target(&a) else {
             return json!({ "ok": false, "changed": [], "gdi": "", "hdrOn": false });
         };
-        let mut g = a.display.changed.lock().unwrap();
-        let ch = g.get_or_insert_with(|| Changes {
-            gdi: d.gdi.clone(),
-            since: crate::util::now_ms(),
-            ..Default::default()
-        });
+        let mut ch = a
+            .display
+            .changed
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Changes {
+                gdi: d.gdi.clone(),
+                since: crate::util::now_ms(),
+                ..Default::default()
+            });
         // Always refresh `since` so the watchdog never restores mid-startup of a second title.
         ch.since = crate::util::now_ms();
         let mut did = vec![];
@@ -618,12 +642,8 @@ pub async fn match_for(app: &Arc<App>, fps: f64, hdr: bool) -> Value {
         } else {
             base_hz
         };
-        // Avoid redundant mode switch if Windows already drives the exact rational cadence
-        let already_exact = mr
-            && fps > 0.0
-            && want != base_hz
-            && want == d.hz.saturating_sub(1)
-            && cadence_err(d.hz_exact, fps) < 0.0003;
+        // Avoid redundant mode switch if Windows already drives an exact rational cadence >= want
+        let already_exact = is_already_exact(mr, fps, d.hz, d.hz_exact, want);
         let need_hz_switch = want != d.hz && !already_exact;
 
         if hdr_changed && need_hz_switch {
@@ -649,10 +669,15 @@ pub async fn match_for(app: &Arc<App>, fps: f64, hdr: bool) -> Value {
             ch.hz = None;
         }
 
-        if ch.hz.is_none() && ch.hdr_orig.is_none() {
-            *g = None;
+        {
+            let mut g = a.display.changed.lock().unwrap();
+            if ch.hz.is_none() && ch.hdr_orig.is_none() {
+                *g = None;
+            } else {
+                *g = Some(ch);
+            }
+            a.display.persist(g.as_ref());
         }
-        a.display.persist(g.as_ref());
         json!({
             "ok": true,
             "changed": did,
@@ -674,37 +699,84 @@ pub async fn matcher(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Respo
     crate::j(match_for(&app, fps, hdr).await)
 }
 
-/// Undo everything we changed in clean reverse order: restore Hz FIRST -> 250ms settle -> restore HDR.
-pub fn restore(app: &App) -> bool {
-    let Some(ch) = app.display.changed.lock().unwrap().take() else {
-        return false;
-    };
-    let ds = list();
-    let d = ds.iter().find(|d| d.gdi == ch.gdi);
-    // display briefly unavailable (re-syncing): keep the record and try again later
-    if d.is_none() {
-        *app.display.changed.lock().unwrap() = Some(ch);
-        return false;
-    }
-    app.display.persist(None);
-    let mut hz_restored = false;
-    if let Some(hz) = ch.hz {
-        if set_hz(&ch.gdi, hz, false) {
-            hz_restored = true;
-            println!("[display] restored {hz} Hz");
+impl DisplayCtl {
+    fn restore_with<FL, FH, FD>(
+        &self,
+        start_gen: u64,
+        find_display: FL,
+        apply_hz: FH,
+        apply_hdr: FD,
+    ) -> bool
+    where
+        FL: FnOnce(&str) -> Option<Display>,
+        FH: FnOnce(&str, u32) -> bool,
+        FD: FnOnce(&Display, bool) -> bool,
+    {
+        let _op = self.op_lock.lock().unwrap();
+        if self.gen.load(SeqCst) != start_gen {
+            return false;
         }
-    }
-    if let Some(orig) = ch.hdr_orig {
-        if hz_restored {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+        let Some(mut ch) = self.changed.lock().unwrap().clone() else {
+            return false;
+        };
+        let Some(d) = find_display(&ch.gdi) else {
+            // Display briefly unavailable (re-syncing): keep undo state intact and try again later
+            return false;
+        };
+        let mut hz_restored = false;
+        if let Some(hz) = ch.hz {
+            if self.gen.load(SeqCst) != start_gen {
+                return false;
+            }
+            if apply_hz(&ch.gdi, hz) {
+                hz_restored = true;
+                ch.hz = None;
+                println!("[display] restored {hz} Hz");
+                let mut g = self.changed.lock().unwrap();
+                if ch.hdr_orig.is_none() {
+                    *g = None;
+                } else {
+                    *g = Some(ch.clone());
+                }
+                self.persist(g.as_ref());
+            }
         }
-        if let Some(d) = d {
-            if set_hdr(d, orig) {
+        if let Some(orig) = ch.hdr_orig {
+            if hz_restored {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            if self.gen.load(SeqCst) != start_gen {
+                return false;
+            }
+            if apply_hdr(&d, orig) {
+                ch.hdr_orig = None;
                 println!("[display] HDR restored {}", if orig { "on" } else { "off" });
             }
         }
+        let fully_restored = ch.hz.is_none() && ch.hdr_orig.is_none();
+        {
+            let mut g = self.changed.lock().unwrap();
+            if fully_restored {
+                *g = None;
+                self.persist(None);
+            } else {
+                *g = Some(ch);
+                self.persist(g.as_ref());
+            }
+        }
+        fully_restored
     }
-    true
+}
+
+/// Undo everything we changed in clean reverse order: restore Hz FIRST -> 250ms settle -> restore HDR.
+pub fn restore(app: &App) -> bool {
+    let start_gen = app.display.gen.load(SeqCst);
+    app.display.restore_with(
+        start_gen,
+        |gdi| list().into_iter().find(|d| d.gdi == gdi),
+        |gdi, hz| set_hz(gdi, hz, false),
+        set_hdr,
+    )
 }
 
 pub async fn restore_route(State(app): State<Arc<App>>) -> Response {
@@ -785,5 +857,91 @@ mod tests {
         // 60Hz-only TV still drops to 23/24 Hz to avoid 3:2 judder
         assert_eq!(best_rate(&[23, 24, 60], 23.976, 60), 23);
         assert_eq!(best_rate(&[24, 60], 23.976, 60), 24);
+    }
+
+    #[test]
+    fn already_exact_keeps_true_239_760_at_240hz_without_switching_to_119() {
+        // 240Hz OLED already running at 239.760 Hz exact when EDID only lists 119 (not 239)
+        assert!(is_already_exact(true, 23.976, 240, 239.760, 119));
+        assert!(is_already_exact(true, 23.976, 240, 239.760, 239));
+        // True 240.000 Hz is NOT exact for 23.976 fps -> must allow switch to 119/239
+        assert!(!is_already_exact(true, 23.976, 240, 240.000, 119));
+        // Lower refresh rate (60/120) must NOT suppress upgrade to 239
+        assert!(!is_already_exact(true, 23.976, 120, 119.880, 239));
+        assert!(!is_already_exact(true, 23.976, 60, 59.940, 119));
+        // Low refresh (< 50 Hz) is not considered exact high-refresh
+        assert!(!is_already_exact(true, 23.976, 24, 23.976, 23));
+        // Disabled matchRate or zero fps -> false
+        assert!(!is_already_exact(false, 23.976, 240, 239.760, 119));
+        assert!(!is_already_exact(true, 0.0, 240, 239.760, 119));
+    }
+
+    #[test]
+    fn restore_keeps_persisted_state_on_failure_and_respects_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_display_test_{}_{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let ctl = DisplayCtl::load(&dir);
+        let dummy = Display {
+            gdi: r"\\.\DISPLAY1".into(),
+            hz: 119,
+            hdr_on: true,
+            ..Default::default()
+        };
+        let init = Changes {
+            gdi: dummy.gdi.clone(),
+            hz: Some(240),
+            hdr_orig: Some(false),
+            since: 123,
+        };
+        *ctl.changed.lock().unwrap() = Some(init.clone());
+        ctl.persist(Some(&init));
+        assert!(dir.join("display-restore.json").exists());
+
+        // 1) If a newer match_for bumped generation, stale restore() must NOT touch display or clear state
+        let stale_gen = ctl.gen.load(SeqCst);
+        ctl.gen.fetch_add(1, SeqCst);
+        let ok = ctl.restore_with(
+            stale_gen,
+            |_| Some(dummy.clone()),
+            |_, _| panic!("stale restore must not call set_hz"),
+            |_, _| panic!("stale restore must not call set_hdr"),
+        );
+        assert!(!ok);
+        assert!(ctl.changed.lock().unwrap().is_some());
+        assert!(dir.join("display-restore.json").exists());
+
+        // 2) If set_hz succeeds but set_hdr fails, hdr_orig stays persisted on disk and in memory!
+        let cur_gen = ctl.gen.load(SeqCst);
+        let ok = ctl.restore_with(
+            cur_gen,
+            |_| Some(dummy.clone()),
+            |_, hz| hz == 240,
+            |_, _| false,
+        );
+        assert!(!ok);
+        {
+            let g = ctl.changed.lock().unwrap();
+            let rem = g.as_ref().expect("hdr_orig must remain pending");
+            assert_eq!(rem.hz, None);
+            assert_eq!(rem.hdr_orig, Some(false));
+        }
+        assert!(dir.join("display-restore.json").exists());
+
+        // 3) Retry succeeds -> clears changed AND deletes display-restore.json
+        let ok = ctl.restore_with(
+            cur_gen,
+            |_| Some(dummy.clone()),
+            |_, _| panic!("hz already restored"),
+            |_, orig| !orig,
+        );
+        assert!(ok);
+        assert!(ctl.changed.lock().unwrap().is_none());
+        assert!(!dir.join("display-restore.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

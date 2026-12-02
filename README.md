@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-16191f?style=for-the-badge&color=16191f&labelColor=0d0f12)](LICENSE)
 
 <p>
-  Phosphor is a local Windows streaming front-end for Xtream Codes IPTV accounts. A single Rust binary serves a pure-black OLED web interface and keyboard-first MSE browser player, controls mpv for HDR10 and Dolby Vision playback with neural shaders, matches Windows display refresh rates through Win32 APIs, auto-skips recaps, intros, and credits across 5 detection layers, and buffers streams in memory so single-connection accounts do not stall or disconnect.
+  Phosphor is a local Windows streaming front-end for Xtream Codes IPTV accounts. A single Rust binary serves a pure-black OLED web interface with a <code>Ctrl+K</code> Command Palette, a keyboard-first MSE browser player with a 5-tab Fullscreen Theater Dock, Live TV DVR recording, local GPU Whisper AI subtitles, mpv HDR10/Dolby Vision playback with neural shaders, Win32 display refresh-rate matching, 5-layer universal auto-skip, and a Unified Slot Arbiter backed by a 2 GiB gigabit read-ahead spool so single-connection accounts never stall or disconnect.
 </p>
 
 <p>
@@ -46,15 +46,15 @@ You can also download a prebuilt Windows zip from [GitHub Releases](https://gith
 <p align="center">
   <img src="docs/assets/screenshots/01-home.png" alt="Phosphor pure-black OLED home screen" width="100%" />
   <br />
-  <em>Pure <code>#000000</code> OLED home view with widescreen heroes and 4K Dolby Vision badges.</em>
+  <em>Pure <code>#000000</code> OLED home view with widescreen heroes, <code>Ctrl+K</code> Command Palette, and 4K Dolby Vision badges.</em>
 </p>
 
 <table align="center">
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshots/08-web-player.png" alt="Phosphor cinema browser player with OSD HUDs and timeline markers" width="100%" /><br />
-      <strong>Cinema browser player (MSE + OSD HUDs)</strong><br />
-      <sub>0 ms in-buffer seeks, drag-to-scrub with Intro/Credits markers, scroll-wheel volume HUD, Ends-at clock, playback speed, Picture Fit/Crop, subtitle size, and Picture-in-Picture.</sub>
+      <img src="docs/assets/screenshots/08-web-player.png" alt="Phosphor cinema browser player with OSD HUDs and Fullscreen Theater Dock" width="100%" /><br />
+      <strong>Cinema browser player &amp; Fullscreen Theater Dock</strong><br />
+      <sub>0 ms in-buffer seeks, 5-tab scroll-down Theater Dock (Episodes, Chapters &amp; Scene Bookmarks, Stream &amp; Audio, Cast X-Ray, More Like This &amp; Continue Watching) with floating mini-player, 4K stream lock, OSD HUDs, and PiP.</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/09-autoskip-shortcuts.png" alt="Phosphor 5-layer auto-skip, 3-second credits countdown, and in-player keyboard shortcuts" width="100%" /><br />
@@ -65,8 +65,8 @@ You can also download a prebuilt Windows zip from [GitHub Releases](https://gith
   <tr>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/02-4k-showcase.png" alt="Phosphor 4K catalog and CAM filter" width="100%" /><br />
-      <strong>4K OLED catalog and CAM filter (<code>#/4k</code>)</strong><br />
-      <sub>Filters CAM and Telesync rips, ranks 4K Dolby Vision, 4K HDR, 4K Dolby Audio, and Blu-Ray copies, rescues cross-market 4K upgrades with an English-audio safety gate, and tracks upgrades.</sub>
+      <strong>4K OLED catalog, 4K stream lock &amp; CAM filter (<code>#/4k</code>)</strong><br />
+      <sub>Filters CAM and Telesync rips, ranks 4K Dolby Vision, 4K HDR, 4K Dolby Audio, and Blu-Ray copies, locks playback to 4K masters on demand, and rescues cross-market 4K upgrades with an English-audio safety gate.</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshots/03-docs-hub.png" alt="Documentaries hub in data view" width="100%" /><br />
@@ -93,9 +93,9 @@ You can also download a prebuilt Windows zip from [GitHub Releases](https://gith
       <sub>Matches refresh rate via Win32, disables Windows HDR for SDR video, inspects your Windows HDR ICC profile for a 0.00 nit floor, and toggles mpv neural shaders.</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshots/07-phone-remote.png" alt="Phosphor Wi-Fi phone remote" width="235" /><br />
-      <strong>QR-paired Wi-Fi phone remote (<code>:7880</code>)</strong><br />
-      <sub>Browser remote on your LAN for seeking, skipping intros, switching audio tracks and stream versions, and directional navigation.</sub>
+      <img src="docs/assets/screenshots/07-phone-remote.png" alt="Phosphor Wi-Fi SSE phone remote" width="235" /><br />
+      <strong>QR-paired SSE Wi-Fi phone remote (<code>:7880</code>)</strong><br />
+      <sub>Real-time Server-Sent Events browser remote on your LAN for seeking, skipping intros, switching audio tracks and stream versions, and directional couch navigation.</sub>
     </td>
   </tr>
 </table>
@@ -104,19 +104,19 @@ You can also download a prebuilt Windows zip from [GitHub Releases](https://gith
 
 ## Why Phosphor
 
-Most desktop IPTV clients wrap a web player in Electron, leave provider folders flat, open duplicate connections during seeks, trap keyboard shortcuts on buttons, and play 24 fps SDR video inside a 60 Hz Windows HDR desktop where blacks turn dark grey on OLED panels. Phosphor replaces that stack with a compiled Rust server, vanilla HTML/CSS/JS, a keyboard-first MSE browser player, and an OLED-calibrated mpv pipeline.
+Most desktop IPTV clients wrap a web player in Electron, leave provider folders flat, open duplicate connections during seeks, trap keyboard shortcuts on buttons, and play 24 fps SDR video inside a 60 Hz Windows HDR desktop where blacks turn dark grey on OLED panels. Phosphor replaces that stack with a compiled Rust server, vanilla HTML/CSS/JS, a keyboard-first MSE browser player with a Fullscreen Theater Dock, and an OLED-calibrated mpv pipeline.
 
 | Area | Phosphor | Typical desktop IPTV clients |
 |---|---|---|
-| Runtime | One Rust binary (`axum`, `tokio`) and static vanilla JS without a build step | Electron or heavy Chromium wrappers |
-| Single-connection handling | Preflight lock, IPv4-pinned clients, 900 MB in-memory VOD read-ahead spool, and 384 MB Live MPEG-TS ring buffer | Duplicate-connection kicks and seek stalls |
-| Browser cinema player | Focus-anywhere capture-phase keyboard, scroll-wheel volume HUD, 0 ms MSE in-buffer seeks, drag-to-scrub with Intro/Credits markers, playback speed (`0.5×–2×`), Picture Fit/Crop, PiP, and Ends-at clock | Basic `<video>` controls that lose keyboard focus after every click |
+| Runtime & resilience | One Rust binary (`axum`, `tokio`, 37 modules), static vanilla JS without a build step, atomic `.bak` + 14-day rolling backups, and an instant `<100 ms` cold-start watchdog | Electron wrappers and fragile plain JSON saves |
+| Single-connection handling | Unified Slot Arbiter (`slot.rs`), IPv4-pinned clients, 2 GiB gigabit read-ahead VOD spool, and 384 MB Live MPEG-TS ring buffer with Live DVR | Duplicate-connection kicks and seek stalls |
+| Browser cinema player & Dock | 5-tab Fullscreen Theater Dock with floating mini-player, `Ctrl+K` Command Palette, 4K stream lock, capture-phase keyboard, scroll-wheel volume HUD, 0 ms MSE in-buffer seeks, playback speed (`0.5×–2×`), Picture Fit/Crop, PiP, and Ends-at clock | Basic `<video>` controls that lose keyboard focus after every click |
 | Universal auto-skip & auto-next | 5-layer engine (IntroDB, TheIntroDB, AniSkip, MKV chapters, `rustfft` audio fingerprinting), recap + intro auto-skip, 3 s fast credits countdown, and zero-race `mpv` auto-next | Manual scrubbing every episode |
-| Catalog & quality engine | Unicode superscript folding, parallel multi-variant episode merging, cross-market 4K/HDR/Dolby Audio attachment with automatic English-audio fallback, CAM blocker, and decaying source health | Duplicate folders, missing episodes, and broken 4K tags |
+| Catalog & quality engine | Unicode superscript folding, parallel multi-variant episode merging, cross-market 4K/HDR/Dolby Audio attachment with automatic English-audio fallback, 4K stream lock, CAM blocker, and decaying source health | Duplicate folders, missing episodes, and broken 4K tags |
 | OLED picture accuracy | Win32 `QueryDisplayConfig` refresh-rate matching (`24`, `25`, `30`, `50`, `60 Hz`), automatic Windows HDR off for SDR video, ICC black-floor check, and mpv 10-bit `libplacebo` HDR10/Dolby Vision | 60 Hz judder and raised SDR blacks under Windows 11 HDR |
 | GPU upscaling | Bundled `Anime4K` Fast/HQ, `FSRCNNX`, and `KrigBilateral` shaders toggled live with `Ctrl+0`, `1`, `2`, `3`, plus optional NVIDIA RTX Video Super Resolution | Bilinear scaling |
-| Subtitles | Embedded `webrtc-vad` and `alass-core` automatic speech alignment, zero-key OpenSubtitles search, and `R` for an 8 second rewind with temporary English subtitles | Manual offset adjustments |
-| Couch controls and sync | QR-paired LAN phone remote, gamepad navigation, DLNA casting, two-way Trakt sync, Letterboxd zip import, and a Windows tray companion with dynamic global media keys | Mouse-only window |
+| Subtitles & AI transcription | Local GPU Whisper AI subtitles straight from the RAM spool, embedded `webrtc-vad` + `alass-core` automatic speech alignment, OpenSubtitles / Wyzie search, and `R` for an 8 s rewind with temporary English subtitles | Manual offset adjustments and missing subs |
+| Couch controls & sync | Real-time SSE QR-paired LAN phone remote, gamepad navigation, DLNA casting, two-way Trakt sync, Letterboxd zip import, and a Windows tray companion with dynamic global media keys | Mouse-only window |
 
 ---
 
@@ -124,31 +124,32 @@ Most desktop IPTV clients wrap a web player in Electron, leave provider folders 
 
 ```mermaid
 flowchart LR
-    XC["Xtream Codes API and XMLTV EPG"] --> GUARD["Single-Connection Guard, IPv4 Pinning & Failover"]
-    GUARD --> SPOOL["900 MB VOD Spool and 384 MB Live Ring"]
-    GUARD --> CAT["Multi-Variant Catalog, Superscript Folding, TMDB/OMDb, CAM Filter & Dub Probe"]
+    XC["Xtream Codes API and XMLTV EPG"] --> GUARD["Unified Slot Arbiter, IPv4 Pinning & Failover"]
+    GUARD --> SPOOL["2 GiB Gigabit VOD Spool & 384 MB Live Ring + DVR"]
+    GUARD --> CAT["Multi-Variant Catalog, Superscript Folding, TMDB/OMDb, CAM Filter & 4K Lock"]
 
-    SPOOL --> DSP["Embedded Rust DSP: WebRTC VAD, alass SubSync, rustfft Audio Fingerprinting"]
+    SPOOL --> DSP["Embedded Rust DSP: WebRTC VAD, alass SubSync, rustfft & Local GPU Whisper"]
     CAT --> SKIP["5-Layer SkipDB: IntroDB, TheIntroDB, AniSkip, MKV Chapters & Audio"]
-    SKIP --> WEB["Cinema MSE Web Player (Focus-Free Keys, Wheel Vol, OSD HUDs)"]
+    SKIP --> WEB["Cinema MSE Web Player & 5-Tab Fullscreen Theater Dock"]
     SKIP --> MPV["mpv HDR10/DV, GLSL Shaders, Pure-Black Lua HUD, Win32 Auto-Hz"]
     SPOOL --> WEB
     SPOOL --> MPV
 
-    CAT --> UI["Pure-Black #000 Web UI"]
-    UI <--> REMOTE["LAN QR Phone Remote (:7880) and Gamepad Mode"]
+    CAT --> UI["Pure-Black #000 Web UI, Ctrl+K Palette & Atomic .bak Store"]
+    UI <--> REMOTE["SSE LAN QR Phone Remote (:7880) and Gamepad Mode"]
 ```
 
 ---
 
 ## Streaming and playback engine
 
-- **Single-connection protection.** A preflight guard closes the active upstream socket before opening a new stream, background probes pause during playback, all upstream HTTP clients pin IPv4 so VPNs never split sessions across IPv4/IPv6, and a 900 MB in-memory read-ahead spool absorbs seeks and brief drops without reconnecting.
-- **Keyboard-first MSE browser cinema player.** The Rust server remuxes VOD streams to fragmented MP4 on the fly for 0 ms in-buffer seeks, 220 ms batched out-of-buffer seeks, seamless version switching, and automatic copy failover. Global capture-phase keyboard shortcuts and scroll-wheel volume work regardless of which button or menu was clicked last, backed by translucent Seek/Volume/Play HUDs, drag-to-scrub with buffered progress and Intro/Recap/Credits timeline markers, clickable Remaining Time + `Ends at` finish clock, playback speed (`0.5×–2×`), Picture Fit/Crop/Zoom, Subtitle Size, Picture-in-Picture, and an in-player `?` shortcut sheet.
+- **Unified Slot Arbiter & 2 GiB gigabit read-ahead spool.** A single-connection lease arbiter (`slot.rs`) coordinates browser playback, `mpv`, FFmpeg remuxes, Live TV, and background probes so the active upstream socket is cleanly released before opening a new stream. All upstream HTTP clients pin IPv4 so VPNs never split sessions across IPv4/IPv6, and a **2 GiB gigabit read-ahead spool** absorbs seeks, version checks, and brief network drops in RAM without reconnecting.
+- **Fullscreen Theater Dock & MSE cinema player.** Scroll down inside the fullscreen browser player to reveal the 5-tab **Fullscreen Theater Dock** while video continues in a floating corner mini-player: **Episodes** (card grid or compact list), **Chapters & Scene Bookmarks**, **Stream & Audio** (4K stream lock, copy switcher, audio/subtitle controls, sleep timer), **Details & Cast X-Ray**, and **More Like This & Continue Watching**. The Rust server remuxes VOD streams to fragmented MP4 on the fly for 0 ms in-buffer seeks, 220 ms batched out-of-buffer seeks, and automatic copy failover. Global capture-phase keyboard shortcuts and scroll-wheel volume work regardless of focus, backed by translucent OSD HUDs, drag-to-scrub with Intro/Recap/Credits timeline markers, clickable `Ends at` finish clock, playback speed (`0.5×–2×`), Picture Fit/Crop/Zoom, Subtitle Size, Picture-in-Picture, and an in-player `?` shortcut sheet.
 - **5-layer universal auto-skip & auto-next.** Combines MKV chapter markers, crowd-sourced databases (**IntroDB**, **TheIntroDB v2**, and **AniSkip/ARM** — zero IPTV connections), and local `rustfft` acoustic fingerprinting with E+1..E+3 episode prefetching. Automatically skips recaps and intros, triggers a fast 3-second credits auto-next (with a one-click "Watch credits" cancel), and uses exit-code handoff in `mpv` for zero-race binge transitions.
-- **Multi-variant catalog & stream quality engine.** Folds Unicode superscript tags (`⁴ᴷ`, `ᴰᵒˡᵇʸ ⱽᶦˢᶦᵒⁿ`, `ᴰᴼᴸᴮʸ ᴬᵁᴰᴵᴼ`) cleanly into ASCII to prevent 4K/HD collisions across VOD and Live TV, merges seasons and episodes across all English series variants in parallel, attaches clean cross-market 4K/HDR/Dolby Audio movie and series upgrades with an automatic English-audio probe safety gate, ranks `4K Dolby Vision > 4K HDR > 4K Dolby Audio > 4K > Blu-Ray > HD > CAM`, and uses decaying per-source health telemetry so one temporary hiccup never permanently demotes a 4K copy.
-- **Live TV timeshift and EPG.** A 384 MB MPEG-TS ring buffer lets you pause, rewind, and jump back to live. Phosphor deduplicates duplicate feeds (ranking 4K UHD and RAW 50/60fps streams first), loads XMLTV guides and catch-up archives, and opens a live mini-guide and sports scoreboard drawer when you press `G`.
-- **Automatic speech-aligned subtitles & 8 s dialogue replay.** Phosphor extracts embedded subtitle tracks and searches OpenSubtitles without an API key, aligns cues against decoded speech using compiled-in `webrtc-vad` and `alass-core`, and rewinds 8 seconds with temporary English subtitles whenever you press `R` in either player.
+- **Multi-variant catalog, 4K stream lock & quality engine.** Folds Unicode superscript tags (`⁴ᴷ`, `ᴰᵒˡᵇʸ ⱽᶦˢᶦᵒⁿ`, `ᴰᴼᴸᴮʸ ᴬᵁᴰᴵᴼ`) cleanly into ASCII to prevent 4K/HD collisions across VOD and Live TV, merges seasons and episodes across all English series variants in parallel, attaches clean cross-market 4K/HDR/Dolby Audio movie and series upgrades with an automatic English-audio probe safety gate, ranks `4K Dolby Vision > 4K HDR > 4K Dolby Audio > 4K > Blu-Ray > HD > CAM`, offers a per-session **4K stream lock** to prevent silent HD fallbacks, and uses decaying per-source health telemetry so one temporary hiccup never permanently demotes a 4K copy.
+- **Live TV timeshift, Live DVR & EPG.** A 384 MB MPEG-TS ring buffer lets you pause, rewind, jump back to live, and start on-demand **Live DVR** recordings (including buffered retrospective capture) straight to disk without opening a second provider connection. Phosphor deduplicates duplicate feeds (ranking 4K UHD and RAW 50/60fps streams first), loads XMLTV guides and catch-up archives, and opens a live mini-guide and sports scoreboard drawer when you press `G`.
+- **Local GPU Whisper AI subtitles, speech-aligned sync & 8 s dialogue replay.** Generates accurate subtitles on demand using local CUDA `whisper-cli` (`whisper.cpp`) or `faster-whisper` directly from the in-memory VOD spool (zero extra IPTV connections), extracts embedded subtitle tracks, searches OpenSubtitles (zero-key or optional API key) and Wyzie, aligns cues against decoded speech using compiled-in `webrtc-vad` and `alass-core`, and rewinds 8 seconds with temporary English subtitles whenever you press `R` in either player.
+- **Crash-proof storage & instant cold-start ops.** Every write to `config.json`, `state.json`, and `meta.json` uses temp-file + `fsync` atomic swaps with automatic `.bak` snapshot recovery plus automated rolling **14-day daily state backups** (`data/backups/state-YYYY-MM-DD.json`). `phosphor-watchdog.vbs` provides `<100 ms` zero-sleep cold-start, detached WMI launching, `data\starting.lock` duplicate-spawn protection, 15 s hung-server recovery, and 10 MB log rotation, paired with an atomic-rollback `server/deploy-when-idle.ps1`.
 
 ## OLED display and mpv pipeline
 
@@ -159,12 +160,13 @@ flowchart LR
 
 ## Library hubs and discovery
 
+- **`Ctrl+K` Command Palette.** Jump instantly from anywhere in the UI to any movie, series, live channel, curated hub, or playback action without touching the mouse.
 - **4K OLED catalog and CAM watch (`#/4k`).** Phosphor detects CAM and Telesync rips, hides them from normal discovery rows, groups verified 4K Dolby Vision, 4K HDR, 4K UHD, and Blu-Ray masters, and records quality upgrades when clean copies arrive.
 - **Documentaries hub (`#/docs`).** Documentaries are sorted into 9 topics: True Crime, Nature & Wildlife, History & War, Science & Space, Sports, Music & Arts, Biography, Society & Culture, and Food & Travel. Every filterable page toggles between a poster grid and a rich data card view showing IMDb scores, Rotten Tomatoes scores, probed Mbps, and HDR format.
 - **English-dubbed anime hub (`#/anime`).** Phosphor probes episode audio tracks with `ffprobe`, caches the results, hides sub-only episodes when requested, sends alerts when a dub arrives, and marks filler episodes (`FILLER` or `MIXED`) for automatic skipping.
 - **Franchise marathons (`#/marathons`).** Fifteen curated franchises match against your local library in O(1) time with toggles between chronological story order and theatrical release order.
 - **Cinema DNA (`#/dna`), Release Radar (`#/radar`), and Sports (`#/sports`, `#/fights`).** View local watch statistics and favorite filmmakers, track upcoming digital releases and live ESPN scoreboards with kickoff alerts, and browse combat sports replays with spoiler-free runtimes and bout cards.
-- **Couch controls, remote, and sync.** Enable the optional port `7880` LAN phone remote in Settings to pair by QR code, navigate with arrow keys or a gamepad in TV Mode, cast to DLNA TVs, import Letterboxd `.zip` exports, and sync history two-way with Trakt.
+- **Couch controls, SSE phone remote, and sync.** Enable the optional port `7880` LAN **SSE Phone Remote** in Settings to pair by QR code with instant push state updates, navigate with arrow keys or a gamepad in TV Mode, cast to DLNA TVs, import Letterboxd `.zip` exports, and sync history two-way with Trakt.
 
 ---
 
@@ -200,7 +202,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 ### Configuration
 
-Edit `config.json` with your Xtream Codes host and login:
+Copy [config.example.json](config.example.json) to `config.json` and fill in your Xtream Codes host and login:
 
 ```json
 {
@@ -210,20 +212,29 @@ Edit `config.json` with your Xtream Codes host and login:
   "port": 7878,
   "tmdbKey": "OPTIONAL_FREE_TMDB_API_KEY",
   "omdbKey": "",
+  "opensubtitlesKey": "",
+  "wyzieKey": "",
+  "traktClientId": "",
+  "traktClientSecret": "",
+  "city": "",
   "serverTimezone": "Europe/Amsterdam",
+  "extraEpg": [],
   "mpvPath": "C:\\Program Files\\MPV Player\\mpv.exe",
-  "catalogRefreshHours": 12
+  "catalogRefreshHours": 12,
+  "userAgent": "Mozilla/5.0"
 }
 ```
 
 - **Free TMDB API key.** Request a developer key at https://www.themoviedb.org/settings/api to enable Trending rows, Cinema DNA, Marathons, Release Radar, and deep faceted filters. You can also paste it inside Settings.
 - **Free OMDb API key.** Request an optional key at https://www.omdbapi.com/apikey.aspx to display IMDb, Rotten Tomatoes, and Metacritic scores.
+- **Optional subtitle, EPG & Trakt keys.** `opensubtitlesKey` and `wyzieKey` unlock authenticated subtitle search providers; `city` and `extraEpg` customize extra XMLTV EPG feeds; `traktClientId` and `traktClientSecret` configure two-way Trakt sync.
 
 ### Launchers
 
 - `Open Phosphor.vbs` starts `phosphor-server.exe` hidden on `http://localhost:7878` and opens Phosphor in an app window.
 - `Start Phosphor Tray.vbs` runs a lightweight system tray icon that binds Windows hardware Play, Pause, Next, and Previous keys only while mpv is playing.
-- `Stop Phosphor.cmd` stops the background server process on port `7878`.
+- `phosphor-watchdog.vbs` keeps `phosphor-server.exe` running with `<100 ms` cold-start, hung-server recovery, and automatic log rotation.
+- `Stop Phosphor.cmd` gracefully stops the background server process on port `7878`.
 
 ---
 
@@ -233,21 +244,23 @@ Every player shortcut works globally regardless of which control was clicked las
 
 | Context | Input | Action |
 |---|---|---|
+| Global UI | `Ctrl+K` or `/` | Open Command Palette / jump to instant search |
 | Browser and mpv | `Space` or `K` | Play or pause (pauses Live TV ring buffer too) |
 | Browser and mpv | `←` / `→` or `J` / `L` | Skip 10 seconds back or forward (`Shift`: ±30 s; `L` toggles last channel on Live TV) |
-| Browser player | `Scroll wheel`, `↑` / `↓`, `+` / `-` | Volume up / down (±5%, works anywhere over the player; unmutes on scroll up) |
+| Browser player | `Scroll down` (on stage) | Open 5-tab Fullscreen Theater Dock with floating corner mini-player |
+| Browser player | `Scroll wheel`, `↑` / `↓`, `+` / `-` | Volume up / down (±5%; unmutes on scroll up) |
 | Browser player | `0`–`9` · `Home` | Jump to 0%–90% of video · jump to start |
 | Browser player | `<` / `>` · `,` / `.` | Playback speed (`0.5×–2×`) · single-frame step when paused |
 | Browser player | `Z` · `Shift+P` | Cycle picture fit (`Fit` / `Fill` / `Zoom 110%`) · toggle Picture-in-Picture |
 | Browser and mpv | `F` / `Double-click` · `M` · `I` | Fullscreen (without pause flicker), mute, playback stats overlay |
 | Browser and mpv | `R` | Rewind 8 seconds with temporary English subtitles ("What did they say?") |
 | Browser and mpv | `S` · `N` · `B` | Skip intro / credits · next episode · previous episode |
-| Browser player | `C` · `A` · `V` | Cycle subtitles (embedded + downloaded) · cycle audio track · Clear Voice / Night Mode |
+| Browser player | `C` · `A` · `V` | Cycle subtitles (embedded, downloaded, Whisper AI) · cycle audio track · Clear Voice / Night Mode |
 | Browser player | `G` / `H` · `[` / `]` | Shift subtitle timing ±250 ms (`G` opens Mini-Guide on Live TV) · shift audio sync ±100 ms |
-| Browser player | `P` · `?` · `Esc` | Hand off to `mpv` · toggle shortcuts overlay · layered close (menus → fullscreen → player) |
+| Browser player | `P` · `?` · `Esc` | Hand off to `mpv` · toggle shortcuts overlay · layered close (menus → Dock → fullscreen → player) |
 | mpv OLED HUD | `B` · `Ctrl+0–3` | Auto-crop black bars (`cropdetect`) · switch GPU shaders (Off, Film `FSRCNNX`, `Anime4K` Fast/HQ) |
 | Live TV | `G`, `L`, `PgUp`/`PgDn` or `Shift+↑/↓`, `End` | Mini-Guide & live scores, last channel, zap channels, jump to live edge |
-| Browse / Couch | `Arrows`, `Enter`, `Backspace`, `/` | Spatial couch & gamepad navigation, global search |
+| Browse / Couch | `Arrows`, `Enter`, `Backspace` | Spatial couch & gamepad navigation |
 
 ---
 
@@ -255,19 +268,26 @@ Every player shortcut works globally regardless of which control was clicked las
 
 ```text
 ├── AGENTS.md                  # Deterministic setup contract for AI coding agents
+├── CONTRIBUTING.md            # Development workflow, test checklist, and PR rules
+├── SECURITY.md                # Threat model and vulnerability disclosure policy
 ├── setup.ps1                  # Windows build and launcher staging script
 ├── config.example.json        # Configuration template (copy to config.json; gitignored)
 ├── server/                    # Rust backend (axum, tokio, webrtc-vad, alass-core, rustfft)
-│   ├── Cargo.toml
+│   ├── Cargo.toml             # Package "phosphor" -> target/release/phosphor.exe
 │   ├── Cargo.lock
-│   ├── deploy-when-idle.ps1   # Idle server binary swapper
-│   └── src/                   # 31 modules (catalog, skipdb, showcase, spool, livebuf, mpv, display…)
-├── public/                    # Zero-build vanilla JS, pure-black OLED CSS, and mobile remote
+│   ├── deploy-when-idle.ps1   # Atomic idle binary swapper with automatic rollback
+│   └── src/                   # 37 modules (slot, spool, livebuf, catalog, skipdb, extsubs, mpv, display…)
+├── public/                    # Zero-build vanilla JS, pure-black OLED CSS, Theater Dock, and SSE mobile remote
 ├── mpv-scripts/               # Pure-black OLED Lua OSD (tv_osd.lua)
 ├── mpv-shaders/               # Bundled GLSL shaders and third-party licenses
-├── scripts/                   # Windows launchers, watchdog, and tray companion
+├── scripts/                   # Windows launchers, instant cold-start watchdog, and tray companion
 └── docs/assets/               # Brand mark, hero banner, and synthetic UI screenshots
 ```
+
+## Contributing & Security
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build, Rust/JS/PowerShell test commands, and single-connection safety rules.
+- Read [SECURITY.md](SECURITY.md) for the security model and private vulnerability reporting.
 
 ## License
 

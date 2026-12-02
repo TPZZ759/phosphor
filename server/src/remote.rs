@@ -598,8 +598,9 @@ pub fn ensure_listener(app: Arc<App>) {
             .route("/r/series/{id}", get(series_info))
             .route("/r/play", post(play))
             .with_state(app.clone());
-        // TV_REMOTE_HOST=127.0.0.1 keeps test instances off the network
-        let host = std::env::var("TV_REMOTE_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+        // PHOSPHOR_REMOTE_HOST / TV_REMOTE_HOST=127.0.0.1 keeps test instances off the network
+        let host = crate::util::env_any(&["PHOSPHOR_REMOTE_HOST", "TV_REMOTE_HOST"])
+            .unwrap_or_else(|| "0.0.0.0".into());
         match tokio::net::TcpListener::bind((host.as_str(), PORT)).await {
             Ok(l) => {
                 println!("[remote] listening on {host}:{PORT}");

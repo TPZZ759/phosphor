@@ -17,7 +17,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct Xc {
     pub cfg: Arc<Config>,
     pub http: reqwest::Client,
-    active: AtomicUsize,
+    active: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -98,9 +98,45 @@ async fn replace_file_retry(tmp: &Path, dest: &Path) -> Result<(), String> {
     Err(err)
 }
 
+fn normalized_servers(cfg: &Config) -> Vec<String> {
+    cfg.servers()
+        .into_iter()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn rotate_stream_server(cfg: &Config, active: &AtomicUsize, failed_url: &str) {
+    let servers = normalized_servers(cfg);
+    if servers.len() < 2 {
+        return;
+    }
+    let raw = active.load(Ordering::Relaxed);
+    let cur = raw % servers.len();
+    if failed_url.starts_with(&servers[cur]) {
+        let next = (cur + 1) % servers.len();
+        if active
+            .compare_exchange(raw, next, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            println!("[xc] rotating stream server {} -> {}", servers[cur], servers[next]);
+        }
+    }
+}
+
 impl Xc {
-    pub fn new(cfg: Arc<Config>, http: reqwest::Client) -> Self { Xc { cfg, http, active: AtomicUsize::new(0) } }
-    fn servers(&self) -> Vec<String> { self.cfg.servers().into_iter().filter(|s| !s.trim().is_empty()).collect() }
+    pub fn new(cfg: Arc<Config>, http: reqwest::Client) -> Self {
+        let active = Arc::new(AtomicUsize::new(0));
+        let hook_cfg = cfg.clone();
+        let hook_active = active.clone();
+        let hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |failed_url: &str| {
+            rotate_stream_server(&hook_cfg, &hook_active, failed_url);
+        });
+        crate::spool::set_fail_hook(hook.clone());
+        crate::livebuf::set_fail_hook(hook);
+        Xc { cfg, http, active }
+    }
+    fn servers(&self) -> Vec<String> { normalized_servers(&self.cfg) }
     pub fn base(&self) -> String {
         let s = self.servers();
         if s.is_empty() { return String::new(); }
@@ -251,16 +287,9 @@ impl Xc {
         format!("{}/{seg}/{}/{}/{id}.{ext}", servers[idx], enc(&u), enc(&p))
     }
 
-    /// Rotate away from a server whose stream URL returned 403/404 even if player_api.php answered 200.
+    /// Rotate away from a server whose stream URL returned 403/404/410 even if player_api.php answered 200.
     pub fn mark_stream_failed(&self, failed_url: &str) {
-        let servers = self.servers();
-        if servers.len() < 2 { return; }
-        let cur = self.active.load(Ordering::Relaxed) % servers.len();
-        if failed_url.starts_with(&servers[cur]) {
-            let next = (cur + 1) % servers.len();
-            self.active.store(next, Ordering::Relaxed);
-            println!("[xc] rotating stream server {} -> {}", servers[cur], servers[next]);
-        }
+        rotate_stream_server(&self.cfg, &self.active, failed_url);
     }
 
     pub async fn account(&self) -> anyhow_lite::Result<Account> {
@@ -316,9 +345,18 @@ mod tests {
         assert_eq!(xc.stream_url("movie", "42", "mkv", false), "");
         assert_eq!(xc.base(), "");
 
-        cfg.set("servers", serde_json::json!(["http://example.test:8080"]));
+        cfg.set("servers", serde_json::json!(["http://example.test:8080/", "http://backup.test:8080///"]));
         let u = xc.stream_url("movie", "42", "mkv", false);
         assert_eq!(u, "http://example.test:8080/movie/a%2Fb/p%40s%26s/42.mkv");
+        assert_eq!(xc.base(), "http://example.test:8080");
+
+        // mark_stream_failed rotates away from failed server cleanly even when config had trailing slashes
+        xc.mark_stream_failed(&u);
+        assert_eq!(xc.base(), "http://backup.test:8080");
+        assert_eq!(
+            xc.stream_url("movie", "42", "mkv", false),
+            "http://backup.test:8080/movie/a%2Fb/p%40s%26s/42.mkv"
+        );
         let _ = std::fs::remove_file(&tmp_cfg);
     }
 }

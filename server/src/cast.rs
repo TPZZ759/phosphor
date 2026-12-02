@@ -14,8 +14,8 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::{Arc, Mutex};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type A = State<Arc<App>>;
 
@@ -150,9 +150,67 @@ fn extract_service_blocks(x: &str) -> Vec<&str> {
     out
 }
 
+/// Non-loopback RFC1918 private LAN IPv4 check (10/8, 172.16/12, 192.168/16).
+/// Rejects loopback (127/8), link-local (169.254/16), unspecified, broadcast, multicast, and public IPs.
+fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+}
+
+/// Validate that a DLNA URL is `http://`, has no embedded credentials, targets a non-loopback
+/// private LAN IPv4 literal, and (when `expected_ip` is provided) matches the SSDP responder's IP.
+fn validate_dlna_url(raw: &str, expected_ip: Option<Ipv4Addr>) -> Option<String> {
+    if let Some(exp) = expected_ip {
+        if !is_private_lan_ipv4(exp) {
+            return None;
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    // Strictly require a bare IPv4 literal (rejects `localhost`, DNS names, IPv6 `[::1]`, etc.).
+    let ip: Ipv4Addr = host.parse().ok()?;
+    if !is_private_lan_ipv4(ip) {
+        return None;
+    }
+    if let Some(exp) = expected_ip {
+        if ip != exp {
+            return None;
+        }
+    }
+    Some(parsed.to_string())
+}
+
+static DLNA_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Dedicated DLNA HTTP client with automatic redirects disabled so a malicious LAN device cannot
+/// redirect description or SOAP requests to `http://127.0.0.1:7878/...`.
+fn dlna_http_client() -> &'static reqwest::Client {
+    DLNA_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("failed to build DLNA HTTP client")
+    })
+}
+
 /// Bind SSDP M-SEARCH specifically to the physical LAN IPv4 interface so multicast 239.255.255.250:1900
 /// leaves on the home Wi-Fi/Ethernet adapter instead of being swallowed by a VPN tunnel.
-fn ssdp(wait_ms: u64) -> Vec<String> {
+/// Tracks the UDP responder's source IPv4 address and rejects any `Location` not matching it.
+fn ssdp(wait_ms: u64) -> Vec<(Ipv4Addr, String)> {
     let bind_sock = || -> Option<std::net::UdpSocket> {
         if let Some(ip_str) = crate::remote::lan_ip() {
             if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
@@ -172,28 +230,84 @@ fn ssdp(wait_ms: u64) -> Vec<String> {
     let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
     for _ in 0..2 { let _ = s.send_to(msg.as_bytes(), "239.255.255.250:1900"); }
     let until = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-    let mut locs = vec![]; let mut buf = [0u8; 2048];
+    let mut locs: Vec<(Ipv4Addr, String)> = vec![];
+    let mut buf = [0u8; 2048];
     while std::time::Instant::now() < until {
-        if let Ok((n, _)) = s.recv_from(&mut buf) {
+        if let Ok((n, from)) = s.recv_from(&mut buf) {
+            let SocketAddr::V4(v4) = from else { continue };
+            let peer_ip = *v4.ip();
+            if !is_private_lan_ipv4(peer_ip) {
+                continue;
+            }
             let t = String::from_utf8_lossy(&buf[..n]).to_string();
             if let Some(l) = t.lines().find(|l| l.to_ascii_lowercase().starts_with("location:")) {
-                let l = l[9..].trim().to_string();
-                if !l.is_empty() && !locs.contains(&l) { locs.push(l); }
+                let raw_loc = l[9..].trim();
+                if let Some(valid_loc) = validate_dlna_url(raw_loc, Some(peer_ip)) {
+                    if !locs.iter().any(|(_, u)| u == &valid_loc) {
+                        locs.push((peer_ip, valid_loc));
+                    }
+                }
             }
         }
     }
     locs
 }
 
-fn abs(base: &str, path: &str) -> String {
-    if path.starts_with("http://") || path.starts_with("https://") { return path.to_string(); }
-    let root = base.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
-    format!("{root}{}{path}", if path.starts_with('/') { "" } else { "/" })
+fn resolve_and_validate_control_url(base: &str, path: &str, peer_ip: Ipv4Addr) -> Option<String> {
+    let base_url = reqwest::Url::parse(base).ok()?;
+    let joined = base_url.join(path.trim()).ok()?;
+    validate_dlna_url(joined.as_str(), Some(peer_ip))
 }
 
-pub async fn soap(app: &App, url: &str, service: &str, action: &str, args: &str) -> Result<String, String> {
+struct ParsedDevice {
+    id: String,
+    name: String,
+    model: String,
+    av: String,
+    cm: String,
+    rc: String,
+}
+
+/// Parse UPnP device XML and strictly verify that `Location`, `<URLBase>`, and every resolved
+/// `<controlURL>` (`AVTransport`, `ConnectionManager`, `RenderingControl`) target `http://` on
+/// the SSDP responder's non-loopback private LAN IPv4 address.
+fn parse_device_xml(x: &str, loc: &str, peer_ip: Ipv4Addr) -> Option<ParsedDevice> {
+    let valid_loc = validate_dlna_url(loc, Some(peer_ip))?;
+    let base = match tag(x, "URLBase").filter(|u| !u.trim().is_empty()) {
+        Some(ub) => validate_dlna_url(&ub, Some(peer_ip))?,
+        None => valid_loc.clone(),
+    };
+    let mut av = None;
+    let mut cm = None;
+    let mut rc = None;
+    for blk in extract_service_blocks(x) {
+        let ty = tag(blk, "serviceType").unwrap_or_default();
+        let ctl = tag(blk, "controlURL").unwrap_or_default();
+        if ctl.is_empty() { continue; }
+        if ty.contains("AVTransport") {
+            av = Some(resolve_and_validate_control_url(&base, &ctl, peer_ip)?);
+        } else if ty.contains("ConnectionManager") {
+            cm = Some(resolve_and_validate_control_url(&base, &ctl, peer_ip)?);
+        } else if ty.contains("RenderingControl") {
+            rc = Some(resolve_and_validate_control_url(&base, &ctl, peer_ip)?);
+        }
+    }
+    let (av, cm) = (av?, cm?);
+    Some(ParsedDevice {
+        id: tag(x, "UDN").unwrap_or(valid_loc),
+        name: unesc(&tag(x, "friendlyName").unwrap_or_else(|| "TV".into())),
+        model: unesc(&tag(x, "modelName").unwrap_or_default()),
+        av,
+        cm,
+        rc: rc.unwrap_or_default(),
+    })
+}
+
+pub async fn soap(_app: &App, url: &str, service: &str, action: &str, args: &str) -> Result<String, String> {
+    let valid_url = validate_dlna_url(url, None)
+        .ok_or_else(|| "refused SOAP request to non-LAN or unsafe URL".to_string())?;
     let body = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"urn:schemas-upnp-org:service:{service}:1\">{args}</u:{action}></s:Body></s:Envelope>");
-    let r = app.http.post(url)
+    let r = dlna_http_client().post(&valid_url)
         .header("Content-Type", "text/xml; charset=\"utf-8\"")
         .header("SOAPACTION", format!("\"urn:schemas-upnp-org:service:{service}:1#{action}\""))
         .body(body)
@@ -210,28 +324,28 @@ pub async fn soap(app: &App, url: &str, service: &str, action: &str, args: &str)
     }
 }
 
-async fn describe(app: &App, loc: &str) -> Option<Device> {
-    let x = app.http.get(loc).timeout(std::time::Duration::from_secs(3)).send().await.ok()?.text().await.ok()?;
-    let base = tag(&x, "URLBase").filter(|u| !u.is_empty()).unwrap_or_else(|| loc.to_string());
-    let mut av = None; let mut cm = None; let mut rc = None;
-    for blk in extract_service_blocks(&x) {
-        let ty = tag(blk, "serviceType").unwrap_or_default();
-        let ctl = tag(blk, "controlURL").unwrap_or_default();
-        if ctl.is_empty() { continue; }
-        if ty.contains("AVTransport") { av = Some(abs(&base, &ctl)); }
-        else if ty.contains("ConnectionManager") { cm = Some(abs(&base, &ctl)); }
-        else if ty.contains("RenderingControl") { rc = Some(abs(&base, &ctl)); }
+async fn describe(app: &App, peer_ip: Ipv4Addr, loc: &str) -> Option<Device> {
+    let valid_loc = validate_dlna_url(loc, Some(peer_ip))?;
+    let r = dlna_http_client()
+        .get(&valid_loc)
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
     }
-    let (av, cm) = (av?, cm?);
+    let x = r.text().await.ok()?;
+    let parsed = parse_device_xml(&x, &valid_loc, peer_ip)?;
     // video renderers only
-    let sink = soap(app, &cm, "ConnectionManager", "GetProtocolInfo", "").await.ok().and_then(|t| tag(&t, "Sink")).unwrap_or_default();
+    let sink = soap(app, &parsed.cm, "ConnectionManager", "GetProtocolInfo", "").await.ok().and_then(|t| tag(&t, "Sink")).unwrap_or_default();
     if !sink.to_ascii_lowercase().contains("video/") { return None; }
     Some(Device {
-        id: tag(&x, "UDN").unwrap_or_else(|| loc.to_string()),
-        name: unesc(&tag(&x, "friendlyName").unwrap_or_else(|| "TV".into())),
-        model: unesc(&tag(&x, "modelName").unwrap_or_default()),
-        av,
-        rc: rc.unwrap_or_default(),
+        id: parsed.id,
+        name: parsed.name,
+        model: parsed.model,
+        av: parsed.av,
+        rc: parsed.rc,
     })
 }
 
@@ -241,7 +355,7 @@ pub async fn devices(State(app): A) -> Response {
         cached.1
     } else {
         let locs = tokio::task::spawn_blocking(|| ssdp(2500)).await.unwrap_or_default();
-        let found: Vec<Device> = futures_util::future::join_all(locs.iter().map(|l| describe(&app, l))).await.into_iter().flatten().collect();
+        let found: Vec<Device> = futures_util::future::join_all(locs.iter().map(|(ip, l)| describe(&app, *ip, l))).await.into_iter().flatten().collect();
         let mut uniq: Vec<Device> = vec![];
         for d in found { if !uniq.iter().any(|u| u.id == d.id) { uniq.push(d); } }
         *app.cast.devices.lock().unwrap() = (now_ms(), uniq.clone());
@@ -566,5 +680,98 @@ mod tests {
         assert_eq!(tag(blocks[0], "controlURL").as_deref(), Some("/upnp/control/avt"));
         assert_eq!(tag(blocks[1], "controlURL").as_deref(), Some("/upnp/control/cm"));
         assert_eq!(unesc(&tag(desc_xml, "friendlyName").unwrap()), "LG OLED C3 & Living Room");
+    }
+
+    #[test]
+    fn dlna_xml_blocks_localhost_guard_bypass_and_mismatched_hosts() {
+        let tv_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let loc = "http://192.168.1.50:1900/desc.xml";
+
+        // Valid LAN device matching responder IP
+        let good_xml = r#"<root>
+            <URLBase>http://192.168.1.50:1900/</URLBase>
+            <device>
+                <UDN>uuid:living-room-tv</UDN>
+                <friendlyName>Living Room TV</friendlyName>
+                <serviceList>
+                    <service>
+                        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                        <controlURL>/upnp/control/avt</controlURL>
+                    </service>
+                    <service>
+                        <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+                        <controlURL>/upnp/control/cm</controlURL>
+                    </service>
+                    <service>
+                        <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+                        <controlURL>/upnp/control/rc</controlURL>
+                    </service>
+                </serviceList>
+            </device>
+        </root>"#;
+        let parsed = parse_device_xml(good_xml, loc, tv_ip).expect("valid LAN TV must parse");
+        assert_eq!(parsed.av, "http://192.168.1.50:1900/upnp/control/avt");
+        assert_eq!(parsed.cm, "http://192.168.1.50:1900/upnp/control/cm");
+        assert_eq!(parsed.rc, "http://192.168.1.50:1900/upnp/control/rc");
+
+        // Attack 1: malicious <URLBase> pointing at local server /api/shutdown
+        let evil_urlbase = r#"<root>
+            <URLBase>http://127.0.0.1:7878</URLBase>
+            <device>
+                <serviceList>
+                    <service>
+                        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                        <controlURL>/api/shutdown</controlURL>
+                    </service>
+                    <service>
+                        <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+                        <controlURL>/api/shutdown</controlURL>
+                    </service>
+                </serviceList>
+            </device>
+        </root>"#;
+        assert!(parse_device_xml(evil_urlbase, loc, tv_ip).is_none());
+
+        // Attack 2: absolute controlURL targeting http://127.0.0.1:7878/api/shutdown
+        let evil_ctl = r#"<root>
+            <device>
+                <serviceList>
+                    <service>
+                        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                        <controlURL>http://127.0.0.1:7878/api/shutdown</controlURL>
+                    </service>
+                    <service>
+                        <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+                        <controlURL>/upnp/cm</controlURL>
+                    </service>
+                </serviceList>
+            </device>
+        </root>"#;
+        assert!(parse_device_xml(evil_ctl, loc, tv_ip).is_none());
+
+        // Attack 3: malicious RenderingControl targeting localhost / IPv6 / link-local / other LAN host
+        for bad in [
+            "http://127.0.0.1:7878/api/shutdown",
+            "http://localhost:7878/api/shutdown",
+            "http://[::1]:7878/api/shutdown",
+            "http://169.254.169.254/latest/meta-data",
+            "//127.0.0.1:7878/api/shutdown",
+            "http://192.168.1.99:8080/upnp/rc",
+            "https://192.168.1.50:1900/upnp/rc",
+        ] {
+            let xml = format!(r#"<root><device><serviceList>
+                <service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/av</controlURL></service>
+                <service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/cm</controlURL></service>
+                <service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>{bad}</controlURL></service>
+            </serviceList></device></root>"#);
+            assert!(parse_device_xml(&xml, loc, tv_ip).is_none(), "must reject controlURL {bad}");
+        }
+
+        // Attack 4: Location URL mismatch or loopback/link-local responder IP
+        assert!(validate_dlna_url("http://127.0.0.1:7878/api/shutdown", Some(tv_ip)).is_none());
+        assert!(validate_dlna_url("http://127.0.0.1:7878/api/shutdown", Some(Ipv4Addr::LOCALHOST)).is_none());
+        assert!(validate_dlna_url("http://169.254.1.2:1900/desc.xml", Some(Ipv4Addr::new(169, 254, 1, 2))).is_none());
+        assert!(validate_dlna_url("http://192.168.1.51:1900/desc.xml", Some(tv_ip)).is_none());
+        assert!(validate_dlna_url("http://127.0.0.1:7878/api/shutdown", None).is_none());
     }
 }

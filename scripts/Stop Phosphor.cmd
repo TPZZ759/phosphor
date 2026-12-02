@@ -3,7 +3,7 @@ setlocal
 rem Gracefully stops the Phosphor server (flushing state and restoring OLED display),
 rem falling back to taskkill if it does not exit within a few seconds.
 
-echo Requesting graceful TV shutdown...
+echo Requesting graceful Phosphor shutdown...
 curl.exe -s -m 4 -X POST http://127.0.0.1:7878/api/shutdown >nul 2>&1
 
 rem Wait up to 4 seconds for port 7878 to stop listening

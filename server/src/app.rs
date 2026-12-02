@@ -56,8 +56,7 @@ impl App {
     pub fn catalog(&self) -> Arc<Catalog> { self.cat.read().unwrap().clone() }
     pub fn ready(&self) -> bool { self.catalog().loaded_at > 0 }
     pub fn port(&self) -> u16 {
-        std::env::var("TV_PORT")
-            .ok()
+        crate::util::env_any(&["PHOSPHOR_PORT", "TV_PORT"])
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or_else(|| self.cfg.get("port").as_u64().unwrap_or(7878) as u16)
     }

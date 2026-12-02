@@ -61,8 +61,6 @@ If Not running Then
     sh.CurrentDirectory = dir
     If fso.FileExists(dir & "\phosphor-server.exe") Then
       sh.Run "cmd /c """ & dir & "\phosphor-server.exe"" >> data\server-rs.log 2>&1", 0, False
-    Else
-      sh.Run "cmd /c node server.js >> data\server-rs.log 2>&1", 0, False
     End If
     ' Wait up to 10s for the newly started server to answer before opening the window
     For i = 1 To 20

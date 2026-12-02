@@ -257,20 +257,69 @@ pub fn from_session(sk: &Skips, pcm: &Path, ep: i64, sid: i64, start: f64, dur: 
     if changed { sk.analyze(sid); }
 }
 
-/// Run ffmpeg to grab `len` seconds of audio from `url` at `from` (8 kHz mono). Aborts on cancel.
+/// Run ffmpeg to grab `len` seconds of audio from `url` at `from` (8 kHz mono).
+/// Coordinates via `SlotArbiter` (`Owner::Background`) and ensures `child.wait().await` completes
+/// before releasing the slot lease so the upstream TCP socket is closed first.
 pub async fn grab(sk: &Skips, url: &str, ua: &str, from: f64, len: f64) -> Option<Vec<i16>> {
+    if sk.cancel.load(Ordering::SeqCst) || crate::slot::is_busy() {
+        return None;
+    }
+    let lease = crate::slot::acquire(crate::slot::Owner::Background, url);
+    let ready = tokio::select! {
+        ok = lease.wait_cooldown() => ok,
+        _ = async {
+            while !sk.cancel.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        } => false,
+    };
+    if !ready || sk.cancel.load(Ordering::SeqCst) {
+        lease.release();
+        return None;
+    }
     let mut cmd = tokio::process::Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-user_agent", ua, "-reconnect", "1", "-reconnect_delay_max", "4"]);
     if from > 0.0 { cmd.args(["-ss", &format!("{from}")]); }
     cmd.args(["-t", &format!("{len}"), "-i", url, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"]);
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).stdin(std::process::Stdio::null()).kill_on_drop(true);
     #[cfg(windows)] { cmd.creation_flags(0x08000000); }
-    let mut child = cmd.spawn().ok()?;
-    let mut out = child.stdout.take()?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            lease.release();
+            return None;
+        }
+    };
+    let Some(mut out) = child.stdout.take() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        lease.mark_released();
+        lease.release();
+        return None;
+    };
     let reader = async { use tokio::io::AsyncReadExt; let mut v = vec![]; let _ = out.read_to_end(&mut v).await; v };
-    let watch = async { loop { tokio::time::sleep(std::time::Duration::from_millis(200)).await; if sk.cancel.load(Ordering::SeqCst) { break; } } };
-    let bytes = tokio::select! { v = reader => v, _ = watch => { let _ = child.start_kill(); return None; } };
+    let watch = async {
+        loop {
+            if sk.cancel.load(Ordering::SeqCst) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    };
+    let bytes = tokio::select! {
+        v = reader => Some(v),
+        _ = watch => None,
+        _ = lease.cancelled() => None,
+    };
+    let Some(bytes) = bytes else {
+        drop(out);
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        lease.mark_released();
+        lease.release();
+        return None;
+    };
     let _ = child.wait().await;
+    lease.mark_released();
+    lease.release();
     if bytes.len() < (20.0 * RATE as f64) as usize * 2 { return None; }
     Some(bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
 }
@@ -338,6 +387,25 @@ mod tests {
         let ce1 = e1["creditsEnd"].as_f64().expect("ep1 creditsEnd");
         assert!((c1 - 1210.0).abs() < 3.0, "expected ep1 ED start ~1210, got {c1}");
         assert!((ce1 - 1262.0).abs() < 3.0, "expected ep1 ED end ~1262, got {ce1}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn grab_yields_when_cancelled_or_slot_busy() {
+        let tmp = std::env::temp_dir().join(format!("tv_intro_slot_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sk = Skips::new(&tmp);
+
+        // Pre-cancelled Skips -> returns None immediately without spawning ffmpeg
+        sk.cancel.store(true, Ordering::SeqCst);
+        assert!(grab(&sk, "http://127.0.0.1:9/unused.mkv", "UA", 0.0, 30.0).await.is_none());
+        sk.cancel.store(false, Ordering::SeqCst);
+
+        // Active foreground lease -> grab must NOT steal the single upstream connection
+        let fg = crate::slot::acquire(crate::slot::Owner::Mpv, "http://127.0.0.1:9/live.mkv");
+        assert!(grab(&sk, "http://127.0.0.1:9/unused.mkv", "UA", 0.0, 30.0).await.is_none());
+        assert!(!fg.is_cancelled());
+        fg.release();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

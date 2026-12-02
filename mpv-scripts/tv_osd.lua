@@ -1,5 +1,5 @@
 -- tv_osd.lua — Pure-Black QD-OLED Netflix-Style OSD for Personal Windows 11 TV App
--- Loaded via: --osc=no --script=mpv-scripts	v_osd.lua
+-- Loaded via: --osc=no --script=mpv-scripts\tv_osd.lua
 --
 -- Supported --script-opts (prefix: tv_osd-):
 --   tv_osd-title          (string)   Display title (falls back to media-title / filename)
@@ -214,7 +214,17 @@ local function resolve_shader_dir()
             return parent .. "\\mpv-shaders"
         end
     end
-    return "C:\\Users\\V\\Documents\\tv\\mpv-shaders"
+    if debug and debug.getinfo then
+        local src = (debug.getinfo(1, "S") or {}).source or ""
+        if src:sub(1, 1) == "@" then
+            local dir = src:sub(2):gsub("[/\\][^/\\]+$", "")
+            local parent = dir:gsub("[/\\]+$", ""):gsub("[/\\][^/\\]+$", "")
+            if parent and parent ~= "" and parent ~= dir then
+                return parent .. "\\mpv-shaders"
+            end
+        end
+    end
+    return "mpv-shaders"
 end
 
 local function sync_parsed_opts()

@@ -1,11 +1,11 @@
-# Unbranded personal TV system tray companion (lightweight WinForms NotifyIcon).
+# Phosphor system tray companion (lightweight WinForms NotifyIcon).
 # Zero UI-thread blocking (all HTTP checks/POSTs run on ThreadPool), leak-free GDI icon handling,
 # consistent Edge --app launch, graceful shutdown, state backup, and dynamic Windows media keys while mpv plays.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, "Local\PersonalTvAppTray", [ref]$createdNew)
+$mutex = New-Object System.Threading.Mutex($true, "Local\PhosphorAppTray", [ref]$createdNew)
 if (-not $createdNew) { exit 0 }
 
 if (-not ([System.Management.Automation.PSTypeName]'TvMediaHotkeyWindow').Type) {
@@ -95,10 +95,10 @@ public class TvAsyncClient {
             try {
                 PostSync("/api/shutdown", "{}", 3000);
                 for (int i = 0; i < 12; i++) {
-                    if (Process.GetProcessesByName("tv-server").Length == 0) break;
+                    if (Process.GetProcessesByName("phosphor-server").Length == 0) break;
                     Thread.Sleep(400);
                 }
-                foreach (var p in Process.GetProcessesByName("tv-server")) {
+                foreach (var p in Process.GetProcessesByName("phosphor-server")) {
                     try { p.Kill(); } catch { }
                 }
                 Thread.Sleep(400);
@@ -210,7 +210,7 @@ public class TvMediaHotkeyWindow : NativeWindow, IDisposable {
 
     public TvMediaHotkeyWindow() {
         CreateParams cp = new CreateParams();
-        cp.Caption = "PersonalTvAppMediaHotkeys";
+        cp.Caption = "PhosphorAppMediaHotkeys";
         CreateHandle(cp);
     }
 
@@ -270,7 +270,7 @@ public class TvMediaHotkeyWindow : NativeWindow, IDisposable {
 "@
 }
 
-$tvDir = Split-Path -Parent $PSScriptRoot
+$tvDir = if (Test-Path (Join-Path $PSScriptRoot "phosphor-server.exe")) { $PSScriptRoot } else { Split-Path -Parent $PSScriptRoot }
 $base = "http://127.0.0.1:7878"
 $startupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
 $startupLnk = Join-Path $startupDir "Phosphor Tray.lnk"
@@ -280,7 +280,7 @@ $watchdogPath = Join-Path $tvDir "phosphor-watchdog.vbs"
 $logPath = Join-Path $tvDir "data\server-rs.log"
 $statePath = Join-Path $tvDir "data\state.json"
 
-# Draw a crisp 32x32 unbranded OLED-styled TV icon and release all GDI handles immediately
+# Draw a crisp 32x32 OLED-styled Phosphor icon and release all GDI handles immediately
 $bmp = New-Object System.Drawing.Bitmap(32, 32)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 10, 12, 16))
@@ -321,11 +321,11 @@ $script:isStreaming = $false
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = $icon
-$tray.Text = "TV: Starting..."
+$tray.Text = "Phosphor: Starting..."
 $tray.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$miStatus = $menu.Items.Add("TV: Checking...")
+$miStatus = $menu.Items.Add("Phosphor: Checking...")
 $miStatus.Enabled = $false
 $menu.Items.Add("-") | Out-Null
 $miOpen = $menu.Items.Add("Open Phosphor")
@@ -374,10 +374,10 @@ function Launch-TvApp {
 function Stop-TvServerGracefully {
   $http.PostSync("/api/shutdown", "{}", 3000) | Out-Null
   for ($i = 0; $i -lt 10; $i++) {
-    if (-not (Get-Process -Name "tv-server" -ErrorAction SilentlyContinue)) { return }
+    if (-not (Get-Process -Name "phosphor-server" -ErrorAction SilentlyContinue)) { return }
     Start-Sleep -Milliseconds 400
   }
-  Get-Process -Name "tv-server" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Get-Process -Name "phosphor-server" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
 $openApp = { Launch-TvApp }
@@ -400,15 +400,15 @@ $miStop.Add_Click({
 })
 $miRestore.Add_Click({
   Post-Async "/api/display/restore" @{}
-  $tray.ShowBalloonTip(2000, "TV", "OLED display refresh rate and HDR restore requested.", [System.Windows.Forms.ToolTipIcon]::Info)
+  $tray.ShowBalloonTip(2000, "Phosphor", "OLED display refresh rate and HDR restore requested.", [System.Windows.Forms.ToolTipIcon]::Info)
 })
 
 $miRestart.Add_Click({
   if ($script:isMpv -or $script:isStreaming) {
-    $ans = [System.Windows.Forms.MessageBox]::Show("Playback is currently active. Restart the TV server anyway?", "Restart Phosphor Server", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+    $ans = [System.Windows.Forms.MessageBox]::Show("Playback is currently active. Restart the Phosphor server anyway?", "Restart Phosphor Server", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
     if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
   }
-  $tray.ShowBalloonTip(2000, "TV", "Restarting TV server cleanly...", [System.Windows.Forms.ToolTipIcon]::Info)
+  $tray.ShowBalloonTip(2000, "Phosphor", "Restarting Phosphor server cleanly...", [System.Windows.Forms.ToolTipIcon]::Info)
   $http.RestartServerAsync($tvDir, $watchdogPath)
 })
 
@@ -416,7 +416,7 @@ $miLog.Add_Click({
   if (Test-Path -LiteralPath $logPath) {
     Start-Process -FilePath "notepad.exe" -ArgumentList "`"$logPath`""
   } else {
-    $tray.ShowBalloonTip(2500, "TV", "Live log file not found yet.", [System.Windows.Forms.ToolTipIcon]::Warning)
+    $tray.ShowBalloonTip(2500, "Phosphor", "Live log file not found yet.", [System.Windows.Forms.ToolTipIcon]::Warning)
   }
 })
 
@@ -437,9 +437,9 @@ $miBackup.Add_Click({
         $msg = "data\state.json not found."
       }
     }
-    $tray.ShowBalloonTip(2500, "TV", $msg, [System.Windows.Forms.ToolTipIcon]::Info)
+    $tray.ShowBalloonTip(2500, "Phosphor", $msg, [System.Windows.Forms.ToolTipIcon]::Info)
   } catch {
-    $tray.ShowBalloonTip(2500, "TV", "Could not back up state.", [System.Windows.Forms.ToolTipIcon]::Warning)
+    $tray.ShowBalloonTip(2500, "Phosphor", "Could not back up state.", [System.Windows.Forms.ToolTipIcon]::Warning)
   }
 })
 
@@ -453,7 +453,7 @@ $miAutoStart.Add_Click({
     if (Test-Path -LiteralPath $startupLnk) {
       Remove-Item -LiteralPath $startupLnk -Force -ErrorAction Stop
       $miAutoStart.Checked = $false
-      $tray.ShowBalloonTip(2000, "TV", "Logon auto-start disabled.", [System.Windows.Forms.ToolTipIcon]::Info)
+      $tray.ShowBalloonTip(2000, "Phosphor", "Logon auto-start disabled.", [System.Windows.Forms.ToolTipIcon]::Info)
     } else {
       if (-not (Test-Path -LiteralPath $startupDir)) {
         New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
@@ -464,17 +464,17 @@ $miAutoStart.Add_Click({
         $sc.TargetPath = "$env:WINDIR\System32\wscript.exe"
         $sc.Arguments = "`"$vbsTrayPath`""
         $sc.WorkingDirectory = Split-Path -Parent $vbsTrayPath
-        $sc.Description = "Personal TV System Tray Companion"
+        $sc.Description = "Phosphor System Tray Companion"
         $sc.Save()
       } finally {
         [System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) | Out-Null
       }
       $miAutoStart.Checked = Test-Path -LiteralPath $startupLnk
-      $tray.ShowBalloonTip(2000, "TV", "TV Tray will start automatically at Windows logon.", [System.Windows.Forms.ToolTipIcon]::Info)
+      $tray.ShowBalloonTip(2000, "Phosphor", "Phosphor Tray will start automatically at Windows logon.", [System.Windows.Forms.ToolTipIcon]::Info)
     }
   } catch {
     $miAutoStart.Checked = Test-Path -LiteralPath $startupLnk
-    $tray.ShowBalloonTip(2500, "TV", "Could not update Startup shortcut.", [System.Windows.Forms.ToolTipIcon]::Warning)
+    $tray.ShowBalloonTip(2500, "Phosphor", "Could not update Startup shortcut.", [System.Windows.Forms.ToolTipIcon]::Warning)
   }
 })
 
@@ -488,7 +488,7 @@ $miQuitTray.Add_Click({
 $miQuitAll.Add_Click({
   $timer.Stop()
   $hk.SetActive($false)
-  $tray.Text = "TV: Shutting down..."
+  $tray.Text = "Phosphor: Shutting down..."
   Stop-TvServerGracefully
   $tray.Visible = $false
   [System.Windows.Forms.Application]::Exit()
@@ -524,16 +524,16 @@ $applySnapshot = {
       if ($mpvPlaying -and $mp.session) {
         $t = ($mp.session.title -as [string])
         if ($t.Length -gt 45) { $t = $t.Substring(0, 42) + "..." }
-        $txt = "TV (mpv): $t"
+        $txt = "Phosphor (mpv): $t"
         $miPause.Enabled = $true; $miSkip.Enabled = $true; $miStop.Enabled = $true
       } elseif ($mpvPlaying) {
-        $txt = "TV (mpv): Playing"
+        $txt = "Phosphor (mpv): Playing"
         $miPause.Enabled = $true; $miSkip.Enabled = $true; $miStop.Enabled = $true
       } elseif ($browserStreaming) {
-        $txt = "TV: Streaming in browser"
+        $txt = "Phosphor: Streaming in browser"
         $miPause.Enabled = $true; $miSkip.Enabled = $true; $miStop.Enabled = $true
       } else {
-        $txt = "TV: Ready"
+        $txt = "Phosphor: Ready"
         $miPause.Enabled = $false; $miSkip.Enabled = $false; $miStop.Enabled = $false
       }
       $miStatus.Text = $txt
@@ -543,8 +543,8 @@ $applySnapshot = {
       $script:isMpv = $false
       $script:isStreaming = $false
       $hk.SetActive($false)
-      $miStatus.Text = "TV: Server offline"
-      $tray.Text = "TV: Server offline"
+      $miStatus.Text = "Phosphor: Server offline"
+      $tray.Text = "Phosphor: Server offline"
       $miPause.Enabled = $false; $miSkip.Enabled = $false; $miStop.Enabled = $false
     }
   }

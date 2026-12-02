@@ -13,7 +13,8 @@ use std::sync::Arc;
 fn year() -> i32 { chrono::Datelike::year(&chrono::Utc::now()) }
 
 fn app_port(app: &App) -> u16 {
-    std::env::var("TV_PORT").ok().and_then(|p| p.parse().ok())
+    crate::util::env_any(&["PHOSPHOR_PORT", "TV_PORT"])
+        .and_then(|p| p.parse().ok())
         .unwrap_or_else(|| app.cfg.get("port").as_u64().unwrap_or(7878) as u16)
 }
 

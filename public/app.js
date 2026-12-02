@@ -3029,7 +3029,9 @@ const Player = (() => {
   let sleepMode = null; let sleepEndAt = 0; let sleepInterval = null; let sleepBaseVol = null;
 
   const stageHost = () => $('#pStage', el) || el;
-  const isDockOpen = () => !!(o && !o.live && el.scrollTop > 120);
+  const canDock = () => !!(o && !o.live && !o.catchup && o.kind !== 'catchup');
+  const isDockOpen = () => !!(canDock() && el.scrollTop > 120);
+  const mpvCtl = (cmd, v) => post('/api/mpv/control', v === undefined ? { cmd } : { cmd, v }).catch(() => {});
   const focusPlayer = () => { if (!el.hidden) { try { el.focus({ preventScroll: true }); } catch {} } };
   const volIcon = (v, muted) => (muted || v <= 0.001 ? I.mute : v < 0.5 ? I.volLow : I.vol);
   function showOsd(text, iconHtml = '') {
@@ -3109,6 +3111,7 @@ const Player = (() => {
     setVolume(next, { hud: true, unmute: next > 0, immediate: true });
   }
   function toggleMute(hud = true) {
+    if (pro) { mpvCtl('mute'); return; }
     if (casting) {
       if (casting.muted || (casting.vol ?? 1) <= 0.001) {
         casting.muted = false;
@@ -3138,7 +3141,7 @@ const Player = (() => {
     if (hud) showVolOsd();
   }
   function setSpeed(r, hud = true) {
-    if (!o || o.live || !video) return;
+    if (!o || o.live || pro || casting || !video) return;
     playRate = SPEEDS.reduce((b, x) => (Math.abs(x - r) < Math.abs(b - r) ? x : b), 1);
     try { video.playbackRate = playRate; } catch {}
     const btn = $('#pTune', el);
@@ -3151,7 +3154,7 @@ const Player = (() => {
     tick();
   }
   function stepSpeed(dir) {
-    if (!o || o.live) return;
+    if (!o || o.live || pro || casting) return;
     const i = SPEEDS.indexOf(playRate);
     setSpeed(SPEEDS[Math.max(0, Math.min(SPEEDS.length - 1, (i < 0 ? 2 : i) + dir))], true);
   }
@@ -3287,7 +3290,7 @@ const Player = (() => {
     wakeControls();
   }
   function stepFrame(dir) {
-    if (!o || o.live || !video || !duration) return;
+    if (!o || o.live || pro || casting || !video || !duration) return;
     if (!video.paused) video.pause();
     const step = 1 / (probe?.pic?.fps || 24);
     const t = Math.max(0, Math.min(duration - 0.1, pos() + dir * step));
@@ -3389,7 +3392,7 @@ const Player = (() => {
     const q = new URLSearchParams({ t: Math.floor(tVal), a: audio });
     const ext = a.id === o.id ? o.ext : a.ext; if (ext) q.set('ext', ext);
     if (o.kind === 'series' && o.sid && a.id === o.id) q.set('sid', o.sid);
-    if (o.catchup) { const snapped = Math.floor(tVal / 60) * 60; offset = snapped; q.set('t', snapped); q.set('cs', o.catchup.cs); q.set('dur', o.catchup.dur); }
+    if (o.catchup) { const exactT = Math.max(0, Math.floor(tVal)); q.set('t', exactT); q.set('cs', o.catchup.cs); q.set('dur', o.catchup.dur); }
     if (o.live && liveBack > 0.5) q.set('back', liveBack.toFixed(1));
     if (o.live && localGet('di.' + o.id, '0') === '1') q.set('di', '1');
     if (localGet('night', '0') === '1') q.set('nd', '1');
@@ -3826,6 +3829,7 @@ const Player = (() => {
   })();
 
   function loadDirect(why) {
+    if (!o || pro || casting) return;
     Mse.destroy();
     started = false; showMsg(null); spin(true, why || 'Loading…'); loadT = performance.now(); reportedStart = false; stallAt = 0; clearTimeout(stallTimer2); loadGen++;
     resetSubs(); base = 0; baseKnown = false; if (!o.live) restoreSync();
@@ -3834,6 +3838,7 @@ const Player = (() => {
     stallTimer = setTimeout(() => { if (!started && !(video.paused && video.readyState >= 2)) fail('timeout'); }, o.live ? 20000 : 30000);
   }
   function load(opts = {}) {
+    if (!o || pro || casting) return;
     if (!o.live && !o.catchup && !casting && !pro && mseEnabled()) {
       const target = opts.target ?? offset;
       const keepPaused = !!opts.keepPaused;
@@ -4249,6 +4254,8 @@ const Player = (() => {
   }
   function replayWithSubs() {
     if (!o || o.live) return;
+    if (pro) { mpvCtl('seek', -8); showOsd('Replaying 8s'); return; }
+    if (casting) return;
     const target = Math.max(0, pos() - 8);
     seekTo(target, { byUser: true });
     const hadOff = subSel < 0 && subSel !== -3;
@@ -4292,14 +4299,15 @@ const Player = (() => {
     offset = r.start; base = r.start; if (!sync.deltas) sync.baseSec = r.start; rebuildCues(); tick();
   }
   function nudgeSubs(ms) {
+    if (!o || o.live || pro || casting) return;
     userShift += ms; localSet('subshift.' + sk(), userShift); rebuildCues();
     toast(`Subtitle delay ${userShift > 0 ? '+' : ''}${(userShift / 1000).toFixed(2)}s (G earlier · H later)`);
   }
   function nudgeAudio(ms) {
-    if (o.live) return;
+    if (!o || o.live || pro || casting) return;
     const k = 'ad.' + sk(); const v = (+localGet(k, 0) || 0) + ms; localSet(k, v);
     toast(`Audio delay ${v > 0 ? '+' : ''}${(v / 1000).toFixed(1)}s ([ earlier · ] later)`);
-    clearTimeout(nudgeAudio.t); nudgeAudio.t = setTimeout(() => { if (o) { offset = pos(); load(); } }, 700);
+    clearTimeout(nudgeAudio.t); nudgeAudio.t = setTimeout(() => { if (o && !pro && !casting) { offset = pos(); load(); } }, 700);
   }
 
   // ---- display: refresh rate matched to the frame rate (no judder), OLED True Black HDR/SDR switch
@@ -4399,7 +4407,9 @@ const Player = (() => {
     return pic.hdr === 'DV' || pic.dv === 5;
   }
   async function toPro() {
+    if (pro) return true;
     const p = await proInfo(); if (!p.available) { toast('The pro player isn’t installed. Settings › Picture & display'); return false; }
+    if (isDockOpen()) closeDock();
     const a = cur(); const ext = a.id === o.id ? o.ext : a.ext; const pic = probe?.pic || {};
     const curAud = probe?.audio?.[audio];
     const body = {
@@ -4417,16 +4427,25 @@ const Player = (() => {
       audioDelay: +localGet('ad.' + sk(), 0) || 0, subDelay: +localGet('subshift.' + sk(), 0) || 0,
       progress: o.live ? {} : { key: o.progressKey, item: o.item, tmdb: o.tmdb, historyKind: o.historyKind, historyTitle: o.historyTitle },
     };
-    if (o.catchup) { body.cs = o.catchup.cs + Math.floor(offset / 60) * 60000; body.durMin = o.catchup.dur; }
-    offset = body.t; pro = { since: Date.now(), gen: 0 };
+    if (o.catchup) {
+      const cuSkipMin = Math.floor(body.t / 60);
+      body.cs = o.catchup.cs + cuSkipMin * 60000;
+      body.durMin = Math.max(1, o.catchup.dur - cuSkipMin);
+    }
+    const wasStarted = started;
+    offset = body.t; pro = { since: Date.now(), gen: 0 }; started = false;
     clearTimeout(stallTimer); clearTimeout(stallTimer2); stallAt = 0;
+    clearTimeout(pendingSeekTimer); pendingSeekTimer = null; pendingSeekTarget = null; pendingLiveBack = null;
+    clearUndoSkip();
+    $('#pSkip', el)?.remove();
+    $('.next-up', el)?.remove();
     Mse.destroy();
     if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
     spin(false);
     try {
       const res = await post('/api/mpv/play', body);
       if (pro) pro.gen = res?.gen || 0;
-    } catch (e) { pro = null; toast(e.message); if (started) load(); return false; }
+    } catch (e) { pro = null; toast(e.message); if (wasStarted) load(); return false; }
     showMsg(`<h4>${I.pro} Playing in the pro player</h4>
       <p>Full screen on your OLED with true black levels & display-synced motion. Space pauses, arrows seek, Q or Esc closes it.</p>
       <div class="btns" style="justify-content:center">
@@ -4496,7 +4515,12 @@ const Player = (() => {
       const keep = keepAudio ? probe.audio.findIndex((a) => a.lang === keepAudio) : -1;
       const en = probe.audio.findIndex(isEnAudioTrack);
       audio = keep >= 0 ? keep : en >= 0 ? en : 0; as.value = audio;
-      as.onchange = () => { as.blur(); focusPlayer(); audio = +as.value; const at = pos(); offset = at; load({ target: at, splice: mseActive && started, why: 'Switching audio…' }); };
+      as.onchange = () => {
+        as.blur(); focusPlayer();
+        if (pro) { audio = +as.value; mpvCtl('audio', audio); return; }
+        if (casting) return;
+        audio = +as.value; const at = pos(); offset = at; load({ target: at, splice: mseActive && started, why: 'Switching audio…' });
+      };
     } else if (as) as.hidden = true;
     const ss = $('#pSubs');
     if (ss && !o?.live) {
@@ -4507,7 +4531,12 @@ const Player = (() => {
         + emb.map((s) => `<option value="${s.i}">${esc(langName(s.lang) || `Track ${s.i + 1}`)}${s.forced ? ' (forced)' : ''}${s.title && !/^(english|eng)$/i.test(s.title) ? ` · ${esc(s.title.slice(0, 24))}` : ''}</option>`).join('')
         + '<option value="-2">🔍 Find English subtitles online…</option>'
         + '<option value="-4">✨ Generate AI Subtitles (Local GPU)</option>';
-      ss.onchange = () => { ss.blur(); focusPlayer(); setSubs(+ss.value); };
+      ss.onchange = () => {
+        ss.blur(); focusPlayer();
+        if (pro) { mpvCtl('subs'); return; }
+        if (casting) return;
+        setSubs(+ss.value);
+      };
       const pref = keepSub ?? localGet('subs', 'off'); const curAud = probe?.audio?.[audio]; const audioIsEn = isEnAudioTrack(curAud);
       const enSub = emb.find((s) => /^en/i.test(s.lang) && !s.forced) || emb.find((s) => /^en/i.test(s.lang));
       const signsSub = emb.find((s) => /^en/i.test(s.lang) && (s.forced || /signs|songs|forced/i.test(s.title || '')));
@@ -4702,7 +4731,7 @@ const Player = (() => {
   }
 
   async function ensureDockDetail() {
-    if (!o || o.live) return null;
+    if (!canDock()) return null;
     if (dockDetail) return dockDetail;
     if (o.detail) { dockDetail = o.detail; return dockDetail; }
     if (dockDetailLoading) return null;
@@ -4726,7 +4755,7 @@ const Player = (() => {
   }
 
   function openDock(tab) {
-    if (!o || o.live) return;
+    if (!canDock()) return;
     if (tab) dockTab = tab;
     else if (!dockTab || (dockTab === 'episodes' && o.kind !== 'series')) {
       dockTab = o.kind === 'series' ? 'episodes' : 'chapters';
@@ -4744,7 +4773,7 @@ const Player = (() => {
     wakeControls();
   }
   function closeDock() {
-    if (!o || o.live) return;
+    if (!canDock()) return;
     el.classList.remove('mini-hidden');
     clearInterval(dockStatsTimer); dockStatsTimer = null;
     el.scrollTo({ top: 0, behavior: 'smooth' });
@@ -4752,13 +4781,13 @@ const Player = (() => {
     wakeControls();
   }
   function toggleDock(tab) {
-    if (!o || o.live) return;
+    if (!canDock()) return;
     if (isDockOpen() && (!tab || tab === dockTab)) closeDock();
     else openDock(tab);
   }
 
   function syncDockScrollState() {
-    if (!o || o.live) return;
+    if (!canDock()) return;
     const wasOpen = el.classList.contains('dock-open');
     const nowOpen = el.scrollTop > 120;
     if (nowOpen !== wasOpen) {
@@ -4779,7 +4808,7 @@ const Player = (() => {
   }
 
   function syncDockLiveBar() {
-    if (!o || o.live) return;
+    if (!canDock()) return;
     const p = pos();
     const paused = video ? video.paused : (casting ? casting.state !== 'PLAYING' : false);
     const muted = casting ? !!casting.muted : !!(video?.muted || (video?.volume ?? 1) <= 0.001);
@@ -4854,7 +4883,7 @@ const Player = (() => {
 
   async function renderDock() {
     const dock = $('#pDock', el);
-    if (!dock || !o || o.live) return;
+    if (!dock || !canDock()) return;
     const isSeries = o.kind === 'series';
     if (!isSeries && dockTab === 'episodes') dockTab = 'chapters';
     if (isSeries && dockSeason === null) dockSeason = o.season ?? dockDetail?.seasons?.[0]?.n ?? 1;
@@ -4958,7 +4987,7 @@ const Player = (() => {
   }
 
   async function renderDockBody() {
-    const body = $('#pdBody', el); if (!body || !o || o.live) return;
+    const body = $('#pdBody', el); if (!body || !canDock()) return;
     clearInterval(dockStatsTimer); dockStatsTimer = null;
     if (dockTab === 'episodes') return renderDockEpisodes(body);
     if (dockTab === 'chapters') return renderDockChapters(body);
@@ -5445,7 +5474,7 @@ const Player = (() => {
       toast(wheelMode === 'vol' ? 'Mouse wheel set to Volume' : 'Mouse wheel set to Theater Panel');
       renderDockStream(body);
     }));
-    $('#pdPro', body).onclick = () => toPro();
+    $('#pdPro', body).onclick = () => { closeDock(); toPro(); };
     $('#pdCast', body).onclick = () => { closeDock(); setTimeout(() => castMenu(), 220); };
     $('#pdPip', body).onclick = () => togglePip();
     $('#pdStatsToggle', body).onclick = () => { toggleStats(); closeDock(); };
@@ -5461,9 +5490,10 @@ const Player = (() => {
     }
     const d = dockDetail || o.detail || {};
     const isSeries = o.kind === 'series';
+    const canLibrary = (o.kind === 'series' || o.kind === 'movie') && !o.catchup;
     const curEp = isSeries ? (o.epObj || (o.flatEps || []).find((x) => x.id === o.id || (x.season === o.season && x.n === o.epn))) : null;
-    const listKey = `${isSeries ? 's' : 'm'}:${d.id || o.sid || o.id}`;
-    const cardObj = { k: isSeries ? 's' : 'm', id: d.id || o.sid || o.id, tmdb: d.tmdb || o.tmdb, title: d.title || o.title, year: d.year, poster: d.poster || o.item?.poster, backdrop: d.backdrop || o.item?.backdrop, rating: d.rating, uhd: d.uhd };
+    const listKey = canLibrary ? `${isSeries ? 's' : 'm'}:${d.id || o.sid || o.id}` : null;
+    const cardObj = canLibrary ? { k: isSeries ? 's' : 'm', id: d.id || o.sid || o.id, tmdb: d.tmdb || o.tmdb, title: d.title || o.title, year: d.year, poster: d.poster || o.item?.poster, backdrop: d.backdrop || o.item?.backdrop, rating: d.rating, uhd: d.uhd } : null;
 
     body.innerHTML = `<div class="pd-two-col">
       <div class="pd-col-stack">
@@ -5480,12 +5510,12 @@ const Player = (() => {
 
         <div class="pd-card">
           <div class="pd-card-hd"><h4>About ${esc(d.title || o.title)}</h4>
-            <div class="pd-lib-acts">
+            ${canLibrary ? `<div class="pd-lib-acts">
               <button type="button" class="btn btn-round ${d.inList ? 'on' : ''}" id="pdList" title="My List">${d.inList ? I.check : I.plus}</button>
               ${d.tmdb ? `<button type="button" class="btn btn-round ${d.myRating > 0 ? 'on' : ''}" id="pdUp" title="Like">${I.up}</button><button type="button" class="btn btn-round ${d.myRating < 0 ? 'on' : ''}" id="pdDown" title="Dislike">${I.down}</button>` : ''}
               ${d.tmdb ? `<button type="button" class="btn btn-round ${d.watched ? 'on' : ''}" id="pdWatched" title="Mark watched">${I.eye}</button>` : ''}
               ${isSeries ? `<button type="button" class="btn btn-round ${d.following ? 'on' : ''}" id="pdFollow" title="Follow for new episodes">${d.following ? I.bellOn : I.bell}</button>` : ''}
-            </div>
+            </div>` : ''}
           </div>
           <div class="meta" style="margin-bottom:10px">
             ${d.rating ? `<span class="star">★ ${(+d.rating).toFixed(1)}</span>` : ''}
@@ -5521,22 +5551,23 @@ const Player = (() => {
     </div>`;
     wireFadeImgs(body);
 
-    if ($('#pdList', body)) $('#pdList', body).onclick = async (ev) => {
+    if (canLibrary && $('#pdList', body)) $('#pdList', body).onclick = async (ev) => {
       d.inList = !d.inList; await post('/api/list', { key: listKey, on: d.inList, item: cardObj }).catch(() => {});
       invalidateCache('/api/mylist', '/api/home');
       ev.currentTarget.classList.toggle('on', d.inList); ev.currentTarget.innerHTML = d.inList ? I.check : I.plus;
       toast(d.inList ? 'Added to My List' : 'Removed from My List');
     };
     const rateInDock = (v) => async () => {
+      if (!canLibrary) return;
       const nv = d.myRating === v ? 0 : v; await rateItem(cardObj, nv); d.myRating = nv;
       $('#pdUp', body)?.classList.toggle('on', nv > 0); $('#pdDown', body)?.classList.toggle('on', nv < 0);
     };
-    if ($('#pdUp', body)) { $('#pdUp', body).onclick = rateInDock(1); $('#pdDown', body).onclick = rateInDock(-1); }
-    if ($('#pdWatched', body)) $('#pdWatched', body).onclick = async (ev) => {
+    if (canLibrary && $('#pdUp', body)) { $('#pdUp', body).onclick = rateInDock(1); $('#pdDown', body).onclick = rateInDock(-1); }
+    if (canLibrary && $('#pdWatched', body)) $('#pdWatched', body).onclick = async (ev) => {
       d.watched = !d.watched; await post('/api/watched', { mt: isSeries ? 'tv' : 'movie', tmdb: d.tmdb, on: d.watched, title: d.title }).catch(() => {});
       ev.currentTarget.classList.toggle('on', d.watched); toast(d.watched ? 'Marked as watched' : 'Marked as unwatched');
     };
-    if ($('#pdFollow', body)) $('#pdFollow', body).onclick = async (ev) => {
+    if (canLibrary && $('#pdFollow', body)) $('#pdFollow', body).onclick = async (ev) => {
       d.following = !d.following; await post('/api/follow', { sid: d.id || o.sid, on: d.following, item: cardObj }).catch(() => {});
       ev.currentTarget.classList.toggle('on', d.following); ev.currentTarget.innerHTML = d.following ? I.bellOn : I.bell;
       toast(d.following ? `Following ${d.title}` : 'Stopped following');
@@ -5556,7 +5587,14 @@ const Player = (() => {
       if (!panel.isConnected) return;
       if (!pdata) { panel.innerHTML = '<div class="pd-actor-box"><div class="muted">Could not load filmography.</div></div>'; return; }
       dockCastActor = { id: pid, name: pdata.name || name, data: pdata };
-      const titles = [...(pdata.movies || []), ...(pdata.series || [])].slice(0, 12);
+      const seenTitles = new Set();
+      const titles = [...(pdata.acting || []), ...(pdata.crew || [])].filter((t) => {
+        if (!t?.id) return false;
+        const key = `${t.k || t.kind || ''}:${t.id}`;
+        if (seenTitles.has(key)) return false;
+        seenTitles.add(key);
+        return true;
+      }).slice(0, 12);
       const actIni = (pdata.name || name || '?').split(/\s+/).slice(0, 2).map((w) => w[0] || '').join('').toUpperCase();
       panel.innerHTML = `<div class="pd-actor-box">
         <div class="pd-actor-hd">
@@ -5565,7 +5603,7 @@ const Player = (() => {
           <button type="button" class="pbtn" id="pdActClose" title="Close">${I.close}</button>
         </div>
         ${titles.length ? `<div class="pd-actor-lbl">In Your Library (${titles.length})</div>
-          <div class="pd-mini-grid">${titles.map((t) => `<button type="button" class="pd-mini-card" data-pdjump-k="${t.k}" data-pdjump-id="${t.id}">
+          <div class="pd-mini-grid">${titles.map((t) => `<button type="button" class="pd-mini-card" data-pdjump-k="${t.k || (t.kind === 'series' ? 's' : 'm')}" data-pdjump-id="${t.id}">
             ${t.poster ? `<img src="${esc(t.poster)}" alt="" onerror="this.remove()">` : '<div class="pd-ph"></div>'}
             <span><b>${esc(t.title)}</b><small>${[t.year, t.uhd ? '4K' : ''].filter(Boolean).join(' · ')}</small></span>
           </button>`).join('')}</div>` : '<div class="muted" style="margin-top:8px">No other titles in your library.</div>'}
@@ -5716,7 +5754,7 @@ const Player = (() => {
     clearTimeout(hudSeekTimer); hudSeekDir = 0; hudSeekAccum = 0; clearTimeout(clickTimer); clickTimer = null; lastPosStateAt = 0;
     liveBack = 0; liveBufSecs = 0; liveBehind = 0; livePausedAt = 0; clearInterval(livePollTimer); clearTimeout(liveEpgTimer); clearTimeout(liveBannerTimer);
     attempts = buildAttempts(); ai = 0; retries = 0; failed = new Set(); hitches = 0; lastQ = null; lastFreeze = 0;
-    const hasDock = !o.live;
+    const hasDock = !o.live && !o.catchup && o.kind !== 'catchup';
     dockDetail = o.detail || null; dockDetailLoading = false; dockCwItems = null;
     dockPreview = null; dockCastActor = null; dockEpQuery = ''; dockEpFilter = 'all'; dockShowSubOnly = false;
     dockSeason = o.season ?? dockDetail?.seasons?.[0]?.n ?? null;
@@ -6068,7 +6106,16 @@ const Player = (() => {
   }
   function seekTo(t, { byUser = false } = {}) {
     clearTimeout(pendingSeekTimer); pendingSeekTimer = null; pendingSeekTarget = null; pendingLiveBack = null;
+    if (pro) {
+      if (o.live) return;
+      const clamped = duration ? Math.max(0, Math.min(duration - 3, t)) : Math.max(0, t);
+      offset = clamped;
+      tick();
+      mpvCtl('seekto', clamped);
+      return;
+    }
     if (o.live) {
+      if (casting) return;
       if (liveBufSecs <= 5) return showOsd('Live buffer is still filling…');
       return seekLiveToBack(Math.max(0, liveBufSecs - t));
     }
@@ -6094,6 +6141,21 @@ const Player = (() => {
       tick();
       return;
     }
+    // Catch-up instant in-buffer seek when target is already buffered in <video>
+    if (o.catchup && !mseActive && video && started) {
+      const rel = clamped - offset;
+      if (rel >= 0) {
+        try {
+          for (let i = 0; i < video.buffered.length; i++) {
+            if (rel >= video.buffered.start(i) && rel <= video.buffered.end(i) - 0.25) {
+              video.currentTime = rel;
+              tick();
+              return;
+            }
+          }
+        } catch {}
+      }
+    }
     const keepPaused = started && video.paused;
     offset = clamped;
     load({ target: clamped, keepPaused, delaySpin: mseActive, why: `Seeking to ${fmtTime(clamped)}…` });
@@ -6108,7 +6170,18 @@ const Player = (() => {
     clearTimeout(hudSeekTimer);
     hudSeekTimer = setTimeout(() => { hudSeekDir = 0; hudSeekAccum = 0; }, 750);
 
+    if (pro) {
+      if (o.live) return;
+      const nextPos = duration ? Math.max(0, Math.min(duration - 3, pos() + d)) : Math.max(0, pos() + d);
+      offset = nextPos;
+      showSeekOsd(dir, hudSeekAccum, duration ? nextPos : null);
+      if (duration) paintSeekPreview(nextPos);
+      mpvCtl('seek', d);
+      return;
+    }
+
     if (o.live) {
+      if (casting) return;
       if (liveBufSecs <= 5) return showOsd('Live buffer is still filling…');
       const baseB = pendingLiveBack !== null ? pendingLiveBack : liveBehind;
       const nextB = Math.max(0, Math.min(Math.max(0, liveBufSecs - 2), baseB - d));
@@ -6176,30 +6249,34 @@ const Player = (() => {
     if (o.live) { updateLiveEdgeUi(); return; }
     const p = pos();
     // A-B scene loop (instant 0ms repeat inside MSE buffer)
-    if (abLoop.a !== null && abLoop.b !== null && abLoop.b > abLoop.a + 0.5 && started && p >= abLoop.b) {
+    if (!pro && !casting && abLoop.a !== null && abLoop.b !== null && abLoop.b > abLoop.a + 0.5 && started && p >= abLoop.b) {
       seekTo(abLoop.a);
       return;
     }
     updateBufferedBar();
     syncDockLiveBar();
-    const sk = SKIPS.find((c) => p >= c.s && p < c.e - 2);
-    let btn = $('#pSkip', el);
-    if (sk && !btn) { btn = document.createElement('button'); btn.id = 'pSkip'; btn.className = 'btn btn-primary skip-btn'; stageHost().appendChild(btn); }
-    if (btn) {
-      if (!sk) btn.remove();
-      else {
-        const lbl = skipLabelFor(sk);
-        btn.textContent = sk.kind === 'ending' ? `Skip ${lbl} → Post-Credits` : `Skip ${lbl}`;
-        btn.onclick = () => { skipped.add(sk); clearUndoSkip(); seekTo(sk.e); showOsd(`Skipped ${lbl}`); focusPlayer(); };
+    if (!pro && !casting) {
+      const sk = SKIPS.find((c) => p >= c.s && p < c.e - 2);
+      let btn = $('#pSkip', el);
+      if (sk && !btn) { btn = document.createElement('button'); btn.id = 'pSkip'; btn.className = 'btn btn-primary skip-btn'; stageHost().appendChild(btn); }
+      if (btn) {
+        if (!sk) btn.remove();
+        else {
+          const lbl = skipLabelFor(sk);
+          btn.textContent = sk.kind === 'ending' ? `Skip ${lbl} → Post-Credits` : `Skip ${lbl}`;
+          btn.onclick = () => { skipped.add(sk); clearUndoSkip(); seekTo(sk.e); showOsd(`Skipped ${lbl}`); focusPlayer(); };
+        }
       }
-    }
-    if (sk && started && p >= sk.s + 0.12 && shouldAutoSkipSeg(sk)) {
-      const fromPos = p;
-      const lbl = skipLabelFor(sk);
-      skipped.add(sk);
-      seekTo(sk.e);
-      showUndoSkip(sk, fromPos, lbl);
-      return;
+      if (sk && started && p >= sk.s + 0.12 && shouldAutoSkipSeg(sk)) {
+        const fromPos = p;
+        const lbl = skipLabelFor(sk);
+        skipped.add(sk);
+        seekTo(sk.e);
+        showUndoSkip(sk, fromPos, lbl);
+        return;
+      }
+    } else {
+      $('#pSkip', el)?.remove();
     }
     if (!draggingSeek && pendingSeekTarget === null) {
       if (duration) {
@@ -6209,17 +6286,19 @@ const Player = (() => {
       renderTimeText(p);
     }
     if (duration) {
-      const edSeg = SKIPS.find((c) => c.kind === 'ending');
-      let nextAt;
-      if (credits && credits > duration * 0.55) {
-        nextAt = credits;
-      } else if (edSeg) {
-        // Episode has an in-episode ED followed by a C-part epilogue: NEVER cut off the C-part!
-        nextAt = Math.max(duration - 15, edSeg.e + 10);
-      } else {
-        nextAt = o.isAnime ? duration - 22 : duration - 40;
+      if (!pro && !casting) {
+        const edSeg = SKIPS.find((c) => c.kind === 'ending');
+        let nextAt;
+        if (credits && credits > duration * 0.55) {
+          nextAt = credits;
+        } else if (edSeg) {
+          // Episode has an in-episode ED followed by a C-part epilogue: NEVER cut off the C-part!
+          nextAt = Math.max(duration - 15, edSeg.e + 10);
+        } else {
+          nextAt = o.isAnime ? duration - 22 : duration - 40;
+        }
+        if (o.next && !nextShown && !creditsDismissed && p >= nextAt && p > 60) showNextUp();
       }
-      if (o.next && !nextShown && !creditsDismissed && p >= nextAt && p > 60) showNextUp();
       if (!o.catchup && !prespoolSent && o.next?.id && duration > 60 && (p >= duration * 0.85 || (credits && credits > duration * 0.55 && p >= credits - 15))) {
         prespoolSent = true;
         post('/api/prespool', { kind: 'series', id: o.next.id, ext: o.next.ext || '', sid: o.next.sid || o.sid, season: o.next.season, epn: o.next.epn, rawN: o.next.rawN }).catch(() => {});
@@ -6235,6 +6314,7 @@ const Player = (() => {
   // Up next at the end credits: counts down and plays the next episode (fast 3s auto-skip when
   // true end credits are detected and autoSkipCredits is on; gentle 10s on mixed-ed or unknown credits).
   function showNextUp() {
+    if (pro || casting) return;
     nextShown = true;
     const stopAfterEp = sleepMode === 'ep';
     const auto = !stopAfterEp && localGet('autoplay', '1') === '1'; const ask = AUTOPLAY.chain >= 10;
@@ -6382,6 +6462,7 @@ const Player = (() => {
       loadDirect('Switching mode…');
     };
     if ($('#pNight')) $('#pNight').onclick = () => {
+      if (pro || casting) return;
       const next = localGet('night', '0') !== '1';
       localSet('night', next ? '1' : '0');
       $('#pNight').classList.toggle('on', next);
@@ -6503,7 +6584,11 @@ const Player = (() => {
     toast(`Starting on ${name}…`);
     try { await post('/api/cast/start', { device, kind: o.kind, id: String(a.id), t, title: [o.title, o.sub].filter(Boolean).join(' · '), params }); }
     catch (e) { return toast(e.message); }
-    casting = { device, name, state: 'PLAYING', vol: Math.max(0, Math.min(1, +localGet('vol', 0.5))), muted: false }; offset = t;
+    if (isDockOpen()) closeDock();
+    casting = { device, name, state: 'PLAYING', vol: Math.max(0, Math.min(1, +localGet('vol', 0.5))), muted: false }; offset = t; started = false;
+    clearTimeout(pendingSeekTimer); pendingSeekTimer = null; pendingSeekTarget = null; pendingLiveBack = null;
+    clearUndoSkip(); $('#pSkip', el)?.remove(); $('.next-up', el)?.remove();
+    Mse.destroy();
     syncVolUi();
     if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
     clearTimeout(stallTimer); clearTimeout(stallTimer2); spin(false);
@@ -6703,7 +6788,7 @@ const Player = (() => {
     const inDock = hasClosest && !!tgt.closest('.p-dock');
     const forceVol = onVolCtl || e.shiftKey;
 
-    if (!forceVol && !o.live && wheelMode !== 'vol') {
+    if (!forceVol && canDock() && !pro && !casting && wheelMode !== 'vol') {
       const stageH = $('#pStage', el)?.offsetHeight || el.clientHeight || window.innerHeight;
       // At full-bleed video: deliberate scroll down glides straight into the Theater Panel
       if (el.scrollTop < 40) {
@@ -6724,7 +6809,7 @@ const Player = (() => {
     }
 
     // In wheelMode='vol' when Theater Panel is open: let scrolling inside .p-dock scroll naturally
-    if (!forceVol && !o.live && inDock) return;
+    if (!forceVol && canDock() && inDock) return;
 
     e.preventDefault();
     wheelAcc += e.deltaY;
@@ -6806,7 +6891,7 @@ const Player = (() => {
     }
 
     // Episodes / Theater Dock toggle (E)
-    if (k === 'e' && !o.live) { stop(); toggleDock(); return; }
+    if (k === 'e' && canDock() && !pro && !casting) { stop(); toggleDock(); return; }
 
     // Help overlay toggle
     if (e.key === '?' || e.key === '/') { stop(); toggleShortcutsHelp(); return; }
@@ -6818,7 +6903,7 @@ const Player = (() => {
     if (k === 'j') { stop(); seekBy(e.shiftKey ? -30 : -10); return; }
     if (k === 'l') {
       stop();
-      if (o.live) toggleLastChannel();
+      if (o.live) { if (!pro && !casting) toggleLastChannel(); }
       else seekBy(e.shiftKey ? 30 : 10);
       return;
     }
@@ -6832,19 +6917,19 @@ const Player = (() => {
         else el.scrollBy({ top: -180, behavior: 'smooth' });
         return;
       }
-      if (o.live && (e.shiftKey || isTvNav) && o.channels?.length > 1) zap(-1);
+      if (o.live && !pro && !casting && (e.shiftKey || isTvNav) && o.channels?.length > 1) zap(-1);
       else stepVolume(0.05);
       return;
     }
     if (k === 'arrowdown') {
       stop();
       if (isDockOpen() && !e.shiftKey) { el.scrollBy({ top: 180, behavior: 'smooth' }); return; }
-      if (o.live && (e.shiftKey || isTvNav) && o.channels?.length > 1) zap(1);
+      if (o.live && !pro && !casting && (e.shiftKey || isTvNav) && o.channels?.length > 1) zap(1);
       else stepVolume(-0.05);
       return;
     }
-    if (k === 'pageup' && o.live && o.channels?.length > 1) { stop(); zap(-1); return; }
-    if (k === 'pagedown' && o.live && o.channels?.length > 1) { stop(); zap(1); return; }
+    if (k === 'pageup' && o.live && !pro && !casting && o.channels?.length > 1) { stop(); zap(-1); return; }
+    if (k === 'pagedown' && o.live && !pro && !casting && o.channels?.length > 1) { stop(); zap(1); return; }
     if (e.key === '=' || e.key === '+') { stop(); stepVolume(0.05); return; }
     if (e.key === '-' || e.key === '_') { stop(); stepVolume(-0.05); return; }
     if (k === 'm') { stop(); toggleMute(true); return; }
@@ -6858,7 +6943,7 @@ const Player = (() => {
       return;
     }
     if (k === 'home' && !o.live && duration > 0) { stop(); seekTo(0, { byUser: true }); showOsd('0:00'); return; }
-    if (k === 'end' && o.live) { stop(); seekLiveToBack(0); return; }
+    if (k === 'end' && o.live && !pro && !casting) { stop(); seekLiveToBack(0); return; }
 
     // Speed (< / >) & Frame Step (, / .)
     if (e.key === '<' || (e.shiftKey && e.key === ',')) { stop(); stepSpeed(-1); return; }
@@ -6867,32 +6952,37 @@ const Player = (() => {
 
     // View, Audio, Subtitles & Navigation
     if (k === 'f') { stop(); fullscreen(); return; }
-    if (k === 'z') { stop(); cycleZoom(); return; }
+    if (k === 'z') { stop(); if (!pro && !casting) cycleZoom(); return; }
     if (k === 'c') { stop(); cycleSubs(); return; }
     if (k === 'a') { stop(); switchAudio(); return; }
-    if (k === 'v') { stop(); $('#pNight', el)?.click(); return; }
+    if (k === 'v') { stop(); if (!pro && !casting) $('#pNight', el)?.click(); return; }
     if (k === 'r' && !o.live) { stop(); replayWithSubs(); return; }
     if (k === 's') {
-      if (pro) { stop(); post('/api/mpv/control', { cmd: 'skip' }).catch(() => {}); return; }
+      if (pro) { stop(); mpvCtl('skip'); return; }
+      if (casting) { stop(); return; }
       const b = $('#pSkip', el) || $('#nuPlay', el);
       if (b) { stop(); b.click(); }
       return;
     }
-    if (k === 'u' && lastAutoSkip) { stop(); undoLastSkip(); return; }
-    if (k === 'n' && o.next) { stop(); o.next.go(); return; }
-    if (k === 'b' && o.prev) { stop(); o.prev.go(); return; }
-    if (k === 'g') {
-      if (o.live) { stop(); toggleMiniGuide(); }
-      else if (subSel >= 0 || subSel === -3) { stop(); nudgeSubs(-250); }
+    if (k === 'u') {
+      if (pro) { stop(); mpvCtl('undo_skip'); return; }
+      if (!casting && lastAutoSkip) { stop(); undoLastSkip(); }
       return;
     }
-    if (k === 'h' && !o.live && (subSel >= 0 || subSel === -3)) { stop(); nudgeSubs(250); return; }
-    if (e.key === '[') { stop(); nudgeAudio(-100); return; }
-    if (e.key === ']') { stop(); nudgeAudio(100); return; }
+    if (k === 'n' && o.next) { stop(); if (!pro && !casting) o.next.go(); return; }
+    if (k === 'b' && o.prev) { stop(); if (!pro && !casting) o.prev.go(); return; }
+    if (k === 'g') {
+      if (o.live) { if (!pro && !casting) { stop(); toggleMiniGuide(); } }
+      else if (!pro && !casting && (subSel >= 0 || subSel === -3)) { stop(); nudgeSubs(-250); }
+      return;
+    }
+    if (k === 'h' && !o.live && !pro && !casting && (subSel >= 0 || subSel === -3)) { stop(); nudgeSubs(250); return; }
+    if (e.key === '[') { stop(); if (!pro && !casting) nudgeAudio(-100); return; }
+    if (e.key === ']') { stop(); if (!pro && !casting) nudgeAudio(100); return; }
     if (k === 'i') { stop(); toggleStats(); return; }
     if (k === 'p') {
-      if (e.shiftKey) { stop(); togglePip(); }
-      else if ($('#pPro', el) && !$('#pPro', el).hidden) { stop(); toPro(); }
+      if (e.shiftKey) { stop(); if (!pro && !casting) togglePip(); }
+      else if (!pro && !casting && $('#pPro', el) && !$('#pPro', el).hidden) { stop(); toPro(); }
       return;
     }
   }, true);
@@ -6908,18 +6998,20 @@ const Player = (() => {
     const ms = navigator.mediaSession; if (!ms || !o) return;
     try {
       ms.metadata = new MediaMetadata({ title: o.title, artist: o.sub || '', artwork: o.item?.poster ? [{ src: o.item.poster }] : [] });
-      ms.setActionHandler('play', () => video?.paused && togglePlay(false));
-      ms.setActionHandler('pause', () => !video?.paused && togglePlay(false));
+      ms.setActionHandler('play', () => (pro || casting || video?.paused) && togglePlay(false));
+      ms.setActionHandler('pause', () => (pro || casting || !video?.paused) && togglePlay(false));
       ms.setActionHandler('seekbackward', () => seekBy(-10));
       ms.setActionHandler('seekforward', () => seekBy(10));
       ms.setActionHandler('seekto', (d) => { if (!o?.live && Number.isFinite(d?.seekTime)) seekTo(d.seekTime); });
-      ms.setActionHandler('previoustrack', o.prev ? () => o.prev.go() : null);
-      ms.setActionHandler('nexttrack', o.next ? () => o.next.go() : null);
+      ms.setActionHandler('previoustrack', o.prev ? () => { if (!pro && !casting) o.prev.go(); } : null);
+      ms.setActionHandler('nexttrack', o.next ? () => { if (!pro && !casting) o.next.go(); } : null);
       ms.setActionHandler('stop', () => close());
     } catch {}
   }
   function cycleSubs() {
     if (!o || o.live) return;
+    if (pro) { mpvCtl('subs'); showOsd('Subtitles cycled'); return; }
+    if (casting) return;
     const opts = [-1];
     if (o.extSub) opts.push(-3);
     for (const x of probe?.subs || []) opts.push(x.i);
@@ -6931,6 +7023,14 @@ const Player = (() => {
     showOsd(`Subtitles: ${label}`);
   }
   function switchAudio(v) {
+    if (!o) return;
+    if (pro) {
+      const idx = (v !== undefined && v !== null && !Number.isNaN(+v)) ? +v : undefined;
+      mpvCtl('audio', idx);
+      showOsd('Audio track switched');
+      return;
+    }
+    if (casting) return;
     const tracks = probe?.audio || [];
     if (tracks.length < 2) return showOsd('Single audio track');
     const idx = (v !== undefined && v !== null && !Number.isNaN(+v)) ? Math.max(0, Math.min(tracks.length - 1, +v)) : (audio + 1) % tracks.length;
@@ -6956,10 +7056,10 @@ const Player = (() => {
     else if (c === 'mute') toggleMute(true);
     else if (c === 'night') $('#pNight', el)?.click();
     else if (c === 'pro') toPro();
-    else if (c === 'undo') undoLastSkip();
+    else if (c === 'undo') { if (pro) mpvCtl('undo_skip'); else if (!casting) undoLastSkip(); }
     else if (c === 'full') fullscreen();
     else if (c === 'close') close();
-    else if (c === 'skip') { const b = $('#pSkip', el) || $('#nuPlay', el); b?.click(); }
+    else if (c === 'skip') { if (pro) mpvCtl('skip'); else if (!casting) { const b = $('#pSkip', el) || $('#nuPlay', el); b?.click(); } }
     else if (c === 'info') toggleStats();
     else if (c === 'source') { const sel = $('#pSrc', el); if (sel && !sel.hidden) { sel.value = v; sel.onchange(); } }
   }

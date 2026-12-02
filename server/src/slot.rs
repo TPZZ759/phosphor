@@ -188,7 +188,7 @@ impl SlotArbiter {
             url: url.to_string(),
             cancel,
             cancelled,
-            released: AtomicBool::new(false),
+            released: Arc::new(AtomicBool::new(false)),
             wait_ms,
         }
     }
@@ -287,8 +287,49 @@ pub struct SlotLease {
     url: String,
     cancel: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
-    released: AtomicBool,
+    released: Arc<AtomicBool>,
     wait_ms: u64,
+}
+
+/// Lightweight handle for watching whether a `SlotLease` is superseded or released normally.
+#[derive(Clone)]
+pub struct CancelToken {
+    cancel: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(SeqCst)
+    }
+
+    pub fn is_released(&self) -> bool {
+        self.released.load(SeqCst)
+    }
+
+    /// Waits until the lease is either superseded (`true`) or released normally (`false`).
+    /// Race-free and guarantees background watchers exit cleanly without leaking tasks.
+    pub async fn wait_cancelled(&self) -> bool {
+        loop {
+            if self.cancelled.load(SeqCst) {
+                return true;
+            }
+            if self.released.load(SeqCst) {
+                return false;
+            }
+            let n = self.cancel.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.cancelled.load(SeqCst) {
+                return true;
+            }
+            if self.released.load(SeqCst) {
+                return false;
+            }
+            n.await;
+        }
+    }
 }
 
 impl SlotLease {
@@ -314,6 +355,14 @@ impl SlotLease {
 
     pub fn cancel_notify(&self) -> Arc<Notify> {
         self.cancel.clone()
+    }
+
+    pub fn cancel_token(&self) -> CancelToken {
+        CancelToken {
+            cancel: self.cancel.clone(),
+            cancelled: self.cancelled.clone(),
+            released: self.released.clone(),
+        }
     }
 
     /// Completes immediately if this lease has already been cancelled, or as soon as another
@@ -362,14 +411,18 @@ impl SlotLease {
         if self.released.swap(true, SeqCst) {
             return;
         }
-        let mut st = self.inner.state.lock().unwrap();
-        if st.gen == self.gen && st.owner != Owner::None {
-            st.owner = Owner::None;
-            st.url = None;
-            st.cancel = Arc::new(Notify::new());
-            st.cancelled = Arc::new(AtomicBool::new(false));
-            self.inner.bump_released(now);
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.gen == self.gen && st.owner != Owner::None {
+                st.owner = Owner::None;
+                st.url = None;
+                st.cancel = Arc::new(Notify::new());
+                st.cancelled = Arc::new(AtomicBool::new(false));
+                self.inner.bump_released(now);
+            }
         }
+        // Wake any CancelToken::wait_cancelled() watchers so they exit cleanly on normal release.
+        self.cancel.notify_waiters();
     }
 }
 
@@ -530,5 +583,37 @@ mod tests {
             .unwrap();
         assert!(!completed);
         assert!(!a.is_busy());
+    }
+
+    #[tokio::test]
+    async fn cancel_token_distinguishes_supersede_from_normal_release() {
+        let a = Arc::new(SlotArbiter::new());
+
+        // 1) Normal release wakes wait_cancelled() with `false` (no leaked watcher task)
+        let l1 = a.acquire(Owner::Ffmpeg, "http://p/movie/1.mkv");
+        let t1 = l1.cancel_token();
+        let h1 = tokio::spawn(async move { t1.wait_cancelled().await });
+        tokio::task::yield_now().await;
+        l1.release();
+        let was_cancelled = tokio::time::timeout(std::time::Duration::from_millis(250), h1)
+            .await
+            .expect("normal release did not wake CancelToken")
+            .unwrap();
+        assert!(!was_cancelled);
+
+        // 2) Superseding acquire wakes wait_cancelled() with `true`
+        let l2 = a.acquire(Owner::Mpv, "http://p/movie/2.mkv");
+        let t2 = l2.cancel_token();
+        let t2_spawn = t2.clone();
+        let h2 = tokio::spawn(async move { t2_spawn.wait_cancelled().await });
+        tokio::task::yield_now().await;
+        let _l3 = a.acquire(Owner::Background, "http://p/series/3.mkv");
+        let was_cancelled = tokio::time::timeout(std::time::Duration::from_millis(250), h2)
+            .await
+            .expect("supersede did not wake CancelToken")
+            .unwrap();
+        assert!(was_cancelled);
+        assert!(t2.is_cancelled());
+        drop(l2);
     }
 }

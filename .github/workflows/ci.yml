@@ -11,10 +11,57 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
-      - name: Check Rust server
+
+      - name: Run Rust test suite
         working-directory: server
-        run: cargo check --locked
+        run: cargo test --locked
+
+      - name: Run Clippy lints
+        working-directory: server
+        run: cargo clippy --all-targets --locked
+
+      - name: Build release binary and verify phosphor.exe
+        working-directory: server
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "target/release/phosphor.exe")) {
+            Write-Error "Expected release binary target/release/phosphor.exe was not produced!"
+            exit 1
+          }
+          Get-Item "target/release/phosphor.exe" | Select-Object Name, Length
+
+      - name: Validate frontend JavaScript syntax
+        run: node --check public/app.js
+
+      - name: Validate PowerShell scripts (AST parse)
+        shell: pwsh
+        run: |
+          $files = @("setup.ps1")
+          if (Test-Path "scripts") {
+            $files += (Get-ChildItem -Path "scripts" -Filter "*.ps1" -File | ForEach-Object { $_.FullName })
+          }
+          if (Test-Path "server/deploy-when-idle.ps1") {
+            $files += (Resolve-Path "server/deploy-when-idle.ps1").Path
+          }
+          $failed = $false
+          foreach ($f in $files) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              Write-Error ("PowerShell syntax errors in {0}:`n{1}" -f $f, ($errors | Out-String))
+              $failed = $true
+            } else {
+              Write-Host "[OK] AST valid: $f"
+            }
+          }
+          if ($failed) { exit 1 }
