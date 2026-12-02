@@ -107,12 +107,12 @@ pub(crate) fn fold_superscripts(input: &str) -> Cow<'_, str> {
 /// `"Tsunami"`, `"Camille"`, `"The Cameraman"`, `"HTC"`, or `"TR - YESIL CAM SINEMA"`.
 pub fn is_cam_release(raw_name: &str, raw_cat: &str) -> bool {
     let cat = fold_superscripts(raw_cat);
-    if !cat.is_empty() && !crate::re!(r"(?i)ye[sş]il\s*cam").is_match(&cat) {
-        if crate::re!(r"(?i)\b(?:cam|camrip|hdcam|hd-?cam|telesync|hdts|hd-?ts|telecine|workprint|dvdscr)\b")
+    if !cat.is_empty()
+        && !crate::re!(r"(?i)ye[sş]il\s*cam").is_match(&cat)
+        && crate::re!(r"(?i)\b(?:cam|camrip|hdcam|hd-?cam|telesync|hdts|hd-?ts|telecine|workprint|dvdscr)\b")
             .is_match(&cat)
-        {
-            return true;
-        }
+    {
+        return true;
     }
 
     let name = fold_superscripts(raw_name);
@@ -355,7 +355,7 @@ fn assess_quality(app: &App, it: &Item, check_probes: bool) -> ItemQuality {
         };
     }
 
-    let probe_enabled = check_probes && it.k == "m" && app.stream.probe_count() > 0;
+    let probe_enabled = check_probes && it.k == "m";
     let mut best = QualityTier::Hd;
     let mut any_source = false;
     let mut is_dv = false;
@@ -419,7 +419,7 @@ fn assess_quality(app: &App, it: &Item, check_probes: bool) -> ItemQuality {
 /// Best available quality tier across an item, all its variants, and cached stream probes
 /// (downgrading fake-4K streams when ffprobe reports <4K, and upgrading unlabelled 4K/HDR/DV streams).
 pub fn best_tier(app: &App, it: &Item) -> QualityTier {
-    assess_quality(app, it, true).tier
+    assess_quality(app, it, app.stream.probe_count() > 0).tier
 }
 
 // ---------------------------------------------------------------------------
@@ -443,7 +443,7 @@ fn is_doc_fast(cat: &Catalog, it: &Item, meta: Option<&Meta>) -> bool {
     let check_cat = |cid: &str| -> bool {
         let cu = cat.cat_name(kind, cid).to_uppercase();
         if cu.contains("DOCU") || cu.contains("DOCUMENTAR") {
-            return meta.map_or(true, |m| !m.g.contains(&16));
+            return meta.is_none_or(|m| !m.g.contains(&16));
         }
         cu.contains("DISCOVERY+") && meta.is_none()
     };
@@ -526,15 +526,15 @@ impl ShowcaseEntry {
     }
 
     fn has_poster(&self) -> bool {
-        !self.item.poster.is_empty() || self.meta.as_ref().map_or(false, |m| !m.pp.is_empty())
+        !self.item.poster.is_empty() || self.meta.as_ref().is_some_and(|m| !m.pp.is_empty())
     }
 
     fn has_backdrop(&self) -> bool {
-        !self.item.backdrop.is_empty() || self.meta.as_ref().map_or(false, |m| !m.bd.is_empty())
+        !self.item.backdrop.is_empty() || self.meta.as_ref().is_some_and(|m| !m.bd.is_empty())
     }
 
     fn has_overview(&self) -> bool {
-        self.meta.as_ref().map_or(false, |m| m.ov.len() >= 20) || self.item.plot.len() >= 20
+        self.meta.as_ref().is_some_and(|m| m.ov.len() >= 20) || self.item.plot.len() >= 20
     }
 
     fn hidden(&self, hide: &HashSet<String>) -> bool {
@@ -573,7 +573,7 @@ fn is_nature_doc(it: &Item, meta: Option<&Meta>) -> bool {
         r"(?i)\b(nature|wildlife|planet earth|our planet|blue planet|frozen planet|green planet|living planet|life on earth|prehistoric planet|attenborough|ocean|oceans|coral reef|rainforest|savanna|wilderness|national park|volcano|glacier|antarctica|arctic|galapagos|serengeti|deep sea|marine life|animal|animals)\b"
     );
     re.is_match(&it.title)
-        || meta.map_or(false, |m| re.is_match(&m.ov))
+        || meta.is_some_and(|m| re.is_match(&m.ov))
         || re.is_match(&it.plot)
 }
 
@@ -587,40 +587,44 @@ fn build_pool(app: &App) -> (Vec<ShowcaseEntry>, Vec<ShowcaseEntry>, Vec<Showcas
     let mut dolby_hd: Vec<ShowcaseEntry> = Vec::new();
     let mut cam_only: Vec<ShowcaseEntry> = Vec::new();
 
-    for (mt, list) in [("movie", &cat.movies), ("tv", &cat.series)] {
-        for it in list {
-            if !it.en || it.sport {
-                continue;
-            }
-            let qual = assess_quality(app, it, have_probes);
-            let keep = qual.cam_only || qual.tier >= QualityTier::Bluray || qual.has_dolby_audio;
-            if !keep {
-                continue;
-            }
-            let meta = it
-                .tmdb
-                .as_ref()
-                .and_then(|t| db.get(&format!("{mt}:{t}")))
-                .filter(|m| !m.missing);
-            let is_doc = is_doc_fast(&cat, it, meta);
-            let is_nature = is_doc && is_nature_doc(it, meta);
-            let platforms = cat.item_platforms(it);
-            let entry = ShowcaseEntry {
-                item: it.clone(),
-                meta: meta.cloned(),
-                qual,
-                platforms,
-                is_doc,
-                is_nature,
-            };
-            if entry.qual.cam_only {
-                cam_only.push(entry);
-            } else if entry.qual.tier >= QualityTier::Bluray {
-                showcase.push(entry);
-            } else {
-                dolby_hd.push(entry);
-            }
+    let mut ingest = |mt: &str, it: &Item| {
+        if it.sport {
+            return;
         }
+        let qual = assess_quality(app, it, have_probes);
+        let keep = qual.cam_only || qual.tier >= QualityTier::Bluray || qual.has_dolby_audio;
+        if !keep {
+            return;
+        }
+        let meta = it
+            .tmdb
+            .as_deref()
+            .and_then(|t| db.get(&format!("{mt}:{t}")))
+            .filter(|m| !m.missing);
+        let is_doc = is_doc_fast(&cat, it, meta);
+        let is_nature = is_doc && is_nature_doc(it, meta);
+        let platforms = cat.item_platforms(it);
+        let entry = ShowcaseEntry {
+            item: it.clone(),
+            meta: meta.cloned(),
+            qual,
+            platforms,
+            is_doc,
+            is_nature,
+        };
+        if entry.qual.cam_only {
+            cam_only.push(entry);
+        } else if entry.qual.tier >= QualityTier::Bluray {
+            showcase.push(entry);
+        } else {
+            dolby_hd.push(entry);
+        }
+    };
+    for it in cat.en_movie_items() {
+        ingest("movie", it);
+    }
+    for it in cat.en_series_items() {
+        ingest("tv", it);
     }
     drop(db);
     (showcase, dolby_hd, cam_only)
@@ -1088,7 +1092,7 @@ pub fn hub(app: &App) -> Value {
                     .item
                     .tmdb
                     .as_ref()
-                    .map_or(false, |t| wanted_keys.contains(&format!("{mt}:{t}")));
+                    .is_some_and(|t| wanted_keys.contains(&format!("{mt}:{t}")));
                 c["wanted"] = json!(is_w);
                 c
             })
@@ -1454,7 +1458,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
                 .then(b.bayes().total_cmp(&a.bayes()))
                 .then(b.pop().total_cmp(&a.pop()))
         }),
-        "az" => matched.sort_by(|a, b| a.item.title.to_lowercase().cmp(&b.item.title.to_lowercase())),
+        "az" => matched.sort_by_key(|a| a.item.title.to_lowercase()),
         _ => matched.sort_by(|a, b| {
             let sa = (a.pop() + 1.0).log10() * 1.4 + a.showcase_score(cy) * 0.65;
             let sb = (b.pop() + 1.0).log10() * 1.4 + b.showcase_score(cy) * 0.65;
@@ -1809,58 +1813,63 @@ fn load_user_watchlists(app: &App) -> UserWatchlists {
 pub fn check_upgrades(app: &App) -> Vec<Value> {
     let cat = app.catalog();
     let wl = load_user_watchlists(app);
+    let have_probes = app.stream.probe_count() > 0;
     let db = app.meta.read().unwrap();
-    let mut candidates: Vec<UpgradeCandidate> = Vec::with_capacity(cat.movies.len() + cat.series.len());
+    let mut candidates: Vec<UpgradeCandidate> = Vec::with_capacity(cat.en_movies.len() + cat.en_series.len());
 
-    for (mt, list) in [("movie", &cat.movies), ("tv", &cat.series)] {
-        for it in list {
-            if !it.en || it.sport {
-                continue;
-            }
-            let tier = best_tier(app, it);
-            let meta = it
-                .tmdb
-                .as_ref()
-                .and_then(|t| db.get(&format!("{mt}:{t}")))
-                .filter(|m| !m.missing);
-            let tmdb_key = it.tmdb.as_ref().map(|t| format!("{mt}:{t}"));
-            let watched = tmdb_key.as_ref().map_or(false, |k| wl.watched.contains(k));
-            let wanted = tmdb_key.as_ref().map_or(false, |k| wl.wanted.contains(k));
-            let in_list = wl.list_keys.contains(&format!("{}:{}", it.k, it.id))
-                || it.variants.iter().any(|v| wl.list_keys.contains(&format!("{}:{}", it.k, v.id)))
-                || tmdb_key.as_ref().map_or(false, |k| wl.list_tmdb.contains(k));
-            let followed = it.k == "s"
-                && (wl.follows.contains(&it.id.to_string())
-                    || it.variants.iter().any(|v| wl.follows.contains(&v.id.to_string())));
-
-            let poster = meta
-                .filter(|m| !m.pp.is_empty())
-                .map(|m| tmdb_img(&m.pp, "w342"))
-                .unwrap_or_else(|| it.poster.replace("/t/p/w600_and_h900_bestv2/", "/t/p/w342/"));
-            let backdrop = meta
-                .filter(|m| !m.bd.is_empty())
-                .map(|m| tmdb_img(&m.bd, "w1280"))
-                .unwrap_or_else(|| it.backdrop.clone());
-            let year = meta.map(|m| m.year()).filter(|&y| y > 0).or(it.year);
-            let pop = meta.map(|m| m.p).unwrap_or(0.0);
-
-            candidates.push(UpgradeCandidate {
-                key: track_key(it),
-                k: it.k,
-                id: it.id,
-                tmdb: it.tmdb.clone(),
-                title: it.title.clone(),
-                year,
-                poster,
-                backdrop,
-                tier,
-                pop,
-                watched,
-                wanted,
-                in_list,
-                followed,
-            });
+    let mut push_cand = |mt: &str, it: &Item| {
+        if it.sport {
+            return;
         }
+        let tier = assess_quality(app, it, have_probes).tier;
+        let meta = it
+            .tmdb
+            .as_deref()
+            .and_then(|t| db.get(&format!("{mt}:{t}")))
+            .filter(|m| !m.missing);
+        let tmdb_key = it.tmdb.as_ref().map(|t| format!("{mt}:{t}"));
+        let watched = tmdb_key.as_ref().is_some_and(|k| wl.watched.contains(k));
+        let wanted = tmdb_key.as_ref().is_some_and(|k| wl.wanted.contains(k));
+        let in_list = wl.list_keys.contains(&format!("{}:{}", it.k, it.id))
+            || it.variants.iter().any(|v| wl.list_keys.contains(&format!("{}:{}", it.k, v.id)))
+            || tmdb_key.as_ref().is_some_and(|k| wl.list_tmdb.contains(k));
+        let followed = it.k == "s"
+            && (wl.follows.contains(&it.id.to_string())
+                || it.variants.iter().any(|v| wl.follows.contains(&v.id.to_string())));
+
+        let poster = meta
+            .filter(|m| !m.pp.is_empty())
+            .map(|m| tmdb_img(&m.pp, "w342"))
+            .unwrap_or_else(|| it.poster.replace("/t/p/w600_and_h900_bestv2/", "/t/p/w342/"));
+        let backdrop = meta
+            .filter(|m| !m.bd.is_empty())
+            .map(|m| tmdb_img(&m.bd, "w1280"))
+            .unwrap_or_else(|| it.backdrop.clone());
+        let year = meta.map(|m| m.year()).filter(|&y| y > 0).or(it.year);
+        let pop = meta.map(|m| m.p).unwrap_or(0.0);
+
+        candidates.push(UpgradeCandidate {
+            key: track_key(it),
+            k: it.k,
+            id: it.id,
+            tmdb: it.tmdb.clone(),
+            title: it.title.clone(),
+            year,
+            poster,
+            backdrop,
+            tier,
+            pop,
+            watched,
+            wanted,
+            in_list,
+            followed,
+        });
+    };
+    for it in cat.en_movie_items() {
+        push_cand("movie", it);
+    }
+    for it in cat.en_series_items() {
+        push_cand("tv", it);
     }
     drop(db);
 
@@ -1876,7 +1885,7 @@ pub fn recent_upgrades(app: &App) -> Vec<Value> {
     }
     let wl = load_user_watchlists(app);
     let cat = app.catalog();
-    records.sort_by(|a, b| b.at.cmp(&a.at));
+    records.sort_by_key(|a| std::cmp::Reverse(a.at));
     records.truncate(UPGRADES_MAX);
 
     records
@@ -1889,10 +1898,10 @@ pub fn recent_upgrades(app: &App) -> Vec<Value> {
                     rec.id = it.id;
                 }
             }
-            rec.watched = tmdb_key.as_ref().map_or(false, |k| wl.watched.contains(k));
-            rec.wanted = tmdb_key.as_ref().map_or(false, |k| wl.wanted.contains(k));
+            rec.watched = tmdb_key.as_ref().is_some_and(|k| wl.watched.contains(k));
+            rec.wanted = tmdb_key.as_ref().is_some_and(|k| wl.wanted.contains(k));
             rec.in_list = wl.list_keys.contains(&format!("{}:{}", rec.k, rec.id))
-                || tmdb_key.as_ref().map_or(false, |k| wl.list_tmdb.contains(k));
+                || tmdb_key.as_ref().is_some_and(|k| wl.list_tmdb.contains(k));
             rec.followed = rec.k == "s" && wl.follows.contains(&rec.id.to_string());
             upgrade_to_value(&rec)
         })

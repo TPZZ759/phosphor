@@ -13,7 +13,7 @@ const TV_GENRE_ROWS: &[(i64, &str)] = &[(18, "Drama"), (80, "Crime"), (35, "Come
 
 fn western(o: &str) -> bool { matches!(o, "" | "US" | "UK" | "GB" | "AU" | "CA" | "IE" | "NZ") }
 fn row(id: &str, title: &str, items: Vec<Value>) -> Value { json!({ "id": id, "title": title, "items": items }) }
-fn rows_nonempty(v: Vec<Value>) -> Value { Value::Array(v.into_iter().filter(|r| r["items"].as_array().map_or(false, |a| !a.is_empty())).collect()) }
+fn rows_nonempty(v: Vec<Value>) -> Value { Value::Array(v.into_iter().filter(|r| r["items"].as_array().is_some_and(|a| !a.is_empty())).collect()) }
 pub fn sp(k: &'static str, v: &str) -> (&'static str, String) { (k, v.to_string()) }
 
 pub fn hidden_ratings(app: &App) -> HashSet<String> {
@@ -122,15 +122,49 @@ pub fn match_results(app: &App, results: &[Value], kind: Option<&str>, limit: us
 fn year() -> i32 { chrono::Datelike::year(&chrono::Utc::now()) }
 
 pub fn recent(app: &App, tv: bool, n: usize) -> Vec<Value> {
-    let cat = app.catalog(); let y = year(); let list = if tv { &cat.series } else { &cat.movies };
-    let mut v: Vec<&Item> = list.iter().filter(|x| x.en && !x.sport && x.year.map_or(false, |yy| yy >= y - 1) && !x.poster.is_empty() && western(&x.origin) && !crate::discover::hidden_item(app, x)).collect();
-    v.sort_by(|a, b| b.added.cmp(&a.added));
+    let cat = app.catalog();
+    let y = year();
+    let hide_ctx = crate::discover::HideCtx::load(app);
+    let mut v: Vec<&Item> = {
+        let db = app.meta.read().unwrap();
+        let pred = |x: &&Item| {
+            !x.sport
+                && x.year.is_some_and(|yy| yy >= y - 1)
+                && !x.poster.is_empty()
+                && western(&x.origin)
+                && !hide_ctx.is_hidden(app, &cat, &db, x)
+        };
+        if tv {
+            cat.en_series_items().filter(pred).collect()
+        } else {
+            cat.en_movie_items().filter(pred).collect()
+        }
+    };
+    v.sort_by_key(|x| std::cmp::Reverse(x.added));
     v.into_iter().take(n).map(|x| app.card(x, None)).collect()
 }
 pub fn buzz(app: &App, tv: bool, n: usize) -> Vec<Value> {
-    let cat = app.catalog(); let y = year(); let now = now_ms() as f64 / 1000.0; let list = if tv { &cat.series } else { &cat.movies };
+    let cat = app.catalog();
+    let y = year();
+    let now = now_ms() as f64 / 1000.0;
+    let hide_ctx = crate::discover::HideCtx::load(app);
     let score = |x: &Item| x.rating + match x.year { Some(yy) if yy >= y => 3.0, Some(yy) if yy == y - 1 => 1.5, _ => 0.0 } + (3.0 - (now - x.added as f64) / (86400.0 * 10.0)).max(0.0);
-    let mut v: Vec<&Item> = list.iter().filter(|x| x.en && !x.sport && !x.poster.is_empty() && x.rating >= 6.0 && x.year.map_or(false, |yy| yy >= y - 1) && western(&x.origin) && !crate::discover::hidden_item(app, x)).collect();
+    let mut v: Vec<&Item> = {
+        let db = app.meta.read().unwrap();
+        let pred = |x: &&Item| {
+            !x.sport
+                && !x.poster.is_empty()
+                && x.rating >= 6.0
+                && x.year.is_some_and(|yy| yy >= y - 1)
+                && western(&x.origin)
+                && !hide_ctx.is_hidden(app, &cat, &db, x)
+        };
+        if tv {
+            cat.en_series_items().filter(pred).collect()
+        } else {
+            cat.en_movie_items().filter(pred).collect()
+        }
+    };
     v.sort_by(|a, b| score(b).total_cmp(&score(a)));
     v.into_iter().take(n).map(|x| app.card(x, None)).collect()
 }
@@ -139,7 +173,7 @@ pub fn from_category(app: &App, tv: bool, re: &regex::Regex, n: usize, by_rating
     let ids: HashSet<&str> = cat.cats.values().filter(|c| c.kind == kind && c.count > 0 && (c.en || c.sport) && re.is_match(&c.name)).map(|c| c.id.as_str()).collect();
     let list = if tv { &cat.series } else { &cat.movies };
     let mut v: Vec<&Item> = list.iter().filter(|x| ids.contains(x.cat.as_str()) && !x.poster.is_empty()).collect();
-    if by_rating { v.sort_by(|a, b| b.rating.total_cmp(&a.rating)); } else { v.sort_by(|a, b| b.added.cmp(&a.added)); }
+    if by_rating { v.sort_by(|a, b| b.rating.total_cmp(&a.rating)); } else { v.sort_by_key(|x| std::cmp::Reverse(x.added)); }
     v.into_iter().take(n).map(|x| app.card(x, None)).collect()
 }
 
@@ -185,7 +219,12 @@ fn parse_item_se(item: &Value) -> Option<(i64, i64)> {
         .filter(|&(a, b)| a >= 0 && b > 0)
 }
 
-fn build_show_specs(sid: i64, raw_sid: i64, sit: Option<&Item>) -> (Vec<(i64, bool)>, Vec<(i64, bool)>) {
+type ShowSpecList = Vec<(i64, bool)>;
+type ShowSpecs = (ShowSpecList, ShowSpecList);
+type ContinueStateSnap = (Vec<(String, Value)>, HashMap<String, i64>, HashMap<String, i64>, HashMap<String, i64>);
+type ShowProgressState = (i64, Value, Option<(i64, Value)>);
+
+fn build_show_specs(sid: i64, raw_sid: i64, sit: Option<&Item>) -> ShowSpecs {
     let mut primary = vec![(sid, false)];
     if raw_sid > 0 && raw_sid != sid {
         primary.push((raw_sid, false));
@@ -219,7 +258,7 @@ fn build_show_specs(sid: i64, raw_sid: i64, sit: Option<&Item>) -> (Vec<(i64, bo
 /// - Always populates `latest_e["key"]` for credits-based completion detection.
 pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
     let now = now_ms();
-    let (entries, dismissed, pinned, watched_ts): (Vec<(String, Value)>, HashMap<String, i64>, HashMap<String, i64>, HashMap<String, i64>) = app.state.read(|st| {
+    let (entries, dismissed, pinned, watched_ts): ContinueStateSnap = app.state.read(|st| {
         let entries = st["progress"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
         let dis = st["cwDismissed"].as_object().map(|m| m.iter().filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
         let pin = st["cwPinned"].as_object().map(|m| m.iter().filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
@@ -245,7 +284,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
     let mut watched_eps: HashSet<i64> = HashSet::new();
     let mut watched_se_by_sid: HashMap<i64, HashSet<(i64, i64)>> = HashMap::new();
     // Canonical series id -> (latest_t, latest_entry, latest_in_progress_entry_if_any)
-    let mut shows: HashMap<i64, (i64, Value, Option<(i64, Value)>)> = HashMap::new();
+    let mut shows: HashMap<i64, ShowProgressState> = HashMap::new();
     // Canonical movie key ("tmdb:..." or "m:<canonical_id>") -> (t, card)
     let mut movie_cards: HashMap<String, (i64, Value)> = HashMap::new();
     let mut cards: Vec<(bool, i64, Value)> = vec![];
@@ -253,7 +292,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
     for (key, raw_e) in &entries {
         let mut e = raw_e.clone();
         // Always ensure `e["key"]` is populated for credits-based completion detection and card wiring.
-        if e["key"].as_str().map_or(true, |k| k.is_empty()) {
+        if e["key"].as_str().is_none_or(|k| k.is_empty()) {
             e["key"] = json!(key);
         }
         let d = e["dur"].as_f64().unwrap_or(0.0).max(0.0);
@@ -262,8 +301,8 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         let t = e["t"].as_i64().unwrap_or(0);
         let pct = if d > 0.0 { p / d } else { 0.0 };
 
-        if key.starts_with("e:") {
-            let eid = key[2..].parse::<i64>().unwrap_or(0);
+        if let Some(eid_str) = key.strip_prefix("e:") {
+            let eid = eid_str.parse::<i64>().unwrap_or(0);
             let fin = is_finished(p, d, Some(eid));
             if fin { watched_eps.insert(eid); }
             let raw_sid = e["item"]["sid"].as_i64()
@@ -280,7 +319,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
                 let in_prog = !fin && d > 1.0 && (p >= 20.0 || pct >= 0.015);
                 let entry = shows.entry(sid).or_insert((0, Value::Null, None));
                 if t >= entry.0 { entry.0 = t; entry.1 = e.clone(); }
-                if in_prog && entry.2.as_ref().map_or(true, |(pt, _)| t >= *pt) {
+                if in_prog && entry.2.as_ref().is_none_or(|(pt, _)| t >= *pt) {
                     entry.2 = Some((t, e.clone()));
                 }
             }
@@ -289,7 +328,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
 
         if key.starts_with("cu:") {
             if !(d > 0.0 && p >= 20.0 && pct < COMPLETE_RATIO) { continue; }
-            if dismissed.get(key).map_or(false, |&dt| dt >= t) { continue; }
+            if dismissed.get(key).is_some_and(|&dt| dt >= t) { continue; }
             let mut it = e["item"].clone();
             if !it.is_object() { it = json!({}); }
             let exp = it["exp"].as_i64().unwrap_or(0);
@@ -317,7 +356,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
             continue;
         }
         let cw_key = format!("m:{mid}");
-        if dismissed.get(key).map_or(false, |&dt| dt >= t) || dismissed.get(&cw_key).map_or(false, |&dt| dt >= t) { continue; }
+        if dismissed.get(key).is_some_and(|&dt| dt >= t) || dismissed.get(&cw_key).is_some_and(|&dt| dt >= t) { continue; }
         if is_finished(p, d, None) || !(d > 0.0 && (p >= 30.0 || pct >= 0.02)) { continue; }
         let mut it = e["item"].clone();
         if !it.is_object() { it = json!({}); }
@@ -339,7 +378,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         it["cwKey"] = json!(cw_key);
         it["pinned"] = json!(is_pin);
         let dedupe_key = if !tmdb.is_empty() { format!("tmdb:{tmdb}") } else { cw_key };
-        if movie_cards.get(&dedupe_key).map_or(true, |(pt, _)| t > *pt) {
+        if movie_cards.get(&dedupe_key).is_none_or(|(pt, _)| t > *pt) {
             movie_cards.insert(dedupe_key, (t, it));
         }
     }
@@ -353,7 +392,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
     let mut need_next: Vec<(i64, i64, Value)> = vec![];
     for (sid, (max_t, latest_e, in_prog)) in shows {
         let cw_key = format!("s:{sid}");
-        if dismissed.get(&cw_key).map_or(false, |&dt| dt >= max_t) { continue; }
+        if dismissed.get(&cw_key).is_some_and(|&dt| dt >= max_t) { continue; }
         let series_it = cat.series_item(sid);
         if let Some(sit) = series_it {
             if let Some(tm) = &sit.tmdb {
@@ -419,7 +458,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
     // Resolve next unwatched episode for up to 15 most recent shows, merging episodes across primary + variants!
     need_next.sort_by_key(|x| -x.0);
     need_next.truncate(15);
-    let show_specs: Vec<(Vec<(i64, bool)>, Vec<(i64, bool)>)> = need_next.iter().map(|(_, sid, e)| {
+    let show_specs: Vec<ShowSpecs> = need_next.iter().map(|(_, sid, e)| {
         let raw_sid = e["item"]["sid"].as_i64()
             .or_else(|| e["item"]["sid"].as_str().and_then(|x| x.parse().ok()))
             .unwrap_or(0);
@@ -489,7 +528,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         if merged_en.is_empty() { continue; }
 
         let last_se = eid_to_se.get(&last_eid).copied().or_else(|| parse_item_se(&e["item"]));
-        let watching_specials = last_se.map_or(false, |(sn, _)| sn == 0);
+        let watching_specials = last_se.is_some_and(|(sn, _)| sn == 0);
 
         // Exclude Season 0 specials unless the user is actively watching Season 0!
         let flat: Vec<(i64, i64, i64, String, String, i64)> = merged_en
@@ -502,13 +541,13 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         let total_eps = flat.len();
         let watched_count = flat.iter().filter(|x| watched_eps.contains(&x.2) || watched_se.contains(&(x.0, x.1))).count();
         let series_it = cat.series_item(sid);
-        let is_an = series_it.map_or(false, |it| crate::anime::is_anime_item(app, it));
+        let is_an = series_it.is_some_and(|it| crate::anime::is_anime_item(app, it));
         let skip_filler = is_an && app.state.read(|st| st["prefs"]["skipFiller"].as_bool().unwrap_or(false));
         let show_filler = if skip_filler { series_it.and_then(|it| crate::filler::cached_lookup(app, &it.title)) } else { None };
 
         let last_pos = flat.iter().position(|x| x.2 == last_eid)
             .or_else(|| last_se.and_then(|se| flat.iter().position(|x| (x.0, x.1) == se)));
-        let last_done = watched_eps.contains(&last_eid) || last_se.map_or(false, |se| watched_se.contains(&se));
+        let last_done = watched_eps.contains(&last_eid) || last_se.is_some_and(|se| watched_se.contains(&se));
         let start_ix = last_pos.map(|ix| if last_done { ix + 1 } else { ix }).unwrap_or(0);
         if watched_count == 0 && start_ix == 0 { continue; }
 
@@ -529,7 +568,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
             !watched_eps.contains(&x.2)
                 && !watched_se.contains(&(x.0, x.1))
                 && (!is_an || crate::anime::ep_dub_status(app, x.2, None, "") != "no")
-                && show_filler.as_ref().map_or(true, |sf| abs_nums[*i] == 0 || !sf.is_filler(abs_nums[*i]))
+                && show_filler.as_ref().is_none_or(|sf| abs_nums[*i] == 0 || !sf.is_filler(abs_nums[*i]))
         }) else { continue };
         let cw_key = format!("s:{sid}");
         let is_pin = pinned.contains_key(&cw_key);
@@ -616,7 +655,7 @@ pub fn seen_set(app: &App) -> HashSet<String> {
 /// Offline local Taste Vector built purely from local `meta.json` (canonical cross-media genres,
 /// keywords, directors/creators, cast, release-era preference, and dislike penalties).
 #[derive(Default)]
-struct TasteVector {
+pub(crate) struct TasteVector {
     gw_movie: HashMap<i64, f64>,
     gw_tv: HashMap<i64, f64>,
     kw_w: HashMap<i64, f64>,
@@ -627,6 +666,14 @@ struct TasteVector {
 }
 
 impl TasteVector {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.gw_movie.is_empty()
+            && self.gw_tv.is_empty()
+            && self.kw_w.is_empty()
+            && self.dir_w.is_empty()
+            && self.cast_w.is_empty()
+    }
+
     fn ingest_meta(&mut self, m: &Meta, w: f64) {
         for &g in &m.g {
             add_cross_genre_weight(&mut self.gw_movie, &mut self.gw_tv, g, w);
@@ -649,6 +696,40 @@ impl TasteVector {
                 self.era_w += w;
             }
         }
+    }
+
+    /// Bounded pure-taste affinity bonus (`[-0.8, 1.5]`) for reranking curated/mood rows & concierge picks.
+    pub(crate) fn affinity_bonus(&self, is_tv: bool, m: &Meta, cur_year: i32) -> f64 {
+        let gw = if is_tv { &self.gw_tv } else { &self.gw_movie };
+        let g_tot = gw.values().map(|x| x.abs()).sum::<f64>().max(1.0);
+        let g_sc: f64 = m.g.iter().map(|id| gw.get(id).copied().unwrap_or(0.0)).sum::<f64>() / g_tot;
+
+        let kw_tot = self.kw_w.values().map(|x| x.abs()).sum::<f64>().max(4.0);
+        let kw_raw: f64 = m.kw.iter().map(|k| self.kw_w.get(k).copied().unwrap_or(0.0)).sum::<f64>();
+        let kw_sc = (kw_raw / kw_tot).clamp(-1.0, 1.5);
+
+        let dir_sc: f64 = m.dir.iter()
+            .map(|d| self.dir_w.get(&d.to_lowercase()).copied().unwrap_or(0.0))
+            .sum::<f64>()
+            .clamp(-1.5, 2.0);
+
+        let cast_sc: f64 = m.cast.iter()
+            .map(|c| self.cast_w.get(&c.to_lowercase()).copied().unwrap_or(0.0))
+            .sum::<f64>()
+            .clamp(-1.0, 1.2);
+
+        let yr = m.year();
+        let era_sc = if self.era_w > 0.0 && yr >= 1950 {
+            let pref_yr = self.era_sum / self.era_w;
+            let diff = ((yr as f64) - pref_yr).abs();
+            (1.0 - diff / 25.0).clamp(-0.2, 0.35)
+        } else if yr >= cur_year - 2 {
+            0.15
+        } else {
+            0.0
+        };
+
+        (g_sc * 1.1 + kw_sc * 0.7 + dir_sc * 0.45 + cast_sc * 0.25 + era_sc).clamp(-0.8, 1.5)
     }
 
     fn score_meta(&self, is_tv: bool, m: &Meta, cur_year: i32) -> f64 {
@@ -684,6 +765,11 @@ impl TasteVector {
         let qual = (m.bayes() - 6.4) * 0.9 + (m.p.max(0.0) + 1.0).log10() * 0.55;
         g_sc * 4.2 + kw_sc * 2.2 + dir_sc * 0.9 + cast_sc * 0.45 + era_sc + qual
     }
+}
+
+pub(crate) fn taste_vector(app: &App) -> Option<TasteVector> {
+    let (tv, _) = build_local_taste(app);
+    (!tv.is_empty()).then_some(tv)
 }
 
 fn build_local_taste(app: &App) -> (TasteVector, Vec<(String, String, f64)>) {
@@ -726,32 +812,42 @@ fn score_local_catalog(app: &App, tv: &TasteVector, limit: usize) -> Vec<Value> 
     let cat = app.catalog();
     let seen = seen_set(app);
     let hide = hidden_ratings(app);
-    let prefs = crate::discover::hide_prefs(app);
-    let hide_cams = crate::discover::hide_cams_enabled(app);
-    let su = crate::discover::standup_kw(app);
+    let hide_ctx = crate::discover::HideCtx::load(app);
     let cy = year();
-    let db = app.meta.read().unwrap();
-
-    let mut scored: Vec<(f64, &Item)> = vec![];
-    for (is_tv, mt, pool) in [(false, "movie", cat.movies.as_slice()), (true, "tv", cat.series.as_slice())] {
-        let min_vc = if is_tv { 35 } else { 80 };
-        for it in pool.iter().filter(|x| x.en && !x.sport && x.tmdb.is_some()) {
-            let t = it.tmdb.as_ref().unwrap();
+    let top: Vec<&Item> = {
+        let db = app.meta.read().unwrap();
+        let mut scored: Vec<(f64, &Item)> = vec![];
+        let iter = cat
+            .en_movie_items()
+            .map(|item| (false, "movie", item))
+            .chain(cat.en_series_items().map(|item| (true, "tv", item)));
+        for (is_tv, mt, item) in iter {
+            if item.sport { continue; }
+            let Some(t) = item.tmdb.as_deref() else { continue };
+            let min_vc = if is_tv { 35 } else { 80 };
             let key = format!("{mt}:{t}");
             if seen.contains(&key) || hide.contains(&key) { continue; }
-            if hide_cams && crate::showcase::is_cam_only(app, it) { continue; }
+            if hide_ctx.hide_cams && crate::showcase::is_cam_only(app, item) { continue; }
             let Some(m) = db.get(&key).filter(|m| !m.missing) else { continue };
             if m.vc < min_vc || m.va < 6.0 { continue; }
-            if !prefs.is_empty() && crate::discover::hidden_by(&prefs, &m.g, &m.l, &cat.cat_name(if is_tv { "series" } else { "movie" }, &it.cat), &m.kw, &su) {
+            if !hide_ctx.hide.is_empty()
+                && crate::discover::hidden_by(
+                    &hide_ctx.hide,
+                    &m.g,
+                    &m.l,
+                    &cat.cat_name(if is_tv { "series" } else { "movie" }, &item.cat),
+                    &m.kw,
+                    &hide_ctx.standup,
+                )
+            {
                 continue;
             }
             let sc = tv.score_meta(is_tv, m, cy);
-            scored.push((sc, it));
+            scored.push((sc, item));
         }
-    }
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let top: Vec<&Item> = scored.into_iter().take(limit).map(|x| x.1).collect();
-    drop(db);
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.into_iter().take(limit).map(|x| x.1).collect()
+    };
     top.into_iter().map(|it| app.card_meta(it)).collect()
 }
 
@@ -777,13 +873,28 @@ pub async fn because_you_watched(app: &Arc<App>) -> Vec<Value> {
 /// Taste profile: cross-media genre affinity + local Taste Vector (keywords, directors, cast, era, dislikes)
 /// + parallelized TMDB recommendations/trends/discover + quality + popularity.
 pub async fn for_you(app: Arc<App>) -> Value {
-    let seed_list: Vec<_> = seeds(&app).into_iter().take(12).collect();
+    let a0 = app.clone();
+    let (seed_list, mut tv, missing_local) = match tokio::task::spawn_blocking(move || {
+        let seed_list: Vec<_> = seeds(&a0).into_iter().take(12).collect();
+        if seed_list.is_empty() {
+            return (seed_list, TasteVector::default(), vec![]);
+        }
+        let (tv, missing_local) = build_local_taste(&a0);
+        (seed_list, tv, missing_local)
+    })
+    .await
+    {
+        Ok(x) => x,
+        Err(_) => return json!([]),
+    };
     if seed_list.is_empty() { return json!([]); }
 
-    let (mut tv, missing_local) = build_local_taste(&app);
     // Offline fallback: works instantaneously even with no TMDB key / offline!
     if !app.tmdb.enabled() {
-        return Value::Array(score_local_catalog(&app, &tv, 40));
+        let a = app.clone();
+        return tokio::task::spawn_blocking(move || Value::Array(taste_for_you(&a, 40)))
+            .await
+            .unwrap_or_else(|_| json!([]));
     }
 
     // Only fetch TMDB details for seeds not already indexed in local meta.json
@@ -835,61 +946,65 @@ pub async fn for_you(app: Arc<App>) -> Value {
         disc_tv_futs
     );
 
-    let mut cand: HashMap<String, (Value, String, f64)> = HashMap::new();
-    let add = |cand: &mut HashMap<String, (Value, String, f64)>, list: &[Value], mt: &str, boost: f64| {
-        for r in list {
-            let m = r["media_type"].as_str().unwrap_or(mt).to_string();
-            if m != "movie" && m != "tv" { continue; }
-            let k = format!("{m}:{}", r["id"]);
-            let e = cand.entry(k).or_insert((r.clone(), m, 0.0));
-            e.2 += boost;
+    tokio::task::spawn_blocking(move || {
+        let mut cand: HashMap<String, (Value, String, f64)> = HashMap::new();
+        let add = |cand: &mut HashMap<String, (Value, String, f64)>, list: &[Value], mt: &str, boost: f64| {
+            for r in list {
+                let m = r["media_type"].as_str().unwrap_or(mt).to_string();
+                if m != "movie" && m != "tv" { continue; }
+                let k = format!("{m}:{}", r["id"]);
+                let e = cand.entry(k).or_insert((r.clone(), m, 0.0));
+                e.2 += boost;
+            }
+        };
+        for (mt, w, r) in rec_res {
+            add(&mut cand, r.as_ref().and_then(|r| r["results"].as_array()).map(|a| a.as_slice()).unwrap_or(&[]), &mt, w);
         }
-    };
-    for (mt, w, r) in rec_res {
-        add(&mut cand, r.as_ref().and_then(|r| r["results"].as_array()).map(|a| a.as_slice()).unwrap_or(&[]), &mt, w);
-    }
-    add(&mut cand, &trend_mv, "movie", 0.0);
-    add(&mut cand, &trend_tv, "tv", 0.0);
-    for list in disc_mv { add(&mut cand, &list, "movie", 0.0); }
-    for list in disc_tv { add(&mut cand, &list, "tv", 0.0); }
+        add(&mut cand, &trend_mv, "movie", 0.0);
+        add(&mut cand, &trend_tv, "tv", 0.0);
+        for list in disc_mv { add(&mut cand, &list, "movie", 0.0); }
+        for list in disc_tv { add(&mut cand, &list, "tv", 0.0); }
 
-    let seen = seen_set(&app);
-    let mv_tot: f64 = tv.gw_movie.values().map(|x| x.abs()).sum::<f64>().max(1.0);
-    let tv_tot: f64 = tv.gw_tv.values().map(|x| x.abs()).sum::<f64>().max(1.0);
-    let y = year();
-    let db = app.meta.read().unwrap();
-    let mut scored: Vec<(f64, Value)> = cand.into_iter().filter(|(k, _)| !seen.contains(k)).map(|(k, (r, mt, recs))| {
-        let is_tv = mt == "tv";
-        let (gw, tot) = if is_tv { (&tv.gw_tv, tv_tot) } else { (&tv.gw_movie, mv_tot) };
-        let g: f64 = r["genre_ids"].as_array().into_iter().flatten().filter_map(|x| x.as_i64())
-            .map(|id| gw.get(&id).copied().unwrap_or(0.0)).sum::<f64>() / tot;
-        let d = r["release_date"].as_str().filter(|x| !x.is_empty()).or(r["first_air_date"].as_str()).unwrap_or("0");
-        let yr: i32 = d.get(0..4).and_then(|x| x.parse().ok()).unwrap_or(0);
-        // Enrich TMDB candidate with local Taste Vector signals (keywords, directors, cast, era) when indexed!
-        let local_boost = db.get(&k).filter(|m| !m.missing).map(|m| {
-            let kw_tot = tv.kw_w.values().map(|x| x.abs()).sum::<f64>().max(4.0);
-            let kw_s = (m.kw.iter().map(|id| tv.kw_w.get(id).copied().unwrap_or(0.0)).sum::<f64>() / kw_tot).clamp(-1.2, 1.8);
-            let dir_s = m.dir.iter().map(|n| tv.dir_w.get(&n.to_lowercase()).copied().unwrap_or(0.0)).sum::<f64>().clamp(-2.0, 2.5);
-            let cast_s = m.cast.iter().map(|n| tv.cast_w.get(&n.to_lowercase()).copied().unwrap_or(0.0)).sum::<f64>().clamp(-1.0, 1.5);
-            kw_s * 1.6 + dir_s * 0.8 + cast_s * 0.4
-        }).unwrap_or(0.0);
-        let sc = g * 4.0 + recs * 1.5 + local_boost + (r["popularity"].as_f64().unwrap_or(1.0).max(0.0) + 1.0).log10() * 0.8 + (r["vote_average"].as_f64().unwrap_or(6.0) - 6.5) * 0.6 + if yr >= y - 1 { 0.8 } else { 0.0 };
-        let mut r = r; r["media_type"] = json!(mt); (sc, r)
-    }).collect();
-    drop(db);
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let list: Vec<Value> = scored.into_iter().map(|x| x.1).collect();
-    let mut out = match_results(&app, &list, None, 34);
+        let seen = seen_set(&app);
+        let mv_tot: f64 = tv.gw_movie.values().map(|x| x.abs()).sum::<f64>().max(1.0);
+        let tv_tot: f64 = tv.gw_tv.values().map(|x| x.abs()).sum::<f64>().max(1.0);
+        let kw_tot: f64 = tv.kw_w.values().map(|x| x.abs()).sum::<f64>().max(4.0);
+        let y = year();
+        let db = app.meta.read().unwrap();
+        let mut scored: Vec<(f64, Value)> = cand.into_iter().filter(|(k, _)| !seen.contains(k)).map(|(k, (r, mt, recs))| {
+            let is_tv = mt == "tv";
+            let (gw, tot) = if is_tv { (&tv.gw_tv, tv_tot) } else { (&tv.gw_movie, mv_tot) };
+            let g: f64 = r["genre_ids"].as_array().into_iter().flatten().filter_map(|x| x.as_i64())
+                .map(|id| gw.get(&id).copied().unwrap_or(0.0)).sum::<f64>() / tot;
+            let d = r["release_date"].as_str().filter(|x| !x.is_empty()).or(r["first_air_date"].as_str()).unwrap_or("0");
+            let yr: i32 = d.get(0..4).and_then(|x| x.parse().ok()).unwrap_or(0);
+            // Enrich TMDB candidate with local Taste Vector signals (keywords, directors, cast, era) when indexed!
+            let local_boost = db.get(&k).filter(|m| !m.missing).map(|m| {
+                let kw_s = (m.kw.iter().map(|id| tv.kw_w.get(id).copied().unwrap_or(0.0)).sum::<f64>() / kw_tot).clamp(-1.2, 1.8);
+                let dir_s = m.dir.iter().map(|n| tv.dir_w.get(&n.to_lowercase()).copied().unwrap_or(0.0)).sum::<f64>().clamp(-2.0, 2.5);
+                let cast_s = m.cast.iter().map(|n| tv.cast_w.get(&n.to_lowercase()).copied().unwrap_or(0.0)).sum::<f64>().clamp(-1.0, 1.5);
+                kw_s * 1.6 + dir_s * 0.8 + cast_s * 0.4
+            }).unwrap_or(0.0);
+            let sc = g * 4.0 + recs * 1.5 + local_boost + (r["popularity"].as_f64().unwrap_or(1.0).max(0.0) + 1.0).log10() * 0.8 + (r["vote_average"].as_f64().unwrap_or(6.0) - 6.5) * 0.6 + if yr >= y - 1 { 0.8 } else { 0.0 };
+            let mut r = r; r["media_type"] = json!(mt); (sc, r)
+        }).collect();
+        drop(db);
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let list: Vec<Value> = scored.into_iter().map(|x| x.1).collect();
+        let mut out = match_results(&app, &list, None, 34);
 
-    // Blend in top local Taste Vector catalog discoveries not already returned by TMDB
-    let local_extra = score_local_catalog(&app, &tv, 16);
-    let mut have: HashSet<String> = out.iter().map(|c| format!("{}{}", s(&c["k"]), s(&c["id"]))).collect();
-    for c in local_extra {
-        if out.len() >= 40 { break; }
-        let ck = format!("{}{}", s(&c["k"]), s(&c["id"]));
-        if have.insert(ck) { out.push(c); }
-    }
-    Value::Array(out)
+        // Blend in top local Taste Vector catalog discoveries not already returned by TMDB
+        let local_extra = score_local_catalog(&app, &tv, 16);
+        let mut have: HashSet<String> = out.iter().map(|c| format!("{}{}", s(&c["k"]), s(&c["id"]))).collect();
+        for c in local_extra {
+            if out.len() >= 40 { break; }
+            let ck = format!("{}{}", s(&c["k"]), s(&c["id"]));
+            if have.insert(ck) { out.push(c); }
+        }
+        Value::Array(out)
+    })
+    .await
+    .unwrap_or_else(|_| json!([]))
 }
 
 pub async fn au_providers(app: &Arc<App>, mt: &str) -> Vec<Value> {
@@ -939,40 +1054,72 @@ pub fn new_episodes(app: &App) -> Vec<Value> {
 }
 
 pub async fn hero(app: Arc<App>) -> Value {
-    let mut items: Vec<Value> = vec![];
-    if app.tmdb.enabled() {
-        items = match_results(&app, &app.tmdb.pages("/trending/all/day", 2, crate::tmdb::NO, 3 * TTL_H).await, None, 12).into_iter()
-            .filter(|x| !s(&x["backdrop"]).is_empty() && !s(&x["overview"]).is_empty()).collect();
-    }
-    if items.len() < 3 { items = buzz(&app, true, 40).into_iter().filter(|x| !s(&x["backdrop"]).is_empty()).take(8).collect(); }
-    Value::Array(items.into_iter().take(6).collect())
+    let trending = if app.tmdb.enabled() {
+        Some(app.tmdb.pages("/trending/all/day", 2, crate::tmdb::NO, 3 * TTL_H).await)
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut items: Vec<Value> = vec![];
+        if let Some(tr) = trending {
+            items = match_results(&app, &tr, None, 12)
+                .into_iter()
+                .filter(|x| !s(&x["backdrop"]).is_empty() && !s(&x["overview"]).is_empty())
+                .collect();
+        }
+        if items.len() < 3 {
+            items = buzz(&app, true, 40)
+                .into_iter()
+                .filter(|x| !s(&x["backdrop"]).is_empty())
+                .take(8)
+                .collect();
+        }
+        Value::Array(items.into_iter().take(6).collect())
+    })
+    .await
+    .unwrap_or_else(|_| json!([]))
 }
 
 /// The shared (non-personal) part of Home. Pre-warmed in the background.
 pub async fn home_shared(app: Arc<App>) -> Value {
-    let mut r = vec![];
-    if app.tmdb.enabled() {
+    let tmdb_data = if app.tmdb.enabled() {
         let t = &app.tmdb;
-        let (top, tm, tt, np, ptv, pm, tr) = tokio::join!(t.pages("/trending/all/day", 3, crate::tmdb::NO, 3 * TTL_H), t.pages("/trending/movie/week", 5, crate::tmdb::NO, 3 * TTL_H), t.pages("/trending/tv/week", 5, crate::tmdb::NO, 3 * TTL_H),
-            t.pages("/movie/now_playing", 4, [sp("region", "AU")], 3 * TTL_H), t.pages("/tv/popular", 5, crate::tmdb::NO, 3 * TTL_H), t.pages("/movie/popular", 5, [sp("region", "AU")], 3 * TTL_H), t.pages("/movie/top_rated", 3, crate::tmdb::NO, 3 * TTL_H));
-        let top10 = match_results(&app, &top, None, 10);
-        if top10.len() >= 5 { r.push(json!({ "id": "top10", "title": "Top 10 Today", "items": top10, "style": "top10" })); }
-        r.push(row("trend-movies", "Trending Movies", match_results(&app, &tm, Some("movie"), 40)));
-        r.push(row("trend-tv", "Trending Series", match_results(&app, &tt, Some("tv"), 40)));
-        r.push(json!({ "id": "sports-slot" }));
-        r.push(row("in-cinemas", "Fresh From Cinemas", match_results(&app, &np, Some("movie"), 40)));
-        r.push(row("popular-tv", "Popular Series", match_results(&app, &ptv, Some("tv"), 40)));
-        r.push(row("popular-movies", "Popular Movies", match_results(&app, &pm, Some("movie"), 40)));
-        r.push(row("acclaimed", "Critically Acclaimed", match_results(&app, &tr, Some("movie"), 40)));
+        Some(tokio::join!(
+            t.pages("/trending/all/day", 3, crate::tmdb::NO, 3 * TTL_H),
+            t.pages("/trending/movie/week", 5, crate::tmdb::NO, 3 * TTL_H),
+            t.pages("/trending/tv/week", 5, crate::tmdb::NO, 3 * TTL_H),
+            t.pages("/movie/now_playing", 4, [sp("region", "AU")], 3 * TTL_H),
+            t.pages("/tv/popular", 5, crate::tmdb::NO, 3 * TTL_H),
+            t.pages("/movie/popular", 5, [sp("region", "AU")], 3 * TTL_H),
+            t.pages("/movie/top_rated", 3, crate::tmdb::NO, 3 * TTL_H)
+        ))
     } else {
-        r.push(row("buzz-movies", "New & Highly Rated Movies", buzz(&app, false, 40)));
-        r.push(row("buzz-tv", "New & Highly Rated Series", buzz(&app, true, 40)));
-        r.push(json!({ "id": "sports-slot" }));
-        r.push(row("imdb", "IMDb Top 250", from_category(&app, false, crate::re!(r"(?i)IMDB TOP 250"), 40, true)));
-    }
-    r.push(row("new-movies", "Recently Added Movies", recent(&app, false, 40)));
-    r.push(row("new-series", "Recently Updated Series", recent(&app, true, 40)));
-    Value::Array(r)
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut r = vec![];
+        if let Some((top, tm, tt, np, ptv, pm, tr)) = tmdb_data {
+            let top10 = match_results(&app, &top, None, 10);
+            if top10.len() >= 5 { r.push(json!({ "id": "top10", "title": "Top 10 Today", "items": top10, "style": "top10" })); }
+            r.push(row("trend-movies", "Trending Movies", match_results(&app, &tm, Some("movie"), 40)));
+            r.push(row("trend-tv", "Trending Series", match_results(&app, &tt, Some("tv"), 40)));
+            r.push(json!({ "id": "sports-slot" }));
+            r.push(row("in-cinemas", "Fresh From Cinemas", match_results(&app, &np, Some("movie"), 40)));
+            r.push(row("popular-tv", "Popular Series", match_results(&app, &ptv, Some("tv"), 40)));
+            r.push(row("popular-movies", "Popular Movies", match_results(&app, &pm, Some("movie"), 40)));
+            r.push(row("acclaimed", "Critically Acclaimed", match_results(&app, &tr, Some("movie"), 40)));
+        } else {
+            r.push(row("buzz-movies", "New & Highly Rated Movies", buzz(&app, false, 40)));
+            r.push(row("buzz-tv", "New & Highly Rated Series", buzz(&app, true, 40)));
+            r.push(json!({ "id": "sports-slot" }));
+            r.push(row("imdb", "IMDb Top 250", from_category(&app, false, crate::re!(r"(?i)IMDB TOP 250"), 40, true)));
+        }
+        r.push(row("new-movies", "Recently Added Movies", recent(&app, false, 40)));
+        r.push(row("new-series", "Recently Updated Series", recent(&app, true, 40)));
+        Value::Array(r)
+    })
+    .await
+    .unwrap_or_else(|_| json!([]))
 }
 
 pub async fn home(app: &Arc<App>) -> Value {
@@ -1002,63 +1149,119 @@ pub async fn home(app: &Arc<App>) -> Value {
         if id == "sports-slot" { out.extend(au.iter().take(3).cloned()); }
         if id == "popular-tv" { out.extend(byw.iter().skip(1).cloned()); }
     }
-    Value::Array(out.into_iter().filter(|r| r["id"] == "sports-slot" || r["items"].as_array().map_or(false, |a| !a.is_empty())).collect())
+    Value::Array(out.into_iter().filter(|r| r["id"] == "sports-slot" || r["items"].as_array().is_some_and(|a| !a.is_empty())).collect())
 }
 
 pub async fn movies(app: Arc<App>) -> Value {
-    let mut r = vec![]; let t = &app.tmdb;
-    if t.enabled() {
-        let (a, b, c) = tokio::join!(t.pages("/trending/movie/week", 5, crate::tmdb::NO, 3 * TTL_H), t.pages("/movie/now_playing", 4, [sp("region", "AU")], 3 * TTL_H), t.pages("/movie/popular", 5, [sp("region", "AU")], 3 * TTL_H));
-        r.push(row("m-trend", "Trending This Week", match_results(&app, &a, Some("movie"), 40)));
-        r.push(row("m-cinema", "Fresh From Cinemas", match_results(&app, &b, Some("movie"), 40)));
-        r.push(row("m-pop", "Popular Right Now", match_results(&app, &c, Some("movie"), 40)));
-    } else { r.push(row("m-buzz", "New & Highly Rated", buzz(&app, false, 40))); }
-    r.push(row("m-new", "Recently Added", recent(&app, false, 40)));
-    if t.enabled() { r.extend(au_providers(&app, "movie").await); }
-    // Movies in 4K: include any movie with a non-CAM 4K primary OR 4K variant (even if primary is HD!).
-    let cat = app.catalog();
-    let mut uhd_movies: Vec<&Item> = cat.movies.iter()
-        .filter(|x| x.en && !x.sport && !x.poster.is_empty()
-            && ((!x.cam && x.uhd) || x.variants.iter().any(|v| !v.cam && v.uhd))
-            && !crate::discover::hidden_item(&app, x))
-        .collect();
-    uhd_movies.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| b.rating.total_cmp(&a.rating)));
-    r.push(row("m-4k", "In 4K", uhd_movies.into_iter().take(40).map(|x| app.card_meta(x)).collect()));
-    if t.enabled() {
+    let tmdb_data = if app.tmdb.enabled() {
+        let t = &app.tmdb;
         let y = year();
-        let futs = MOVIE_GENRE_ROWS.iter().map(|(g, _)| t.pages("/discover/movie", 3, [sp("with_genres", &g.to_string()), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "150"), sp("primary_release_date.gte", &format!("{}-01-01", y - 6))], 12 * TTL_H));
-        let res = futures_util::future::join_all(futs).await;
-        for ((g, name), list) in MOVIE_GENRE_ROWS.iter().zip(res) { r.push(row(&format!("m-g{g}"), name, match_results(&app, &list, Some("movie"), 40))); }
-        r.push(row("m-top", "All-Time Greats", match_results(&app, &t.pages("/movie/top_rated", 4, crate::tmdb::NO, 3 * TTL_H).await, Some("movie"), 40)));
+        let genre_futs = futures_util::future::join_all(MOVIE_GENRE_ROWS.iter().map(|(g, _)| {
+            t.pages("/discover/movie", 3, [sp("with_genres", &g.to_string()), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "150"), sp("primary_release_date.gte", &format!("{}-01-01", y - 6))], 12 * TTL_H)
+        }));
+        Some(tokio::join!(
+            t.pages("/trending/movie/week", 5, crate::tmdb::NO, 3 * TTL_H),
+            t.pages("/movie/now_playing", 4, [sp("region", "AU")], 3 * TTL_H),
+            t.pages("/movie/popular", 5, [sp("region", "AU")], 3 * TTL_H),
+            au_providers(&app, "movie"),
+            genre_futs,
+            t.pages("/movie/top_rated", 4, crate::tmdb::NO, 3 * TTL_H)
+        ))
     } else {
-        for g in ["ACTION", "THRILLER", "COMEDY", "SCIENCE FICTION", "HORROR", "DRAMA", "FAMILY", "DOCUMENTARIES"] {
-            let re = regex::Regex::new(&format!("(?i)^EN - {g}$")).unwrap();
-            r.push(row(&format!("m-c{g}"), &crate::util::title_case(&g.to_lowercase()), from_category(&app, false, &re, 40, false)));
+        None
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let mut r = vec![];
+        let cat = app.catalog();
+        let hide_ctx = crate::discover::HideCtx::load(&app);
+
+        if let Some((a, b, c, au, genre_res, top_rated)) = tmdb_data {
+            r.push(row("m-trend", "Trending This Week", match_results(&app, &a, Some("movie"), 40)));
+            r.push(row("m-cinema", "Fresh From Cinemas", match_results(&app, &b, Some("movie"), 40)));
+            r.push(row("m-pop", "Popular Right Now", match_results(&app, &c, Some("movie"), 40)));
+            r.push(row("m-new", "Recently Added", recent(&app, false, 40)));
+            r.extend(au);
+            // Movies in 4K: hoisted hide_ctx + db read guard over EN movies only!
+            let mut uhd_movies: Vec<&Item> = {
+                let db = app.meta.read().unwrap();
+                cat.en_movie_items()
+                    .filter(|x| !x.sport && !x.poster.is_empty()
+                        && ((!x.cam && x.uhd) || x.variants.iter().any(|v| !v.cam && v.uhd))
+                        && !hide_ctx.is_hidden(&app, &cat, &db, x))
+                    .collect()
+            };
+            uhd_movies.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| b.rating.total_cmp(&a.rating)));
+            r.push(row("m-4k", "In 4K", uhd_movies.into_iter().take(40).map(|x| app.card_meta(x)).collect()));
+            for ((g, name), list) in MOVIE_GENRE_ROWS.iter().zip(genre_res) {
+                r.push(row(&format!("m-g{g}"), name, match_results(&app, &list, Some("movie"), 40)));
+            }
+            r.push(row("m-top", "All-Time Greats", match_results(&app, &top_rated, Some("movie"), 40)));
+        } else {
+            r.push(row("m-buzz", "New & Highly Rated", buzz(&app, false, 40)));
+            r.push(row("m-new", "Recently Added", recent(&app, false, 40)));
+            let mut uhd_movies: Vec<&Item> = {
+                let db = app.meta.read().unwrap();
+                cat.en_movie_items()
+                    .filter(|x| !x.sport && !x.poster.is_empty()
+                        && ((!x.cam && x.uhd) || x.variants.iter().any(|v| !v.cam && v.uhd))
+                        && !hide_ctx.is_hidden(&app, &cat, &db, x))
+                    .collect()
+            };
+            uhd_movies.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| b.rating.total_cmp(&a.rating)));
+            r.push(row("m-4k", "In 4K", uhd_movies.into_iter().take(40).map(|x| app.card_meta(x)).collect()));
+            for g in ["ACTION", "THRILLER", "COMEDY", "SCIENCE FICTION", "HORROR", "DRAMA", "FAMILY", "DOCUMENTARIES"] {
+                let re = regex::Regex::new(&format!("(?i)^EN - {g}$")).unwrap();
+                r.push(row(&format!("m-c{g}"), &crate::util::title_case(&g.to_lowercase()), from_category(&app, false, &re, 40, false)));
+            }
         }
-    }
-    let mut sp_items: Vec<&Item> = cat.movies.iter().filter(|x| x.sport && !x.poster.is_empty()).collect();
-    sp_items.sort_by(|a, b| b.added.cmp(&a.added));
-    r.push(row("m-sport", "Sports Replays & Fights", sp_items.into_iter().take(40).map(|x| app.card(x, None)).collect()));
-    rows_nonempty(r)
+        let mut sp_items: Vec<&Item> = cat.movies.iter().filter(|x| x.sport && !x.poster.is_empty()).collect();
+        sp_items.sort_by_key(|x| std::cmp::Reverse(x.added));
+        r.push(row("m-sport", "Sports Replays & Fights", sp_items.into_iter().take(40).map(|x| app.card(x, None)).collect()));
+        rows_nonempty(r)
+    })
+    .await
+    .unwrap_or_else(|_| json!([]))
 }
 
 pub async fn series(app: Arc<App>) -> Value {
-    let mut r = vec![]; let t = &app.tmdb;
-    if t.enabled() {
-        let (a, b, c) = tokio::join!(t.pages("/trending/tv/week", 5, crate::tmdb::NO, 3 * TTL_H), t.pages("/tv/on_the_air", 4, crate::tmdb::NO, 3 * TTL_H), t.pages("/tv/popular", 5, crate::tmdb::NO, 3 * TTL_H));
-        r.push(row("s-trend", "Trending This Week", match_results(&app, &a, Some("tv"), 40)));
-        r.push(row("s-air", "New Episodes This Week", match_results(&app, &b, Some("tv"), 40)));
-        r.push(row("s-pop", "Popular Right Now", match_results(&app, &c, Some("tv"), 40)));
-    } else { r.push(row("s-buzz", "New & Highly Rated", buzz(&app, true, 40))); }
-    r.push(row("s-new", "Recently Updated", recent(&app, true, 40)));
-    if t.enabled() { r.extend(au_providers(&app, "tv").await); }
-    if t.enabled() {
-        let futs = TV_GENRE_ROWS.iter().map(|(g, _)| t.pages("/discover/tv", 3, [sp("with_genres", &g.to_string()), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "80"), sp("with_original_language", "en")], 12 * TTL_H));
-        let res = futures_util::future::join_all(futs).await;
-        for ((g, name), list) in TV_GENRE_ROWS.iter().zip(res) { r.push(row(&format!("s-g{g}"), name, match_results(&app, &list, Some("tv"), 40))); }
-        r.push(row("s-top", "All-Time Greats", match_results(&app, &t.pages("/tv/top_rated", 4, crate::tmdb::NO, 3 * TTL_H).await, Some("tv"), 40)));
-    }
-    rows_nonempty(r)
+    let tmdb_data = if app.tmdb.enabled() {
+        let t = &app.tmdb;
+        let genre_futs = futures_util::future::join_all(TV_GENRE_ROWS.iter().map(|(g, _)| {
+            t.pages("/discover/tv", 3, [sp("with_genres", &g.to_string()), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "80"), sp("with_original_language", "en")], 12 * TTL_H)
+        }));
+        Some(tokio::join!(
+            t.pages("/trending/tv/week", 5, crate::tmdb::NO, 3 * TTL_H),
+            t.pages("/tv/on_the_air", 4, crate::tmdb::NO, 3 * TTL_H),
+            t.pages("/tv/popular", 5, crate::tmdb::NO, 3 * TTL_H),
+            au_providers(&app, "tv"),
+            genre_futs,
+            t.pages("/tv/top_rated", 4, crate::tmdb::NO, 3 * TTL_H)
+        ))
+    } else {
+        None
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let mut r = vec![];
+        if let Some((a, b, c, au, genre_res, top_rated)) = tmdb_data {
+            r.push(row("s-trend", "Trending This Week", match_results(&app, &a, Some("tv"), 40)));
+            r.push(row("s-air", "New Episodes This Week", match_results(&app, &b, Some("tv"), 40)));
+            r.push(row("s-pop", "Popular Right Now", match_results(&app, &c, Some("tv"), 40)));
+            r.push(row("s-new", "Recently Updated", recent(&app, true, 40)));
+            r.extend(au);
+            for ((g, name), list) in TV_GENRE_ROWS.iter().zip(genre_res) {
+                r.push(row(&format!("s-g{g}"), name, match_results(&app, &list, Some("tv"), 40)));
+            }
+            r.push(row("s-top", "All-Time Greats", match_results(&app, &top_rated, Some("tv"), 40)));
+        } else {
+            r.push(row("s-buzz", "New & Highly Rated", buzz(&app, true, 40)));
+            r.push(row("s-new", "Recently Updated", recent(&app, true, 40)));
+        }
+        rows_nonempty(r)
+    })
+    .await
+    .unwrap_or_else(|_| json!([]))
 }
 
 #[cfg(test)]
@@ -1141,6 +1344,11 @@ mod tests {
             ..Default::default()
         };
         assert!(tv.score_meta(false, &match_film, 2026) > tv.score_meta(false, &horror_film, 2026) + 5.0);
+        let like_bonus = tv.affinity_bonus(false, &match_film, 2026);
+        let hate_bonus = tv.affinity_bonus(false, &horror_film, 2026);
+        assert!(like_bonus > 0.0 && like_bonus <= 1.5, "like_bonus={like_bonus}");
+        assert!((-0.8..0.0).contains(&hate_bonus), "hate_bonus={hate_bonus}");
+        assert!(TasteVector::default().affinity_bonus(false, &match_film, 2026) == 0.0);
     }
 
     #[test]

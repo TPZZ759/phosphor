@@ -37,7 +37,8 @@ function invalidateCache(...prefixes) {
 
 async function api(path, opts = {}) {
   const init = {};
-  if (opts.body) { init.method = 'POST'; init.headers = { 'Content-Type': 'application/json' }; init.body = JSON.stringify(opts.body); }
+  if (opts.method) init.method = opts.method;
+  if (opts.body) { init.method = init.method || 'POST'; init.headers = { 'Content-Type': 'application/json' }; init.body = JSON.stringify(opts.body); }
   if (opts.signal) init.signal = opts.signal;
   const res = await fetch(path, init);
   if (res.status === 503) { const j = await res.json(); const e = new Error('loading'); e.loading = true; e.info = j; throw e; }
@@ -79,6 +80,7 @@ function mountOverlay(node) {
 document.addEventListener('fullscreenchange', () => {
   mountOverlay($('#toast'));
   mountOverlay($('#alertsStack'));
+  mountOverlay($('#cmdk'));
 });
 function toast(msg) {
   const t = $('#toast'); mountOverlay(t); t.textContent = msg; t.classList.add('on');
@@ -144,6 +146,7 @@ const I = {
   volLow: '<svg viewBox="0 0 24 24"><path d="M4 9.5h4L13 5v14l-5-4.5H4z" fill="currentColor"/><path d="M16.5 8.5a5 5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   mute: '<svg viewBox="0 0 24 24"><path d="M4 9.5h4L13 5v14l-5-4.5H4z" fill="currentColor"/><path d="M17 9.5l5 5M22 9.5l-5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   pip: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor"/></svg>',
+  mini: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.9"/><rect x="12" y="12" width="7" height="6" rx="1.2" fill="currentColor"/><path d="M7 8l4 4M11 8v4H7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   tune: '<svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M4 12h6M14 12h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="currentColor"/><circle cx="8" cy="17" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/></svg>',
   help: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.5 9.5a2.6 2.6 0 0 1 5 .8c0 1.7-2.5 2-2.5 3.4M12 17v.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   star: '<svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.8z" fill="currentColor"/></svg>',
@@ -648,6 +651,107 @@ async function pageBrowse(kind) {
   wireRows();
 }
 
+function createCatalogGrid(cfg) {
+  const {
+    bodySel, metaSel, itemsSel, sentinelSel,
+    metaId = '', itemsId = '',
+    isActive = () => true,
+    fetchPage,
+    formatMeta,
+    isDone = (r, pg) => (typeof r.more === 'boolean' ? !r.more : (pg + 1) * (r.per || 60) >= (r.total || 0)),
+    renderItem = (it, mode) => (mode === 'list' ? richCard(it) : poster(it)),
+    gridClass = (mode) => (mode === 'list' ? 'rich-list' : 'grid'),
+    emptyText = 'Nothing matches those filters.',
+    onLoaded = null,
+    onEnterGrid = null,
+    rootMargin = '800px',
+  } = cfg;
+  const myRoute = routeGen;
+  let page = 0; let loading = false; let done = false; let reqId = 0; let curItems = [];
+
+  const getMetaEl = () => (metaSel ? $(metaSel) : (metaId ? $('#' + metaId) : null));
+  const getItemsEl = () => (itemsSel ? $(itemsSel) : (itemsId ? $('#' + itemsId) : null));
+  const getSentinel = () => (sentinelSel ? $(sentinelSel) : null);
+
+  const paint = (items, append) => {
+    const mode = getViewMode();
+    const host = getItemsEl(); if (!host) return;
+    if (!append) {
+      host.className = gridClass(mode);
+      host.innerHTML = items.length ? items.map((it) => renderItem(it, mode)).join('') : `<div class="empty" style="grid-column:1/-1">${esc(emptyText)}</div>`;
+    } else if (items.length) {
+      host.insertAdjacentHTML('beforeend', items.map((it) => renderItem(it, mode)).join(''));
+    }
+  };
+
+  const load = async (pg, reset) => {
+    if (loading && !reset) return;
+    loading = true;
+    const myReq = ++reqId;
+    const sen = getSentinel();
+    if (sen) sen.innerHTML = '';
+    if (reset) {
+      page = 0; done = false; curItems = [];
+      if (bodySel) {
+        const body = $(bodySel); if (!body) { loading = false; return; }
+        body.innerHTML = `<div class="browse-meta" id="${esc(metaId)}">Loading…</div><div id="${esc(itemsId)}" class="${esc(gridClass(getViewMode()))}"></div>`;
+      } else {
+        const host = getItemsEl(); if (host) host.innerHTML = '';
+        const meta = getMetaEl(); if (meta) meta.innerHTML = 'Loading…';
+      }
+    }
+    try {
+      const r = await fetchPage(pg, routeAbort?.signal);
+      if (myReq !== reqId || myRoute !== routeGen || !isActive()) return;
+      const items = r?.items || [];
+      curItems = reset ? items : curItems.concat(items);
+      const meta = getMetaEl();
+      if (meta && formatMeta) meta.innerHTML = formatMeta(r);
+      paint(items, !reset);
+      if (onLoaded) onLoaded(r, reset);
+      page = pg;
+      done = isDone(r, pg);
+    } catch (e) {
+      if (isAbort(e) || myRoute !== routeGen || myReq !== reqId || !isActive()) return;
+      if (reset) {
+        const meta = getMetaEl(); if (meta) meta.innerHTML = '';
+      }
+      const s = getSentinel();
+      if (s) {
+        s.innerHTML = '<div class="browse-retry"><button type="button" class="btn btn-ghost btn-sm" data-grid-retry>Could not load titles · Try again</button></div>';
+        const btn = $('[data-grid-retry]', s);
+        if (btn) btn.onclick = () => load(pg, reset);
+      }
+    } finally {
+      if (myReq === reqId) loading = false;
+    }
+  };
+
+  const pause = () => {
+    reqId++; loading = false; done = true; curItems = [];
+    const s = getSentinel(); if (s) s.innerHTML = '';
+  };
+
+  const wireViewToggle = (scope = view) => {
+    $$('[data-vmode]', scope).forEach((b) => (b.onclick = () => {
+      setViewMode(b.dataset.vmode);
+      $$('[data-vmode]', scope).forEach((x) => x.classList.toggle('on', x === b));
+      if (isActive()) paint(curItems, false);
+      else if (onEnterGrid) onEnterGrid();
+    }));
+  };
+
+  const sen = getSentinel();
+  if (sen) {
+    const io = trackObserver(new IntersectionObserver((ents) => {
+      if (ents[0]?.isIntersecting && isActive() && !done && !loading) load(page + 1, false);
+    }, { rootMargin }));
+    io.observe(sen);
+  }
+
+  return { load, reset: () => load(0, true), pause, paint: () => paint(curItems, false), wireViewToggle };
+}
+
 let docsState = { mode: 'curated', kind: 'all', topic: '', platform: '', country: '', decade: '', rmin: '', rt: '', format: '', uhd: false, unwatched: false, sort: 'popular', q: '' };
 async function pageDocs() {
   const my = routeGen;
@@ -699,7 +803,6 @@ async function pageDocs() {
     <div id="docsBody"></div><div id="docsMore" class="more-sentinel"></div></div>`;
   wireHero(heroItems, (i, h) => h.docTopics?.[0] ? `Documentary · ${h.docTopics[0]}` : 'Acclaimed Documentary');
 
-  let page = 0; let loading = false; let done = false; let reqId = 0; let curItems = [];
   const buildParams = (pg) => {
     const q = new URLSearchParams({ kind: docsState.kind, sort: docsState.sort, page: String(pg), per: '60' });
     if (docsState.q.trim()) q.set('q', docsState.q.trim());
@@ -714,56 +817,33 @@ async function pageDocs() {
     if (docsState.unwatched) q.set('unwatched', '1');
     return q;
   };
-  const renderGridItems = (items, append) => {
-    const mode = getViewMode();
-    const host = $('#docsItems');
-    if (!host) return;
-    if (!append) {
-      host.className = mode === 'list' ? 'rich-list' : 'grid';
-      host.innerHTML = items.length ? items.map(mode === 'list' ? richCard : poster).join('') : '<div class="empty" style="grid-column:1/-1">No documentaries match those filters. Try widening the topic or year.</div>';
-    } else {
-      host.insertAdjacentHTML('beforeend', items.map(mode === 'list' ? richCard : poster).join(''));
-    }
+  const syncActive = () => {
+    $$('[data-dmode]').forEach((b) => b.classList.toggle('on', b.dataset.dmode === 'curated' ? docsState.mode === 'curated' : (docsState.mode === 'grid' && docsState.kind === b.dataset.dmode)));
+    $$('[data-dt]').forEach((b) => b.classList.toggle('on', docsState.mode === 'grid' && docsState.topic === b.dataset.dt));
   };
-  const loadGrid = async (pg, reset) => {
-    if (loading && !reset) return;
-    loading = true;
-    const my = ++reqId;
-    const body = $('#docsBody'); if (!body) return;
-    if (reset) {
-      page = 0; done = false; curItems = [];
-      body.innerHTML = '<div class="browse-meta" id="docsMeta">Loading…</div><div id="docsItems" class="grid"></div>';
-    }
-    try {
-      const r = await api(`/api/docs/browse?${buildParams(pg)}`);
-      if (my !== reqId || docsState.mode !== 'grid') return;
-      const items = r.items || [];
-      curItems = reset ? items : curItems.concat(items);
+  const grid = createCatalogGrid({
+    bodySel: '#docsBody', metaId: 'docsMeta', itemsId: 'docsItems', sentinelSel: '#docsMore',
+    isActive: () => docsState.mode === 'grid',
+    fetchPage: (pg, signal) => api(`/api/docs/browse?${buildParams(pg)}`, { signal }),
+    formatMeta: (r) => {
       const f = r.facets || {};
       const stats = [`<b>${(r.total || 0).toLocaleString()}</b> documentar${r.total === 1 ? 'y' : 'ies'}`];
       if (f.movies != null && f.series != null) stats.push(`${f.movies.toLocaleString()} movies · ${f.series.toLocaleString()} series`);
       if (f.uhd) stats.push(`${f.uhd} in 4K`);
-      if ($('#docsMeta')) $('#docsMeta').innerHTML = `<div class="browse-stats">${stats.join(' · ')}</div>`;
-      renderGridItems(items, !reset);
-      page = pg;
-      done = (pg + 1) * (r.per || 60) >= (r.total || 0);
-    } finally {
-      if (my === reqId) loading = false;
-    }
-  };
+      return `<div class="browse-stats">${stats.join(' · ')}</div>`;
+    },
+    emptyText: 'No documentaries match those filters. Try widening the topic or year.',
+    onEnterGrid: () => { docsState.mode = 'grid'; syncActive(); drawBody(); },
+  });
   const drawBody = () => {
     const body = $('#docsBody'); if (!body) return;
     if (docsState.mode === 'curated') {
-      done = true; curItems = [];
+      grid.pause();
       body.innerHTML = (d.rows || []).map(renderRow).join('') || '<div class="empty">No documentaries found in your library yet.</div>';
       wireRows();
       return;
     }
-    loadGrid(0, true);
-  };
-  const syncActive = () => {
-    $$('[data-dmode]').forEach((b) => b.classList.toggle('on', b.dataset.dmode === 'curated' ? docsState.mode === 'curated' : (docsState.mode === 'grid' && docsState.kind === b.dataset.dmode)));
-    $$('[data-dt]').forEach((b) => b.classList.toggle('on', docsState.mode === 'grid' && docsState.topic === b.dataset.dt));
+    grid.reset();
   };
   $$('[data-dmode]').forEach((b) => (b.onclick = () => {
     const m = b.dataset.dmode;
@@ -786,14 +866,7 @@ async function pageDocs() {
     docsState = { mode: 'curated', kind: 'all', topic: '', platform: '', country: '', decade: '', rmin: '', rt: '', format: '', uhd: false, unwatched: false, sort: 'popular', q: '' };
     pageDocs();
   };
-  $$('[data-vmode]', view).forEach((b) => (b.onclick = () => {
-    setViewMode(b.dataset.vmode);
-    $$('[data-vmode]', view).forEach((x) => x.classList.toggle('on', x === b));
-    if (docsState.mode === 'grid') renderGridItems(curItems, false);
-    else { docsState.mode = 'grid'; syncActive(); drawBody(); }
-  }));
-  const io = trackObserver(new IntersectionObserver((ents) => { if (ents[0].isIntersecting && docsState.mode === 'grid' && !done && !loading) loadGrid(page + 1, false); }, { rootMargin: '800px' }));
-  io.observe($('#docsMore'));
+  grid.wireViewToggle(view);
   drawBody();
 }
 
@@ -856,7 +929,6 @@ async function pageAnime() {
     <div id="animeBody"></div><div id="animeMore" class="more-sentinel"></div></div>`;
   wireHero(heroItems, (i, h) => h.k === 'm' ? 'Acclaimed Anime Film' : h.year >= 2024 ? `New & Trending Anime · ${h.year}` : `#${i + 1} Trending Anime`);
 
-  let page = 0; let loading = false; let done = false; let reqId = 0; let curItems = [];
   const buildParams = (pg) => {
     const q = new URLSearchParams({ kind: animeState.kind, sort: animeState.sort, page: String(pg), per: '60' });
     if (animeState.q.trim()) q.set('q', animeState.q.trim());
@@ -871,57 +943,34 @@ async function pageAnime() {
     if (animeState.noFiller) q.set('noFiller', '1');
     return q;
   };
-  const renderGridItems = (items, append) => {
-    const mode = getViewMode();
-    const host = $('#animeItems');
-    if (!host) return;
-    if (!append) {
-      host.className = mode === 'list' ? 'rich-list' : 'grid';
-      host.innerHTML = items.length ? items.map(mode === 'list' ? richCard : poster).join('') : '<div class="empty" style="grid-column:1/-1">No anime matches those filters. Try widening the genre or status.</div>';
-    } else {
-      host.insertAdjacentHTML('beforeend', items.map(mode === 'list' ? richCard : poster).join(''));
-    }
+  const syncActive = () => {
+    $$('[data-amode]').forEach((b) => b.classList.toggle('on', b.dataset.amode === 'curated' ? animeState.mode === 'curated' : (animeState.mode === 'grid' && animeState.kind === b.dataset.amode)));
+    $$('[data-ag]').forEach((b) => b.classList.toggle('on', animeState.mode === 'grid' && animeState.g === b.dataset.ag));
   };
-  const loadGrid = async (pg, reset) => {
-    if (loading && !reset) return;
-    loading = true;
-    const my = ++reqId;
-    const body = $('#animeBody'); if (!body) return;
-    if (reset) {
-      page = 0; done = false; curItems = [];
-      body.innerHTML = '<div class="browse-meta" id="animeMeta">Loading…</div><div id="animeItems" class="grid"></div>';
-    }
-    try {
-      const r = await api(`/api/anime/browse?${buildParams(pg)}`);
-      if (my !== reqId || animeState.mode !== 'grid') return;
-      const items = r.items || [];
-      curItems = reset ? items : curItems.concat(items);
+  const grid = createCatalogGrid({
+    bodySel: '#animeBody', metaId: 'animeMeta', itemsId: 'animeItems', sentinelSel: '#animeMore',
+    isActive: () => animeState.mode === 'grid',
+    fetchPage: (pg, signal) => api(`/api/anime/browse?${buildParams(pg)}`, { signal }),
+    formatMeta: (r) => {
       const f = r.facets || {};
       const bits = [`<b>${(r.total || 0).toLocaleString()}</b> anime title${r.total === 1 ? '' : 's'}`];
       if (f.series != null && f.movies != null) bits.push(`${f.series} series · ${f.movies} films`);
       if (f.verified) bits.push(`${f.verified} verified dubs`);
       if (f.uhd) bits.push(`${f.uhd} in 4K`);
-      if ($('#animeMeta')) $('#animeMeta').innerHTML = `<div class="browse-stats">${bits.join(' · ')}</div>`;
-      renderGridItems(items, !reset);
-      page = pg;
-      done = (pg + 1) * (r.per || 60) >= (r.total || 0);
-    } finally {
-      if (my === reqId) loading = false;
-    }
-  };
+      return `<div class="browse-stats">${bits.join(' · ')}</div>`;
+    },
+    emptyText: 'No anime matches those filters. Try widening the genre or status.',
+    onEnterGrid: () => { animeState.mode = 'grid'; syncActive(); drawBody(); },
+  });
   const drawBody = () => {
     const body = $('#animeBody'); if (!body) return;
     if (animeState.mode === 'curated') {
-      done = true; curItems = [];
+      grid.pause();
       body.innerHTML = (d.rows || []).map(renderRow).join('') || '<div class="empty">No anime found in your library yet.</div>';
       wireRows();
       return;
     }
-    loadGrid(0, true);
-  };
-  const syncActive = () => {
-    $$('[data-amode]').forEach((b) => b.classList.toggle('on', b.dataset.amode === 'curated' ? animeState.mode === 'curated' : (animeState.mode === 'grid' && animeState.kind === b.dataset.amode)));
-    $$('[data-ag]').forEach((b) => b.classList.toggle('on', animeState.mode === 'grid' && animeState.g === b.dataset.ag));
+    grid.reset();
   };
   $$('[data-amode]').forEach((b) => (b.onclick = () => {
     const m = b.dataset.amode;
@@ -941,14 +990,7 @@ async function pageAnime() {
   $('#aUnw').onchange = (e) => { animeState.unwatched = e.target.checked; animeState.mode = 'grid'; syncActive(); drawBody(); };
   $('#aSort').onchange = (e) => { animeState.sort = e.target.value; animeState.mode = 'grid'; syncActive(); drawBody(); };
   $('#aReset').onclick = () => { animeState = { mode: 'curated', kind: 'all', g: '', q: '', decade: '', rmin: '', platform: '', status: '', dub: '', noFiller: false, uhd: false, unwatched: false, sort: 'popular' }; pageAnime(); };
-  $$('[data-vmode]', view).forEach((b) => (b.onclick = () => {
-    setViewMode(b.dataset.vmode);
-    $$('[data-vmode]', view).forEach((x) => x.classList.toggle('on', x === b));
-    if (animeState.mode === 'grid') renderGridItems(curItems, false);
-    else { animeState.mode = 'grid'; syncActive(); drawBody(); }
-  }));
-  const io = trackObserver(new IntersectionObserver((ents) => { if (ents[0].isIntersecting && animeState.mode === 'grid' && !done && !loading) loadGrid(page + 1, false); }, { rootMargin: '800px' }));
-  io.observe($('#animeMore'));
+  grid.wireViewToggle(view);
   drawBody();
 }
 
@@ -1003,51 +1045,43 @@ async function pageShowcase(qs) {
     <div id="scBody"></div><div id="scMore" class="more-sentinel"></div></div>`;
   wireHero(heroItems, (i, h) => `${h.qualityLabel || '4K OLED'} Showcase${h.platforms?.[0] ? ` · ${h.platforms[0]}` : ''}`);
 
-  let page = 0; let loading = false; let done = false; let reqId = 0; let curItems = [];
-  const loadGrid = async (pg, reset) => {
-    if (loading && !reset) return;
-    loading = true; const my = ++reqId;
-    const body = $('#scBody'); if (!body) return;
-    if (reset) { page = 0; done = false; curItems = []; body.innerHTML = '<div class="browse-meta" id="scMeta">Loading…</div><div id="scItems" class="grid"></div>'; }
-    const q = new URLSearchParams({ tier: scState.tier, kind: scState.kind, sort: scState.sort, page: String(pg), limit: '60' });
-    if (scState.q.trim()) q.set('q', scState.q.trim());
-    if (scState.platform) q.set('platform', scState.platform);
-    if (scState.genre) q.set('genre', scState.genre);
-    if (scState.rmin) q.set('minRating', scState.rmin);
-    if (scState.unwatched) q.set('unwatched', '1');
-    try {
-      const r = await api(`/api/showcase/browse?${q}`);
-      if (my !== reqId || scState.mode !== 'grid') return;
-      const items = r.items || [];
-      curItems = reset ? items : curItems.concat(items);
-      const tc = r.tierCounts || {};
-      const stats = [`<b>${(r.total || 0).toLocaleString()}</b> ${scState.tier === 'cam' ? 'CAM-only releases' : 'verified 4K / Blu-Ray titles'}`];
-      if (scState.tier !== 'cam' && tc.dv) stats.push(`${tc.dv.toLocaleString()} Dolby Vision`);
-      if (scState.tier !== 'cam' && tc['4k']) stats.push(`${tc['4k'].toLocaleString()} 4K UHD`);
-      if (scState.tier !== 'cam' && tc.bluray) stats.push(`${tc.bluray.toLocaleString()} Blu-Ray`);
-      if ($('#scMeta')) $('#scMeta').innerHTML = `<div class="browse-stats">${stats.join(' · ')}</div>`;
-      const host = $('#scItems'); const mode = getViewMode();
-      if (host) {
-        if (reset) { host.className = mode === 'list' ? 'rich-list' : 'grid'; host.innerHTML = items.length ? items.map(mode === 'list' ? richCard : poster).join('') : '<div class="empty" style="grid-column:1/-1">No titles match those filters.</div>'; }
-        else host.insertAdjacentHTML('beforeend', items.map(mode === 'list' ? richCard : poster).join(''));
-      }
-      page = pg; done = !r.more;
-    } finally { if (my === reqId) loading = false; }
-  };
   const syncActive = () => {
     $$('[data-scmode]').forEach((b) => b.classList.toggle('on', scState.mode === 'curated'));
     $$('[data-sctier]').forEach((b) => b.classList.toggle('on', scState.mode === 'grid' && b.dataset.sctier === scState.tier));
     $$('[data-sckind]').forEach((b) => b.classList.toggle('on', scState.mode === 'grid' && b.dataset.sckind === scState.kind));
   };
+  const grid = createCatalogGrid({
+    bodySel: '#scBody', metaId: 'scMeta', itemsId: 'scItems', sentinelSel: '#scMore',
+    rootMargin: '600px',
+    isActive: () => scState.mode === 'grid',
+    fetchPage: (pg, signal) => {
+      const q = new URLSearchParams({ tier: scState.tier, kind: scState.kind, sort: scState.sort, page: String(pg), limit: '60' });
+      if (scState.q.trim()) q.set('q', scState.q.trim());
+      if (scState.platform) q.set('platform', scState.platform);
+      if (scState.genre) q.set('genre', scState.genre);
+      if (scState.rmin) q.set('minRating', scState.rmin);
+      if (scState.unwatched) q.set('unwatched', '1');
+      return api(`/api/showcase/browse?${q}`, { signal });
+    },
+    formatMeta: (r) => {
+      const tc = r.tierCounts || {};
+      const stats = [`<b>${(r.total || 0).toLocaleString()}</b> ${scState.tier === 'cam' ? 'CAM-only releases' : 'verified 4K / Blu-Ray titles'}`];
+      if (scState.tier !== 'cam' && tc.dv) stats.push(`${tc.dv.toLocaleString()} Dolby Vision`);
+      if (scState.tier !== 'cam' && tc['4k']) stats.push(`${tc['4k'].toLocaleString()} 4K UHD`);
+      if (scState.tier !== 'cam' && tc.bluray) stats.push(`${tc.bluray.toLocaleString()} Blu-Ray`);
+      return `<div class="browse-stats">${stats.join(' · ')}</div>`;
+    },
+    emptyText: 'No titles match those filters.',
+    onEnterGrid: () => { scState.mode = 'grid'; syncActive(); drawBody(); },
+  });
   const drawBody = () => {
     const body = $('#scBody'); if (!body) return;
     if (scState.mode === 'curated') {
+      grid.pause();
       body.innerHTML = d.rows.map(renderRow).join('') || '<div class="empty">No 4K Showcase titles found yet.</div>';
       wireRows();
-    } else loadGrid(0, true);
+    } else grid.reset();
   };
-  const io = trackObserver(new IntersectionObserver((es) => { if (es[0]?.isIntersecting && scState.mode === 'grid' && !done && !loading) loadGrid(page + 1, false); }, { rootMargin: '600px' }));
-  const sen = $('#scMore'); if (sen) io.observe(sen);
   $('[data-scmode="curated"]').onclick = () => { scState.mode = 'curated'; syncActive(); drawBody(); };
   $$('[data-sctier]').forEach((b) => (b.onclick = () => { scState.mode = 'grid'; scState.tier = b.dataset.sctier; syncActive(); drawBody(); }));
   $$('[data-sckind]').forEach((b) => (b.onclick = () => { scState.mode = 'grid'; scState.kind = b.dataset.sckind; syncActive(); drawBody(); }));
@@ -1058,14 +1092,7 @@ async function pageShowcase(qs) {
   $('#scSort').onchange = (e) => { scState.sort = e.target.value; scState.mode = 'grid'; syncActive(); drawBody(); };
   $('#scUnw').onchange = (e) => { scState.unwatched = e.target.checked; scState.mode = 'grid'; syncActive(); drawBody(); };
   $('#scReset').onclick = () => { scState = { mode: 'curated', tier: 'all', kind: 'all', platform: '', genre: '', rmin: '', unwatched: false, sort: 'trending', q: '' }; pageShowcase(); };
-  $$('[data-vmode]', view).forEach((b) => (b.onclick = () => {
-    setViewMode(b.dataset.vmode);
-    $$('[data-vmode]', view).forEach((x) => x.classList.toggle('on', x === b));
-    if (scState.mode === 'grid' && curItems.length) {
-      const host = $('#scItems'); const mode = getViewMode();
-      if (host) { host.className = mode === 'list' ? 'rich-list' : 'grid'; host.innerHTML = curItems.map(mode === 'list' ? richCard : poster).join(''); }
-    } else { scState.mode = 'grid'; syncActive(); drawBody(); }
-  }));
+  grid.wireViewToggle(view);
   drawBody();
 }
 
@@ -1228,30 +1255,23 @@ async function pageFights(qs) {
     };
   }
 
-  let page = 0; let loading = false; let done = false; let reqId = 0;
-  const loadGrid = async (pg, reset) => {
-    if (loading && !reset) return;
-    loading = true; const my = ++reqId;
-    const body = $('#fightsBody'); if (!body) return;
-    if (reset) { page = 0; done = false; body.innerHTML = '<div class="browse-meta" id="fMeta">Loading…</div><div id="fItems" class="fight-grid"></div>'; }
-    const q = new URLSearchParams({ sport: fightState.sport, sort: fightState.sort, page: String(pg), limit: '60' });
-    if (fightState.fighter) q.set('fighter', fightState.fighter);
-    if (fightState.year) q.set('year', fightState.year);
-    if (fightState.q.trim()) q.set('q', fightState.q.trim());
-    if (fightState.unwatched) q.set('unwatched', '1');
-    try {
-      const r = await api(`/api/fights/browse?${q}`);
-      if (my !== reqId || fightState.mode !== 'grid') return;
-      const items = r.items || [];
-      if ($('#fMeta')) $('#fMeta').innerHTML = `<div class="browse-stats"><b>${(r.total || 0).toLocaleString()}</b> replay${r.total === 1 ? '' : 's'}${fightState.fighter ? ` featuring <b>${esc(fightState.fighter)}</b>` : ''}</div>`;
-      const host = $('#fItems');
-      if (host) {
-        if (reset) host.innerHTML = items.length ? items.map(fightCardHTML).join('') : '<div class="empty" style="grid-column:1/-1">No replays match those filters.</div>';
-        else host.insertAdjacentHTML('beforeend', items.map(fightCardHTML).join(''));
-      }
-      page = pg; done = !r.more;
-    } finally { if (my === reqId) loading = false; }
-  };
+  const grid = createCatalogGrid({
+    bodySel: '#fightsBody', metaId: 'fMeta', itemsId: 'fItems', sentinelSel: '#fightsMore',
+    rootMargin: '600px',
+    isActive: () => fightState.mode === 'grid',
+    gridClass: () => 'fight-grid',
+    renderItem: (it) => fightCardHTML(it),
+    fetchPage: (pg, signal) => {
+      const q = new URLSearchParams({ sport: fightState.sport, sort: fightState.sort, page: String(pg), limit: '60' });
+      if (fightState.fighter) q.set('fighter', fightState.fighter);
+      if (fightState.year) q.set('year', fightState.year);
+      if (fightState.q.trim()) q.set('q', fightState.q.trim());
+      if (fightState.unwatched) q.set('unwatched', '1');
+      return api(`/api/fights/browse?${q}`, { signal });
+    },
+    formatMeta: (r) => `<div class="browse-stats"><b>${(r.total || 0).toLocaleString()}</b> replay${r.total === 1 ? '' : 's'}${fightState.fighter ? ` featuring <b>${esc(fightState.fighter)}</b>` : ''}</div>`,
+    emptyText: 'No replays match those filters.',
+  });
   const syncActive = () => {
     $$('[data-fmode]').forEach((b) => b.classList.toggle('on', fightState.mode === 'curated'));
     $$('[data-fsport]').forEach((b) => b.classList.toggle('on', fightState.mode === 'grid' && b.dataset.fsport === fightState.sport));
@@ -1260,16 +1280,15 @@ async function pageFights(qs) {
   const drawBody = () => {
     const body = $('#fightsBody'); if (!body) return;
     if (fightState.mode === 'curated') {
+      grid.pause();
       body.innerHTML = d.rows.map((r) => `<section class="row" data-row="${esc(r.id)}">
         <div class="row-head"><h2 class="row-title">${esc(r.title)}</h2>${r.sub ? `<span class="row-sub">${esc(r.sub)}</span>` : ''}</div>
         <div class="row-wrap"><button class="arrow l" aria-label="Scroll left">${I.left}</button>
           <div class="scroller">${(r.items || []).map(fightCardHTML).join('')}</div>
           <button class="arrow r" aria-label="Scroll right">${I.right}</button></div></section>`).join('');
       wireRows();
-    } else loadGrid(0, true);
+    } else grid.reset();
   };
-  const io = trackObserver(new IntersectionObserver((es) => { if (es[0]?.isIntersecting && fightState.mode === 'grid' && !done && !loading) loadGrid(page + 1, false); }, { rootMargin: '600px' }));
-  const sen = $('#fightsMore'); if (sen) io.observe(sen);
   $('[data-fmode="curated"]').onclick = () => { fightState.mode = 'curated'; syncActive(); drawBody(); };
   $$('[data-fsport]').forEach((b) => (b.onclick = () => { fightState.mode = 'grid'; fightState.sport = b.dataset.fsport; fightState.fighter = ''; syncActive(); drawBody(); }));
   $$('[data-ffighter]').forEach((b) => (b.onclick = () => { fightState.mode = 'grid'; fightState.sport = 'ufc'; fightState.fighter = b.dataset.ffighter; syncActive(); drawBody(); }));
@@ -1561,42 +1580,34 @@ async function pageSpecials(qs) {
     </div>
     <div id="spBody"></div><div id="spMore" class="more-sentinel"></div></div>`;
 
-  let page = 0; let loading = false; let done = false; let reqId = 0; let curItems = [];
-  const loadGrid = async (pg, reset) => {
-    if (loading && !reset) return;
-    loading = true; const my = ++reqId;
-    const body = $('#spBody'); if (!body) return;
-    if (reset) { page = 0; done = false; curItems = []; body.innerHTML = '<div class="browse-meta" id="spMeta">Loading…</div><div id="spItems" class="grid"></div>'; }
-    const q = new URLSearchParams({ bucket: specState.bucket, page: String(pg), limit: '60' });
-    if (specState.q.trim()) q.set('q', specState.q.trim());
-    if (specState.sort) q.set('sort', specState.sort);
-    if (specState.uhd) q.set('uhd', '1');
-    if (specState.unwatched) q.set('unwatched', '1');
-    try {
-      const r = await api(`/api/specials/browse?${q}`);
-      if (my !== reqId || specState.mode !== 'grid') return;
-      const items = r.items || [];
-      curItems = reset ? items : curItems.concat(items);
-      if ($('#spMeta')) $('#spMeta').innerHTML = `<div class="browse-stats"><b>${(r.total || 0).toLocaleString()}</b> titles</div>`;
-      const host = $('#spItems'); const mode = getViewMode();
-      if (host) {
-        if (reset) { host.className = mode === 'list' ? 'rich-list' : 'grid'; host.innerHTML = items.length ? items.map(mode === 'list' ? richCard : poster).join('') : '<div class="empty" style="grid-column:1/-1">Nothing matches those filters.</div>'; }
-        else host.insertAdjacentHTML('beforeend', items.map(mode === 'list' ? richCard : poster).join(''));
-      }
-      page = pg; done = !r.more;
-    } finally { if (my === reqId) loading = false; }
-  };
   const sync = () => {
     $$('[data-spmode]').forEach((b) => b.classList.toggle('on', specState.mode === 'curated'));
     $$('[data-spb]').forEach((b) => b.classList.toggle('on', specState.mode === 'grid' && b.dataset.spb === specState.bucket));
   };
+  const grid = createCatalogGrid({
+    bodySel: '#spBody', metaId: 'spMeta', itemsId: 'spItems', sentinelSel: '#spMore',
+    rootMargin: '600px',
+    isActive: () => specState.mode === 'grid',
+    fetchPage: (pg, signal) => {
+      const q = new URLSearchParams({ bucket: specState.bucket, page: String(pg), limit: '60' });
+      if (specState.q.trim()) q.set('q', specState.q.trim());
+      if (specState.sort) q.set('sort', specState.sort);
+      if (specState.uhd) q.set('uhd', '1');
+      if (specState.unwatched) q.set('unwatched', '1');
+      return api(`/api/specials/browse?${q}`, { signal });
+    },
+    formatMeta: (r) => `<div class="browse-stats"><b>${(r.total || 0).toLocaleString()}</b> titles</div>`,
+    emptyText: 'Nothing matches those filters.',
+    onEnterGrid: () => { specState.mode = 'grid'; sync(); drawBody(); },
+  });
   const drawBody = () => {
     const body = $('#spBody'); if (!body) return;
-    if (specState.mode === 'curated') { body.innerHTML = `<div class="rows">${(d.rows || []).map(renderRow).join('')}</div>`; wireRows(); }
-    else loadGrid(0, true);
+    if (specState.mode === 'curated') {
+      grid.pause();
+      body.innerHTML = `<div class="rows">${(d.rows || []).map(renderRow).join('')}</div>`;
+      wireRows();
+    } else grid.reset();
   };
-  const io = trackObserver(new IntersectionObserver((es) => { if (es[0]?.isIntersecting && specState.mode === 'grid' && !done && !loading) loadGrid(page + 1, false); }, { rootMargin: '600px' }));
-  const sen = $('#spMore'); if (sen) io.observe(sen);
   $('[data-spmode="curated"]').onclick = () => { specState.mode = 'curated'; sync(); drawBody(); };
   $$('[data-spb]').forEach((b) => (b.onclick = () => { specState.mode = 'grid'; specState.bucket = b.dataset.spb; sync(); drawBody(); }));
   $('#spQuery').oninput = debounce((e) => { specState.q = e.target.value; specState.mode = 'grid'; sync(); drawBody(); }, 220);
@@ -1604,14 +1615,7 @@ async function pageSpecials(qs) {
   $('#spUhd').onchange = (e) => { specState.uhd = e.target.checked; specState.mode = 'grid'; sync(); drawBody(); };
   $('#spUnw').onchange = (e) => { specState.unwatched = e.target.checked; specState.mode = 'grid'; sync(); drawBody(); };
   $('#spReset').onclick = () => { specState = { mode: 'curated', bucket: 'standup', q: '', uhd: false, unwatched: false, sort: '', page: 0 }; pageSpecials(); };
-  $$('[data-vmode]', view).forEach((b) => (b.onclick = () => {
-    setViewMode(b.dataset.vmode);
-    $$('[data-vmode]', view).forEach((x) => x.classList.toggle('on', x === b));
-    if (specState.mode === 'grid' && curItems.length) {
-      const host = $('#spItems'); const mode = getViewMode();
-      if (host) { host.className = mode === 'list' ? 'rich-list' : 'grid'; host.innerHTML = curItems.map(mode === 'list' ? richCard : poster).join(''); }
-    } else { specState.mode = 'grid'; sync(); drawBody(); }
-  }));
+  grid.wireViewToggle(view);
   drawBody();
 }
 
@@ -1680,7 +1684,7 @@ async function openTeams(onDone) {
   load();
 }
 
-let liveState = { group: null, filter: '', region: 'AU' };
+let liveState = { group: null, filter: '', chFilter: '', region: 'AU' };
 async function pageLive() {
   const my = routeGen;
   const { groups, favs, recent = [] } = await apiCached('/api/live/groups', 120000);
@@ -1694,51 +1698,75 @@ async function pageLive() {
     <div class="chips"><a class="chip on" href="#/live">Channels</a><a class="chip" href="#/guide">Guide</a></div>
     <div class="chips">${regions.map((r) => `<button class="chip ${r === liveState.region ? 'on' : ''}" data-region="${r}">${r}</button>`).join('')}</div></div>
     <div class="live-layout"><aside class="groups"><input id="groupFilter" placeholder="Filter groups" value="${esc(liveState.filter)}"><div class="group-list" id="groupList"></div></aside>
-    <section class="channels" id="channelList"></section></div></div>`;
-  let chGen = 0; let chRaf = 0;
+    <section class="channels"><div class="ch-filter-bar"><input type="search" id="liveChFilter" class="live-ch-filter" placeholder="Filter channels or programmes in this group…" value="${esc(liveState.chFilter)}" autocomplete="off"><span class="ch-filter-cnt" id="liveChCnt"></span></div><div id="channelList"></div></section></div></div>`;
+  let chGen = 0; let chRaf = 0; let curChs = [];
   onRouteCleanup(() => { chGen++; cancelAnimationFrame(chRaf); });
+  const paintChannels = (myCh) => {
+    cancelAnimationFrame(chRaf);
+    const el = $('#channelList'); if (!el || !el.isConnected) return;
+    const strip = recent.length && liveState.group !== 'recent' && !liveState.chFilter.trim()
+      ? `<div class="recent-strip">${recent.slice(0, 8).map((c) => { const k = remember({ k: 'l', id: c.id, title: c.title, logo: c.logo, epg: c.epg }); return `<button class="recent-pill" data-live="${k}" title="${esc(c.now ? `${c.title} · ${c.now.title}` : c.title)}">${c.logo ? `<img src="${esc(c.logo)}" alt="" loading="lazy" onerror="this.remove()">` : ''}<span>${esc(c.title)}</span></button>`; }).join('')}</div>`
+      : '';
+    const q = liveState.chFilter.trim().toLowerCase();
+    const list = q
+      ? curChs.filter((c) => (c.title || '').toLowerCase().includes(q) || (c.now?.title || '').toLowerCase().includes(q) || (c.next?.title || '').toLowerCase().includes(q))
+      : curChs;
+    const cntEl = $('#liveChCnt');
+    if (cntEl) cntEl.textContent = curChs.length ? (q ? `${list.length.toLocaleString()} of ${curChs.length.toLocaleString()}` : `${curChs.length.toLocaleString()} channels`) : '';
+    if (!curChs.length) {
+      el.innerHTML = strip + `<div class="empty">${liveState.group === 'favs' ? 'Star channels to pin them here.' : liveState.group === 'recent' ? 'Channels you watch will appear here.' : 'No channels in this group.'}</div>`;
+      return;
+    }
+    if (!list.length) {
+      el.innerHTML = `<div class="empty">No channels match “${esc(liveState.chFilter)}” in this group.</div>`;
+      return;
+    }
+    if (list.length <= 150) {
+      el.innerHTML = strip + list.map(channelRow).join('');
+      return;
+    }
+    // Progressive chunked render for large channel groups (>150 rows) to prevent UI jank
+    const FIRST = 120; const CHUNK = 100;
+    el.innerHTML = strip + list.slice(0, FIRST).map(channelRow).join('');
+    let idx = FIRST;
+    const pump = () => {
+      if (myCh !== chGen || my !== routeGen || !el.isConnected) return;
+      const end = Math.min(list.length, idx + CHUNK);
+      el.insertAdjacentHTML('beforeend', list.slice(idx, end).map(channelRow).join(''));
+      idx = end;
+      if (idx < list.length) chRaf = requestAnimationFrame(pump);
+    };
+    chRaf = requestAnimationFrame(pump);
+  };
   const drawGroups = () => {
     const f = liveState.filter.toLowerCase();
     const list = groups.filter((g) => inRegion(g) && (!f || g.name.toLowerCase().includes(f)));
     $('#groupList').innerHTML = `<button class="group ${liveState.group === 'favs' ? 'on' : ''}" data-group="favs"><span>★ Favourites</span><small>${favs.length}</small></button>` +
       (recent.length ? `<button class="group ${liveState.group === 'recent' ? 'on' : ''}" data-group="recent"><span>🕘 Recent</span><small>${recent.length}</small></button>` : '') +
       list.map((g) => `<button class="group ${g.id === liveState.group ? 'on' : ''}" data-group="${esc(g.id)}"><span>${esc(g.name)}</span><small>${g.count}</small></button>`).join('');
-    $$('[data-group]').forEach((b) => (b.onclick = () => { liveState.group = b.dataset.group; drawGroups(); drawChannels(); }));
+    $$('[data-group]').forEach((b) => (b.onclick = () => {
+      liveState.group = b.dataset.group;
+      liveState.chFilter = '';
+      if ($('#liveChFilter')) $('#liveChFilter').value = '';
+      drawGroups(); drawChannels();
+    }));
   };
   const drawChannels = async () => {
     const myCh = ++chGen;
     cancelAnimationFrame(chRaf);
     const el = $('#channelList'); if (!el) return;
+    curChs = [];
+    if ($('#liveChCnt')) $('#liveChCnt').textContent = '';
     el.innerHTML = '<div class="loading" style="min-height:200px"><div class="spinner"></div></div>';
     const chs = await api(`/api/live/channels?cat=${encodeURIComponent(liveState.group || '')}`, { signal: routeAbort?.signal }).catch((e) => { if (isAbort(e)) return null; throw e; });
     if (!chs || myCh !== chGen || my !== routeGen || !el.isConnected) return;
+    curChs = chs;
     CHANNEL_CONTEXT = chs;
-    const strip = recent.length && liveState.group !== 'recent'
-      ? `<div class="recent-strip">${recent.slice(0, 8).map((c) => { const k = remember({ k: 'l', id: c.id, title: c.title, logo: c.logo, epg: c.epg }); return `<button class="recent-pill" data-live="${k}" title="${esc(c.now ? `${c.title} · ${c.now.title}` : c.title)}">${c.logo ? `<img src="${esc(c.logo)}" alt="" loading="lazy" onerror="this.remove()">` : ''}<span>${esc(c.title)}</span></button>`; }).join('')}</div>`
-      : '';
-    if (!chs.length) {
-      el.innerHTML = strip + `<div class="empty">${liveState.group === 'favs' ? 'Star channels to pin them here.' : liveState.group === 'recent' ? 'Channels you watch will appear here.' : 'No channels in this group.'}</div>`;
-      return;
-    }
-    if (chs.length <= 150) {
-      el.innerHTML = strip + chs.map(channelRow).join('');
-      return;
-    }
-    // Progressive chunked render for large channel groups (>150 rows) to prevent UI jank
-    const FIRST = 120; const CHUNK = 100;
-    el.innerHTML = strip + chs.slice(0, FIRST).map(channelRow).join('');
-    let idx = FIRST;
-    const pump = () => {
-      if (myCh !== chGen || my !== routeGen || !el.isConnected) return;
-      const end = Math.min(chs.length, idx + CHUNK);
-      el.insertAdjacentHTML('beforeend', chs.slice(idx, end).map(channelRow).join(''));
-      idx = end;
-      if (idx < chs.length) chRaf = requestAnimationFrame(pump);
-    };
-    chRaf = requestAnimationFrame(pump);
+    paintChannels(myCh);
   };
   $('#groupFilter').oninput = debounce((e) => { liveState.filter = e.target.value; drawGroups(); }, 120);
-  $$('[data-region]').forEach((b) => (b.onclick = () => { liveState.region = b.dataset.region; liveState.group = biggest(); pageLive(); }));
+  $('#liveChFilter').oninput = debounce((e) => { liveState.chFilter = e.target.value; paintChannels(chGen); }, 90);
+  $$('[data-region]').forEach((b) => (b.onclick = () => { liveState.region = b.dataset.region; liveState.chFilter = ''; liveState.group = biggest(); pageLive(); }));
   drawGroups(); drawChannels();
 }
 let CHANNEL_CONTEXT = [];
@@ -1934,18 +1962,7 @@ async function pageBrowseAll(qs) {
     if ($('#fUnw').checked) q.unwatched = '1'; if ($('#fUhd').checked) q.uhd = '1';
     return q;
   };
-  const go = (q) => { history.replaceState(history.state, '', `#/browse?${new URLSearchParams(q)}`); load(q, 0, true); };
-  let page = 0; let loading = false; let done = false; let cur = null; let loadedItems = [];
-  const paintItems = (items, append) => {
-    const mode = getViewMode();
-    const grid = $('#bGrid'); if (!grid) return;
-    if (!append) {
-      grid.className = mode === 'list' ? 'rich-list' : 'grid';
-      grid.innerHTML = items.length ? items.map(mode === 'list' ? richCard : poster).join('') : '<div class="empty" style="grid-column:1/-1">Nothing matches. Try loosening a filter.</div>';
-    } else {
-      grid.insertAdjacentHTML('beforeend', items.map(mode === 'list' ? richCard : poster).join(''));
-    }
-  };
+  let curQ = params();
   const updateFacets = (f) => {
     if (!f) return;
     if (isDocs && Array.isArray(f.topics)) {
@@ -1955,46 +1972,28 @@ async function pageBrowseAll(qs) {
       $$('[data-fc]', view).forEach((el) => { const n = f.genres[el.dataset.fc]; el.textContent = n ? n.toLocaleString() : ''; });
     }
   };
-  const load = async (q, pg, reset) => {
-    if (loading && !reset) return;
-    loading = true; cur = q;
-    const more = $('#bMore'); if (more) more.innerHTML = '';
-    if (reset) { $('#bGrid').innerHTML = ''; page = 0; done = false; loadedItems = []; }
-    try {
-      const r = await api(`/api/browse?${new URLSearchParams({ ...q, page: pg })}`, { signal: routeAbort?.signal });
-      if (cur !== q || my !== routeGen) return;
-      const items = r.items || [];
-      loadedItems = reset ? items : loadedItems.concat(items);
-      paintItems(items, !reset);
-      if (reset) updateFacets(r.facets);
+  const grid = createCatalogGrid({
+    metaSel: '#bMeta', itemsSel: '#bGrid', sentinelSel: '#bMore',
+    fetchPage: (pg, signal) => api(`/api/browse?${new URLSearchParams({ ...curQ, page: pg })}`, { signal }),
+    formatMeta: (r) => {
       const f = r.facets || {};
       const stats = [`<b>${(r.total || 0).toLocaleString()}</b> title${r.total === 1 ? '' : 's'}`];
       if (f.movies != null && f.series != null && (p.kind === 'all' || p.kind === 'docs' || p.kind === 'anime')) stats.push(`${f.movies.toLocaleString()} movies · ${f.series.toLocaleString()} series`);
       if (f.uhd) stats.push(`${f.uhd.toLocaleString()} in 4K`);
       if (Array.isArray(f.platforms) && f.platforms.length) stats.push(`Top: ${f.platforms.slice(0, 3).map((x) => `${x.name} (${x.count})`).join(', ')}`);
-      $('#bMeta').innerHTML = `<div class="browse-stats">${stats.join(' · ')}</div>${r.indexing ? ` · <span class="dim">still indexing (${Math.round((r.indexing.done / r.indexing.total) * 100)}%)</span>` : ''}`;
-      page = pg; done = (pg + 1) * (r.per || 60) >= (r.total || 0);
-    } catch (e) {
-      if (isAbort(e) || my !== routeGen) return;
-      if (cur === q && more) {
-        more.innerHTML = '<div class="browse-retry"><button class="btn btn-ghost btn-sm" id="bRetry">Could not load more · Try again</button></div>';
-        $('#bRetry').onclick = () => load(q, pg, reset);
-      }
-    } finally {
-      if (cur === q) loading = false;
-    }
-  };
+      return `<div class="browse-stats">${stats.join(' · ')}</div>${r.indexing ? ` · <span class="dim">still indexing (${Math.round((r.indexing.done / r.indexing.total) * 100)}%)</span>` : ''}`;
+    },
+    onLoaded: (r, reset) => { if (reset) updateFacets(r.facets); },
+    emptyText: 'Nothing matches. Try loosening a filter.',
+  });
+  const go = (q) => { curQ = q; history.replaceState(history.state, '', `#/browse?${new URLSearchParams(q)}`); grid.reset(); };
   $$('[data-bk]').forEach((b) => (b.onclick = () => { location.hash = `#/browse?kind=${b.dataset.bk}&sort=${$('#fSort').value}`; }));
   $$('[data-bg]').forEach((b) => (b.onclick = () => { const id = b.dataset.bg; gsel.has(id) ? gsel.delete(id) : gsel.add(id); b.classList.toggle('on'); go(params()); }));
   $$('[data-bt]').forEach((b) => (b.onclick = () => { const id = b.dataset.bt; tsel.has(id) ? tsel.delete(id) : tsel.add(id); b.classList.toggle('on'); go(params()); }));
   if ($('#fGmode')) $('#fGmode').onclick = () => { gmodeAll = !gmodeAll; $('#fGmode').classList.toggle('on', gmodeAll); $('#fGmode').textContent = `Match: ${gmodeAll ? 'ALL genres' : 'ANY genre'}`; go(params()); };
   $('#fQuery').oninput = debounce(() => go(params()), 220);
   for (const id of ['fPlat', 'fCountry', 'fDecade', 'fRating', 'fVotes', 'fRuntime', 'fStatus', 'fLang', 'fSort', 'fUnw', 'fUhd']) if ($('#' + id)) $('#' + id).onchange = () => go(params());
-  $$('[data-vmode]', view).forEach((b) => (b.onclick = () => {
-    setViewMode(b.dataset.vmode);
-    $$('[data-vmode]', view).forEach((x) => x.classList.toggle('on', x === b));
-    paintItems(loadedItems, false);
-  }));
+  grid.wireViewToggle(view);
   $('#fReset').onclick = () => { location.hash = `#/browse?kind=${p.kind}`; };
   if ($('#fSave')) $('#fSave').onclick = async () => {
     const name = await promptText('Name this row', suggestName(params()));
@@ -2004,9 +2003,7 @@ async function pageBrowseAll(qs) {
     toast(`Saved. "${name}" now appears at the top of ${p.kind === 'tv' ? 'Series' : 'Movies'}`); pageBrowseAll(location.hash.split('?')[1]);
   };
   $$('[data-unsave]').forEach((b) => (b.onclick = async (e) => { e.preventDefault(); await post('/api/saved-rows', { remove: b.dataset.unsave }); pageBrowseAll(location.hash.split('?')[1]); }));
-  const io = trackObserver(new IntersectionObserver((ents) => { if (ents[0].isIntersecting && !done && !loading && cur) load(cur, page + 1, false); }, { rootMargin: '800px' }));
-  io.observe($('#bMore'));
-  load(params(), 0, true);
+  grid.reset();
 }
 function suggestName(q) {
   const parts = [];
@@ -2482,18 +2479,23 @@ document.addEventListener('click', (e) => {
   if (t.dataset.resume) return resumeItem(ITEMS.get(t.dataset.resume));
   if (t.dataset.live) { const it = ITEMS.get(t.dataset.live); return playLive(it); }
 });
+const isFullPlayerOpen = () => {
+  const p = $('#player');
+  return !!(p && !p.hidden && !p.classList.contains('mini-float'));
+};
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-    if ($('#player').hidden) { e.preventDefault(); Cmdk.toggle(); }
+    e.preventDefault();
+    Cmdk.toggle();
     return;
   }
   const cmdkEl = $('#cmdk');
   const cmdkOpen = !!(cmdkEl && !cmdkEl.hidden);
   if (e.key === 'Escape' && cmdkOpen) { e.preventDefault(); Cmdk.close(); return; }
   if (cmdkOpen) return;
-  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.card,.wide,.event,.ch,.rc,.fcard,.ep,.ld-item,.radar-card,.mar-step,.coll-item') && !$('#player:not([hidden])')) { e.preventDefault(); e.target.click(); }
-  if (e.key === 'Escape' && !$('#modal').hidden && $('#player').hidden) closeModal();
-  if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA' && $('#player').hidden) { e.preventDefault(); $('#searchInput').focus(); }
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.card,.wide,.event,.ch,.rc,.fcard,.ep,.ld-item,.radar-card,.mar-step,.coll-item') && !isFullPlayerOpen()) { e.preventDefault(); e.target.click(); }
+  if (e.key === 'Escape' && !$('#modal').hidden && !isFullPlayerOpen()) closeModal();
+  if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA' && !isFullPlayerOpen()) { e.preventDefault(); $('#searchInput').focus(); }
 });
 
 async function toggleFav(btn) {
@@ -2525,10 +2527,10 @@ function closeModal(fromPop) {
   clearTimeout(detailTrailerT);
   const cb = modalOnClose; modalOnClose = null;
   const prev = modalPrevFocus; modalPrevFocus = null;
-  modal.hidden = true; modal.innerHTML = ''; document.body.style.overflow = $('#cmdk')?.hidden !== false ? '' : 'hidden';
+  modal.hidden = true; modal.innerHTML = ''; document.body.style.overflow = ($('#cmdk')?.hidden !== false && !isFullPlayerOpen()) ? '' : 'hidden';
   if (fromPop !== true && history.state?.modal) history.back();
   try { cb?.(); } catch {}
-  if (prev && prev.isConnected && $('#player').hidden && $('#cmdk')?.hidden !== false) {
+  if (prev && prev.isConnected && !isFullPlayerOpen() && $('#cmdk')?.hidden !== false) {
     try { prev.focus({ preventScroll: true }); } catch {}
   }
 }
@@ -2603,6 +2605,11 @@ const Cmdk = (() => {
     $('.cmdk-item.on', list)?.scrollIntoView({ block: 'nearest' });
   }
 
+  let openedInPlayer = false;
+  const leaveFullForUi = () => {
+    if (isFullPlayerOpen()) Player.minimize?.();
+  };
+
   function runItem(idx, shiftKey) {
     const r = rows[idx]; if (!r) return;
     close();
@@ -2612,9 +2619,16 @@ const Cmdk = (() => {
   function setDefaults(q = '') {
     const ql = q.toLowerCase();
     const matched = ACTIONS.filter((a) => !ql || a.title.toLowerCase().includes(ql) || a.sub.toLowerCase().includes(ql) || a.kw.includes(ql));
-    rows = matched.slice(0, ql ? 6 : 14).map((a) => ({ ...a, sec: a.tag === 'Action' ? 'Quick Actions' : 'Jump To' }));
+    rows = matched.slice(0, ql ? 6 : 14).map((a) => ({
+      ...a,
+      sec: a.tag === 'Action' ? 'Quick Actions' : 'Jump To',
+      run: () => {
+        if (a.id !== 'resume' && a.id !== 'display') leaveFullForUi();
+        return a.run();
+      },
+    }));
     if (ql.length >= 2) {
-      rows.push({ sec: 'Search', icon: '🔍', title: `Search everything for “${q}”`, sub: 'Open full faceted search results', tag: 'Enter', run: () => { location.hash = `#/search?q=${encodeURIComponent(q)}`; } });
+      rows.push({ sec: 'Search', icon: '🔍', title: `Search everything for “${q}”`, sub: 'Open full faceted search results', tag: 'Enter', run: () => { leaveFullForUi(); location.hash = `#/search?q=${encodeURIComponent(q)}`; } });
     }
     selIdx = 0;
     paint();
@@ -2629,8 +2643,18 @@ const Cmdk = (() => {
       if (myCtrl !== ctrl || host.hidden) return;
       const ql = q.toLowerCase();
       const out = [];
+      const seen = new Set();
+      const titleAction = (it) => (shift) => {
+        const playDirect = openedInPlayer ? !shift : shift;
+        if (playDirect) return quickPlayTitle(it);
+        leaveFullForUi();
+        return openDetail(it);
+      };
       for (const a of ACTIONS.filter((x) => x.title.toLowerCase().includes(ql) || x.kw.includes(ql)).slice(0, 3)) {
-        out.push({ ...a, sec: a.tag === 'Action' ? 'Quick Actions' : 'Jump To' });
+        out.push({
+          ...a, sec: a.tag === 'Action' ? 'Quick Actions' : 'Jump To',
+          run: () => { if (a.id !== 'resume' && a.id !== 'display') leaveFullForUi(); return a.run(); },
+        });
       }
       for (const ch of (d.live || []).slice(0, 5)) {
         out.push({
@@ -2640,23 +2664,50 @@ const Cmdk = (() => {
           run: () => playLive({ id: ch.id, title: ch.title, logo: ch.logo, epg: ch.epg }),
         });
       }
-      for (const m of (d.movies || []).slice(0, 6)) {
+      for (const m of (d.movies || []).slice(0, 5)) {
+        seen.add(`${m.k || 'm'}:${m.id}`);
         const sub = [m.year, m.rating ? `★ ${(+m.rating).toFixed(1)}` : '', m.uhd ? '4K' : ''].filter(Boolean).join(' · ');
         out.push({
           sec: 'Movies', img: m.poster || '', icon: '🎬',
-          title: m.title, sub, tag: 'Movie',
-          run: (shift) => (shift ? quickPlay(m) : openDetail(m)),
+          title: m.title, sub, tag: openedInPlayer ? 'Play' : 'Movie',
+          run: titleAction({ ...m, k: m.k || 'm' }),
         });
       }
-      for (const s of (d.series || []).slice(0, 6)) {
+      for (const s of (d.series || []).slice(0, 5)) {
+        seen.add(`${s.k || 's'}:${s.id}`);
         const sub = [s.year, s.rating ? `★ ${(+s.rating).toFixed(1)}` : '', s.seasons ? `${s.seasons}S` : ''].filter(Boolean).join(' · ');
         out.push({
           sec: 'Series', img: s.poster || '', icon: '📺',
-          title: s.title, sub, tag: 'Series',
-          run: () => openDetail(s),
+          title: s.title, sub, tag: openedInPlayer ? 'Play' : 'Series',
+          run: titleAction({ ...s, k: s.k || 's' }),
         });
       }
-      out.push({ sec: 'Search', icon: '🔍', title: `View all results for “${q}”`, sub: 'Movies, series, documentaries, anime, people & live TV', tag: 'Search', run: () => { location.hash = `#/search?q=${encodeURIComponent(q)}`; } });
+      for (const doc of (d.docs || []).filter((x) => !seen.has(`${x.k || 'm'}:${x.id}`)).slice(0, 4)) {
+        seen.add(`${doc.k || 'm'}:${doc.id}`);
+        const sub = [doc.year, doc.rating ? `★ ${(+doc.rating).toFixed(1)}` : '', doc.uhd ? '4K' : ''].filter(Boolean).join(' · ');
+        out.push({
+          sec: 'Documentaries', img: doc.poster || '', icon: '🌍',
+          title: doc.title, sub, tag: 'Doc',
+          run: titleAction(doc),
+        });
+      }
+      for (const an of (d.anime || []).filter((x) => !seen.has(`${an.k || 's'}:${an.id}`)).slice(0, 4)) {
+        seen.add(`${an.k || 's'}:${an.id}`);
+        const sub = [an.year, an.rating ? `★ ${(+an.rating).toFixed(1)}` : '', an.dubStatus === 'yes' ? 'DUB' : '', an.uhd ? '4K' : ''].filter(Boolean).join(' · ');
+        out.push({
+          sec: 'Anime', img: an.poster || '', icon: '✨',
+          title: an.title, sub, tag: 'Anime',
+          run: titleAction(an),
+        });
+      }
+      for (const p of (d.people || []).slice(0, 4)) {
+        out.push({
+          sec: 'People', img: p.photo || '', icon: '👤',
+          title: p.name, sub: p.dept || 'Cast & Crew', tag: 'Person',
+          run: () => { leaveFullForUi(); location.hash = `#/person/${p.id}`; },
+        });
+      }
+      out.push({ sec: 'Search', icon: '🔍', title: `View all results for “${q}”`, sub: 'Movies, series, documentaries, anime, people & live TV', tag: 'Search', run: () => { leaveFullForUi(); location.hash = `#/search?q=${encodeURIComponent(q)}`; } });
       rows = out; selIdx = 0; paint();
     } catch (e) {
       if (isAbort(e)) return;
@@ -2664,21 +2715,24 @@ const Cmdk = (() => {
   }
 
   function open() {
-    if (!host || !$('#player').hidden) return;
+    if (!host) return;
     if (!host.hidden) return;
+    openedInPlayer = isFullPlayerOpen();
     prevFocus = document.activeElement;
     Peek.hide();
+    mountOverlay(host);
+    host.classList.toggle('in-player', openedInPlayer);
     host.innerHTML = `<div class="cmdk-box" role="dialog" aria-modal="true" aria-label="Command palette">
       <div class="cmdk-head">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <input id="cmdkIn" type="search" autocomplete="off" placeholder="Search movies, series, live channels, or jump anywhere…">
+        <input id="cmdkIn" type="search" autocomplete="off" placeholder="${openedInPlayer ? 'Jump to any live channel, movie, show, doc, anime or person…' : 'Search movies, series, docs, anime, people, channels, or jump…'}">
         <kbd>ESC</kbd>
       </div>
       <div class="cmdk-list" id="cmdkList"></div>
       <div class="cmdk-foot">
         <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
-        <span><kbd>Enter</kbd> Open</span>
-        <span><kbd>Shift</kbd>+<kbd>Enter</kbd> Play movie</span>
+        <span><kbd>Enter</kbd> ${openedInPlayer ? 'Play / Switch' : 'Open'}</span>
+        <span><kbd>Shift</kbd>+<kbd>Enter</kbd> ${openedInPlayer ? 'Details (mini-player)' : 'Play now'}</span>
         <span><kbd>Ctrl</kbd>+<kbd>K</kbd> Toggle</span>
       </div>
     </div>`;
@@ -2720,10 +2774,14 @@ const Cmdk = (() => {
     if (!host || host.hidden) return;
     clearTimeout(qTimer);
     if (ctrl) { try { ctrl.abort(); } catch {} ctrl = null; }
-    host.hidden = true; host.innerHTML = '';
-    document.body.style.overflow = modal.hidden && $('#player').hidden ? '' : 'hidden';
+    host.hidden = true; host.innerHTML = ''; host.classList.remove('in-player');
+    document.body.style.overflow = modal.hidden && !isFullPlayerOpen() ? '' : 'hidden';
     const prev = prevFocus; prevFocus = null;
-    if (prev && prev.isConnected && $('#player').hidden) { try { prev.focus({ preventScroll: true }); } catch {} }
+    if (isFullPlayerOpen()) {
+      try { $('#player').focus({ preventScroll: true }); } catch {}
+    } else if (prev && prev.isConnected) {
+      try { prev.focus({ preventScroll: true }); } catch {}
+    }
   }
 
   function toggle() { if (!host) return; if (host.hidden) open(); else close(); }
@@ -2731,7 +2789,7 @@ const Cmdk = (() => {
 })();
 window.addEventListener('popstate', () => {
   if (PLAYER_STATE.ignorePop) { PLAYER_STATE.ignorePop = false; return; }
-  if (!$('#player').hidden && PLAYER_STATE.open) return Player.close();
+  if (isFullPlayerOpen() && PLAYER_STATE.open) return Player.close();
   if (!modal.hidden) closeModal(true);
 });
 const PLAYER_STATE = { open: false };
@@ -2943,6 +3001,21 @@ async function quickPlay(it) {
   if (it.k === 's') return openDetail(it);
   try { const d = await api(`/api/movie/${it.id}`); playMovie(d, d.best ?? d.id, d.resume); } catch (e) { toast(e.message); }
 }
+async function quickPlayTitle(it) {
+  if (!it) return;
+  try {
+    if (it.k === 's') {
+      const d = await api(`/api/series/${it.id}`);
+      const flat = (d.seasons || []).flatMap((s) => s.episodes.map((e) => ({ ...e, season: s.n })));
+      const ep = d.nextUp || flat[0];
+      if (!ep) return openDetail(it);
+      return playEpisode(d, flat, ep, ep.progress < 0.94 ? (ep.resume || 0) : 0);
+    }
+    const d = await api(`/api/movie/${it.id}`);
+    const resume = d.resume > 30 && (!d.duration || d.resume / d.duration < 0.94) ? d.resume : 0;
+    return playMovie(d, d.best ?? d.id, resume);
+  } catch (e) { toast(e.message); }
+}
 async function resumeItem(it) {
   if (it.k === 'm') { const d = await api(`/api/movie/${it.id}`); return playMovie(d, d.best ?? d.id, it.resume ?? d.resume); }
   if (it.k === 'e') {
@@ -3024,6 +3097,16 @@ let SURROUND_OUT = false;
 try { const c = new AudioContext(); SURROUND_OUT = c.destination.maxChannelCount >= 6; c.close(); } catch {}
 // this window's id: the server only lets a window stop its own stream, and asks before taking another window's
 const PAGE_ID = Math.random().toString(36).slice(2, 10);
+const SUB_SIZES = [['sm', 'Small'], ['md', 'Normal'], ['lg', 'Large']];
+const SUB_LUMS = [['bright', '100% Bright (#fff)', '100% Bright'], ['comfort', '75% OLED Comfort (#c8c8c8)', '75% OLED'], ['dim', '60% Dim (#9a9a9a)', '60% Dim']];
+const SUB_BGS = [['shadow', 'Outline / Shadow', 'Outline'], ['soft', 'Soft Box', 'Soft Box'], ['opaque', 'Opaque Box', 'Opaque']];
+function subPreviewHTML(size, lum, bg, offset) {
+  const lumCls = lum === 'bright' ? 'sub-lum-bright' : lum === 'dim' ? 'sub-lum-dim' : 'sub-lum-comfort';
+  const bgCls = bg === 'soft' ? 'sub-bg-soft' : bg === 'opaque' ? 'sub-bg-opaque' : 'sub-bg-shadow';
+  const szCls = size === 'sm' ? 'sub-sm' : size === 'lg' ? 'sub-lg' : '';
+  const shift = Math.min(28, Math.round((+offset || 0) * 0.28));
+  return `<div class="sub-prev-stage ${lumCls} ${bgCls} ${szCls}"><span class="sub-prev-cue" style="transform:translateY(-${shift}px)">Sample OLED subtitle line</span></div>`;
+}
 const Player = (() => {
   const el = $('#player');
   let o = null; let video; let offset = 0; let duration = 0; let audio = 0; let probe = null;
@@ -3044,11 +3127,14 @@ const Player = (() => {
   let mseActive = false; let mseTarget = 0; let mseSessionStart = 0; let mseFailed = false;
   let mseMaxAhead = 240; let vodPollTimer = null; let spoolAheadSecs = 0; let spoolEof = false; let spinDelayTimer = null;
   const mseEnabled = () => typeof MediaSource !== 'undefined' && localGet('mse', '1') === '1' && !mseFailed;
-  // Web player UX state: speed, aspect/zoom, subtitle size, HUDs, drag-scrub, instant seek, wheel volume
+  // Web player UX state: speed, aspect/zoom, OLED subtitle studio, HUDs, drag-scrub, instant seek, wheel volume
   const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
   const ZOOMS = [['fit', 'Fit'], ['fill', 'Fill (Crop)'], ['zoom', 'Zoom 110%']];
-  const SUB_SIZES = [['sm', 'Small'], ['md', 'Normal'], ['lg', 'Large']];
-  let playRate = 1; let zoomMode = 'fit'; let subSize = localGet('subsize', 'md');
+  let playRate = 1; let zoomMode = 'fit';
+  let subSize = localGet('subsize', 'md');
+  let subLum = localGet('subLum', 'comfort');
+  let subBg = localGet('subBg', 'shadow');
+  let subOffset = Math.max(0, Math.min(96, parseInt(localGet('subOffset', '0'), 10) || 0));
   let showRem = localGet('timeRem', '0') === '1';
   let draggingSeek = false; let hoveringCtrl = false; let cleanupSeekDrag = null;
   let pendingSeekTarget = null; let pendingSeekTimer = null; let pendingLiveBack = null;
@@ -3069,6 +3155,7 @@ const Player = (() => {
   let dockPreview = null; let dockCastActor = null; let dockOpenedAt = 0; let dockStatsTimer = null; let dockScrollRaf = 0;
   let abLoop = { a: null, b: null };
   let sleepMode = null; let sleepEndAt = 0; let sleepInterval = null; let sleepBaseVol = null;
+  let miniFloat = false;
 
   const stageHost = () => $('#pStage', el) || el;
   const brStackHost = () => $('#pBrStack', el) || stageHost();
@@ -3215,14 +3302,52 @@ const Player = (() => {
     const i = ZOOMS.findIndex((z) => z[0] === zoomMode);
     setZoom(ZOOMS[(i + 1) % ZOOMS.length][0], true);
   }
+  function applySubStyle() {
+    subSize = localGet('subsize', 'md');
+    subLum = localGet('subLum', 'comfort');
+    subBg = localGet('subBg', 'shadow');
+    subOffset = Math.max(0, Math.min(96, parseInt(localGet('subOffset', '0'), 10) || 0));
+    el.classList.toggle('sub-sm', subSize === 'sm');
+    el.classList.toggle('sub-lg', subSize === 'lg');
+    el.classList.toggle('sub-lum-bright', subLum === 'bright');
+    el.classList.toggle('sub-lum-comfort', subLum !== 'bright' && subLum !== 'dim');
+    el.classList.toggle('sub-lum-dim', subLum === 'dim');
+    el.classList.toggle('sub-bg-shadow', subBg !== 'soft' && subBg !== 'opaque');
+    el.classList.toggle('sub-bg-soft', subBg === 'soft');
+    el.classList.toggle('sub-bg-opaque', subBg === 'opaque');
+    el.style.setProperty('--sub-offset', `${subOffset}px`);
+  }
   function setSubSize(sz, hud = true) {
     subSize = sz;
     localSet('subsize', sz);
-    el.classList.toggle('sub-sm', sz === 'sm');
-    el.classList.toggle('sub-lg', sz === 'lg');
+    applySubStyle();
     $$('.p-menu [data-ssz]', el).forEach((b) => b.classList.toggle('on', b.dataset.ssz === sz));
     const lbl = SUB_SIZES.find((s) => s[0] === sz)?.[1] || 'Normal';
     if (hud) showOsd(`Subtitles: ${lbl}`);
+  }
+  function setSubLum(lum, hud = true) {
+    subLum = lum;
+    localSet('subLum', lum);
+    applySubStyle();
+    $$('.p-menu [data-slum]', el).forEach((b) => b.classList.toggle('on', b.dataset.slum === lum));
+    const lbl = SUB_LUMS.find((x) => x[0] === lum)?.[1] || '75% OLED Comfort';
+    if (hud) showOsd(`Subtitle Brightness: ${lbl}`);
+  }
+  function setSubBg(bg, hud = true) {
+    subBg = bg;
+    localSet('subBg', bg);
+    applySubStyle();
+    $$('.p-menu [data-sbg]', el).forEach((b) => b.classList.toggle('on', b.dataset.sbg === bg));
+    const lbl = SUB_BGS.find((x) => x[0] === bg)?.[1] || 'Outline / Shadow';
+    if (hud) showOsd(`Subtitle Style: ${lbl}`);
+  }
+  function setSubOffset(px, hud = false) {
+    subOffset = Math.max(0, Math.min(96, Math.round(+px || 0)));
+    localSet('subOffset', String(subOffset));
+    applySubStyle();
+    const out = $('.p-menu #pmSubOffVal', el);
+    if (out) out.textContent = `${subOffset}px`;
+    if (hud) showOsd(`Subtitle Position: +${subOffset}px`);
   }
   async function togglePip() {
     if (!video || !document.pictureInPictureEnabled) return showOsd('Picture-in-Picture unavailable');
@@ -3232,11 +3357,11 @@ const Player = (() => {
     } catch (e) { showOsd(e?.message || 'Picture-in-Picture failed'); }
   }
   function hasOpenPopover() {
-    return !!$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help, .pd-sleep-pop', el) || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden);
+    return !!$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el) || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden);
   }
   function closePopovers() {
     let closed = false;
-    $$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help, .pd-sleep-pop', el).forEach((n) => { n.remove(); closed = true; });
+    $$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el).forEach((n) => { n.remove(); closed = true; });
     const dr = $('#pDrawer', el);
     if (dr && !dr.hidden) { toggleMiniGuide(false); closed = true; }
     if (closed) { focusPlayer(); wakeControls(); }
@@ -3254,7 +3379,10 @@ const Player = (() => {
     const m = document.createElement('div'); m.className = 'cast-menu p-menu';
     m.innerHTML = `${!o?.live ? `<div class="pm-sec"><div class="pm-lbl">Playback speed <span>&lt; / &gt;</span></div><div class="pm-pills">${SPEEDS.map((s) => `<button type="button" data-spd="${s}" class="${s === playRate ? 'on' : ''}">${s}×</button>`).join('')}</div></div>` : ''}
       <div class="pm-sec"><div class="pm-lbl">Picture fit <span>Z</span></div><div class="pm-pills">${ZOOMS.map(([k, l]) => `<button type="button" data-zm="${k}" class="${k === zoomMode ? 'on' : ''}">${l}</button>`).join('')}</div></div>
-      ${!o?.live ? `<div class="pm-sec"><div class="pm-lbl">Subtitle size</div><div class="pm-pills">${SUB_SIZES.map(([k, l]) => `<button type="button" data-ssz="${k}" class="${k === subSize ? 'on' : ''}">${l}</button>`).join('')}</div></div>` : ''}
+      ${!o?.live ? `<div class="pm-sec"><div class="pm-lbl">Subtitle size</div><div class="pm-pills">${SUB_SIZES.map(([k, l]) => `<button type="button" data-ssz="${k}" class="${k === subSize ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+      <div class="pm-sec"><div class="pm-lbl">OLED subtitle luminance</div><div class="pm-pills">${SUB_LUMS.map(([k, l, short]) => `<button type="button" data-slum="${k}" class="${k === subLum ? 'on' : ''}" title="${esc(l)}">${esc(short)}</button>`).join('')}</div></div>
+      <div class="pm-sec"><div class="pm-lbl">Subtitle backdrop</div><div class="pm-pills">${SUB_BGS.map(([k, l, short]) => `<button type="button" data-sbg="${k}" class="${k === subBg ? 'on' : ''}" title="${esc(l)}">${esc(short)}</button>`).join('')}</div></div>
+      <div class="pm-sec"><div class="pm-lbl">Subtitle bottom offset <span id="pmSubOffVal">${subOffset}px</span></div><input type="range" class="sub-off-range" id="pmSubOff" min="0" max="96" step="8" value="${subOffset}" aria-label="Subtitle bottom offset"></div>` : ''}
       ${isSeries ? `<div class="pm-sec"><div class="pm-lbl">Auto-skip <span>S / U undo</span></div><div class="pm-pills">
         <button type="button" data-as="autoskip" class="${asIntro ? 'on' : ''}">${o?.isAnime ? 'Opening' : 'Intro'}</button>
         <button type="button" data-as="autoSkipRecap" class="${asRecap ? 'on' : ''}">Recap</button>
@@ -3269,6 +3397,13 @@ const Player = (() => {
     $$('[data-spd]', m).forEach((b) => (b.onclick = () => { setSpeed(+b.dataset.spd, true); focusPlayer(); }));
     $$('[data-zm]', m).forEach((b) => (b.onclick = () => { setZoom(b.dataset.zm, true); focusPlayer(); }));
     $$('[data-ssz]', m).forEach((b) => (b.onclick = () => { setSubSize(b.dataset.ssz, true); focusPlayer(); }));
+    $$('[data-slum]', m).forEach((b) => (b.onclick = () => { setSubLum(b.dataset.slum, true); focusPlayer(); }));
+    $$('[data-sbg]', m).forEach((b) => (b.onclick = () => { setSubBg(b.dataset.sbg, true); focusPlayer(); }));
+    const pmOff = $('#pmSubOff', m);
+    if (pmOff) {
+      pmOff.oninput = (e) => setSubOffset(+e.target.value, false);
+      pmOff.onchange = (e) => { setSubOffset(+e.target.value, true); e.target.blur(); focusPlayer(); };
+    }
     $$('[data-wm]', m).forEach((b) => (b.onclick = () => {
       wheelMode = b.dataset.wm;
       localSet('wheelMode', wheelMode);
@@ -3318,9 +3453,11 @@ const Player = (() => {
           <div class="ph-sec">Sound, Subtitles &amp; View</div>
           <div><kbd>Scroll ↓</kbd> <kbd>E</kbd><span>Episodes, Chapters &amp; Cast panel</span></div>
           <div><kbd>↑</kbd>/<kbd>↓</kbd> <kbd>Shift</kbd>+<kbd>Scroll</kbd><span>Volume up / down (or scroll on Vol bar)</span></div>
-          <div><kbd>M</kbd><span>Mute / Unmute</span></div>
+          <div><kbd>M</kbd> <kbd>Shift</kbd>+<kbd>M</kbd><span>Mute · Minimize to corner</span></div>
           <div><kbd>F</kbd> <kbd>Dbl-click</kbd><span>Fullscreen</span></div>
           <div><kbd>Shift</kbd>+<kbd>P</kbd><span>Picture-in-Picture</span></div>
+          <div><kbd>Shift</kbd>+<kbd>B</kbd> <kbd>Shift</kbd>+<kbd>L</kbd><span>Bookmark scene · A–B Loop</span></div>
+          <div><kbd>Ctrl</kbd>+<kbd>K</kbd><span>Quick Switcher (stay fullscreen)</span></div>
           <div><kbd>Z</kbd><span>Picture fit / crop / zoom</span></div>
           <div><kbd>C</kbd> <kbd>A</kbd> <kbd>V</kbd><span>Subtitles · Audio · Clear Voice</span></div>
           <div><kbd>R</kbd><span>Replay 8s with subtitles</span></div>
@@ -4197,7 +4334,7 @@ const Player = (() => {
       lastTry = heard; const before = syncChecks; await checkSync(); if (syncChecks > before) lastDone = heard;
     }, 5000);
   }
-  function setSubs(i, { temp = false } = {}) {
+  function setSubs(i, { temp = false, auto = false } = {}) {
     if (i === -2) { openExtSubsPicker(); return; }
     if (i === -4) { generateAiSubs(); return; }
     if (!temp) {
@@ -4206,7 +4343,20 @@ const Player = (() => {
       replayPrevSub = null;
     }
     subSel = i;
-    if (!temp) localSet('subs', i === -3 ? 'ext' : i >= 0 ? (probe?.subs?.find((s) => s.i === i)?.lang || 'on') : 'off');
+    if (!temp && !auto) {
+      const subObj = i >= 0 ? probe?.subs?.find((s) => s.i === i) : null;
+      const subVal = i === -3 ? 'ext' : i >= 0 ? (subObj?.lang || 'on') : 'off';
+      const subForced = !!(subObj && (subObj.forced || /signs|songs|forced/i.test(subObj.title || '')));
+      const curAud = probe?.audio?.[audio];
+      const audioIsEn = !curAud || !curAud.lang || curAud.lang === 'und' || isEnAudioTrack(curAud);
+      if (o?.kind === 'series' && o.sid) {
+        saveSeriesLang(o.sid, { sub: subVal, subForced });
+        // Keep global default clean when watching anime or non-English audio series
+        if (!o.isAnime && audioIsEn) localSet('subs', subVal);
+      } else if (audioIsEn || subVal === 'off') {
+        localSet('subs', subVal);
+      }
+    }
     if (!subTrack) { subTrack = video.addTextTrack('subtitles', 'Subtitles', 'en'); }
     resetSubs(); subTrack.mode = (i >= 0 || i === -3) ? 'showing' : 'hidden';
     clearInterval(subTimer);
@@ -4579,14 +4729,47 @@ const Player = (() => {
     return true;
   }
 
-  // audio + subtitle menus for the current probe; keeps the given languages when switching versions
+  // audio + subtitle menus for the current probe; keeps per-series memory (mq.slang.<sid>) and version-switch languages
   const isEnAudioTrack = (a) => {
     const l = (a?.lang || '').toLowerCase(); const t = (a?.title || '').toLowerCase();
     if (/\b(commentary|audio description|descriptive)\b/.test(t)) return false;
     return /^en($|[-_]|g$)/.test(l) || (/\b(english|eng|dub|dubbed)\b/.test(t) && !/\bsub/.test(t));
   };
+  const isCommentaryTrack = (a) => /\b(commentary|audio description|descriptive)\b/i.test(a?.title || '');
+  const langMatches = (a, b) => {
+    const la = String(a || '').trim().toLowerCase();
+    const lb = String(b || '').trim().toLowerCase();
+    if (!la || !lb) return false;
+    if (la === lb) return true;
+    const na = langName(la); const nb = langName(lb);
+    if (na && nb && na === nb) return true;
+    return la.slice(0, 2) === lb.slice(0, 2) && la.length >= 2 && lb.length >= 2;
+  };
+  function getSeriesLang(sid) {
+    if (!sid) return null;
+    try {
+      const v = JSON.parse(localGet('slang.' + sid, 'null'));
+      return v && typeof v === 'object' ? v : null;
+    } catch { return null; }
+  }
+  function saveSeriesLang(sid, patch) {
+    if (!sid) return;
+    const curS = getSeriesLang(sid) || {};
+    localSet('slang.' + sid, JSON.stringify({ ...curS, ...patch }));
+  }
+  function clearSeriesLang(sid) {
+    if (!sid) return;
+    try { localStorage.removeItem('mq.slang.' + sid); } catch {}
+  }
+  function rememberSeriesAudio(idx) {
+    if (o?.kind === 'series' && o.sid && probe?.audio?.[idx]) {
+      const lang = (probe.audio[idx].lang || '').toLowerCase();
+      if (lang && lang !== 'und') saveSeriesLang(o.sid, { audioLang: lang });
+    }
+  }
   function applyTracks(keepAudio, keepSub) {
     audio = 0; const as = $('#pAudio');
+    const slang = (o?.kind === 'series' && o.sid) ? getSeriesLang(o.sid) : null;
     if (probe?.audio?.length > 1) {
       as.hidden = false;
       as.innerHTML = probe.audio.map((a, i) => {
@@ -4594,14 +4777,22 @@ const Player = (() => {
         const showT = a.title && a.title.trim().toLowerCase() !== ln.toLowerCase() && !/^(english|eng|stereo|5\.1|2\.0)$/i.test(a.title.trim());
         return `<option value="${i}">${esc(ln)}${showT ? ` · ${esc(a.title.slice(0, 20))}` : ''}${a.ch > 2 ? ' · 5.1' : ''}</option>`;
       }).join('');
-      const keep = keepAudio ? probe.audio.findIndex((a) => a.lang === keepAudio) : -1;
+      const wantAud = keepAudio || slang?.audioLang || null;
+      const keep = wantAud
+        ? (() => {
+            const clean = probe.audio.findIndex((a) => langMatches(a.lang, wantAud) && !isCommentaryTrack(a));
+            return clean >= 0 ? clean : probe.audio.findIndex((a) => langMatches(a.lang, wantAud));
+          })()
+        : -1;
       const en = probe.audio.findIndex(isEnAudioTrack);
       audio = keep >= 0 ? keep : en >= 0 ? en : 0; as.value = audio;
       as.onchange = () => {
         as.blur(); focusPlayer();
-        if (pro) { audio = +as.value; mpvCtl('audio', audio); return; }
+        audio = +as.value;
+        rememberSeriesAudio(audio);
+        if (pro) { mpvCtl('audio', audio); return; }
         if (casting) return;
-        audio = +as.value; const at = pos(); offset = at; load({ target: at, splice: mseActive && started, why: 'Switching audio…' });
+        const at = pos(); offset = at; load({ target: at, splice: mseActive && started, why: 'Switching audio…' });
       };
     } else if (as) as.hidden = true;
     const ss = $('#pSubs');
@@ -4619,16 +4810,27 @@ const Player = (() => {
         if (casting) return;
         setSubs(+ss.value);
       };
-      const pref = keepSub ?? localGet('subs', 'off'); const curAud = probe?.audio?.[audio]; const audioIsEn = isEnAudioTrack(curAud);
+      const hasSeriesSub = !!(slang && slang.sub !== undefined);
+      const pref = keepSub ?? (hasSeriesSub ? slang.sub : localGet('subs', 'off'));
+      const curAud = probe?.audio?.[audio]; const audioIsEn = isEnAudioTrack(curAud);
       const enSub = emb.find((s) => /^en/i.test(s.lang) && !s.forced) || emb.find((s) => /^en/i.test(s.lang));
       const signsSub = emb.find((s) => /^en/i.test(s.lang) && (s.forced || /signs|songs|forced/i.test(s.title || '')));
       let pick = -1;
       if (pref === 'ext' && o?.extSub) pick = -3;
-      else if (pref !== 'off') pick = (emb.find((s) => s.lang === pref && !s.forced) || enSub)?.i ?? (o?.extSub ? -3 : -1);
-      else if (curAud && !audioIsEn && curAud.lang && curAud.lang !== 'und' && (enSub || o?.extSub)) pick = enSub ? enSub.i : -3;
-      else if (o?.isAnime && audioIsEn && signsSub) pick = signsSub.i;
-      ss.value = pick; if (pick >= 0 || pick === -3 || subSel >= 0 || subSel === -3) setSubs(pick);
-    } else { if (ss) ss.hidden = true; if (subSel >= 0 || subSel === -3) setSubs(-1); }
+      else if (pref !== 'off') {
+        const wantForced = keepSub == null && hasSeriesSub && !!slang.subForced;
+        const matchTrack = wantForced
+          ? (emb.find((s) => langMatches(s.lang, pref) && (s.forced || /signs|songs|forced/i.test(s.title || '')))
+            || emb.find((s) => langMatches(s.lang, pref)))
+          : (emb.find((s) => langMatches(s.lang, pref) && !s.forced)
+            || emb.find((s) => langMatches(s.lang, pref)));
+        pick = (matchTrack || enSub)?.i ?? (o?.extSub ? -3 : -1);
+      } else if (!(hasSeriesSub && slang.sub === 'off')) {
+        if (curAud && !audioIsEn && curAud.lang && curAud.lang !== 'und' && (enSub || o?.extSub)) pick = enSub ? enSub.i : -3;
+        else if (o?.isAnime && audioIsEn && signsSub) pick = signsSub.i;
+      }
+      ss.value = pick; if (pick >= 0 || pick === -3 || subSel >= 0 || subSel === -3) setSubs(pick, { auto: true });
+    } else { if (ss) ss.hidden = true; if (subSel >= 0 || subSel === -3) setSubs(-1, { auto: true }); }
   }
 
   function clearDvrTimer() { clearInterval(dvrTimer); dvrTimer = null; }
@@ -4702,6 +4904,7 @@ const Player = (() => {
     }
     sleepMode = null; sleepEndAt = 0; sleepBaseVol = null;
     syncDockLiveBar();
+    syncStatusPills();
   }
   function sleepLabel() {
     if (sleepMode === 'ep') return 'End of ep';
@@ -4711,16 +4914,128 @@ const Player = (() => {
     }
     return 'Off';
   }
+  function syncStatusPills() {
+    const lp = $('#pLoopPill', el);
+    if (lp) {
+      if (abLoop.a !== null && abLoop.b !== null) {
+        lp.hidden = false;
+        lp.textContent = `🔁 ${fmtTime(abLoop.a)}–${fmtTime(abLoop.b)} ×`;
+        lp.title = 'A–B Loop active · click to clear (Shift+L)';
+      } else if (abLoop.a !== null) {
+        lp.hidden = false;
+        lp.textContent = `🔁 A: ${fmtTime(abLoop.a)} · Set B`;
+        lp.title = 'Click to set Loop B (Shift+L)';
+      } else {
+        lp.hidden = true;
+      }
+    }
+    const sp = $('#pSleepPill', el);
+    if (sp) {
+      const sl = sleepLabel();
+      if (sl !== 'Off') {
+        sp.hidden = false;
+        sp.textContent = `⏱ ${sl}`;
+        sp.title = 'Sleep timer active · click to edit or cancel';
+      } else {
+        sp.hidden = true;
+      }
+    }
+  }
+  function toggleAbLoop() {
+    if (!o || o.live || pro || casting) return;
+    if (abLoop.a === null) {
+      abLoop.a = pos();
+      renderSeekMarkers();
+      syncStatusPills();
+      showOsd(`Loop A: ${fmtTime(abLoop.a)} · Shift+L for B`);
+    } else if (abLoop.b === null) {
+      const t = pos();
+      if (Math.abs(t - abLoop.a) < 1) abLoop.b = duration ? Math.min(duration - 1, abLoop.a + 5) : abLoop.a + 5;
+      else if (t < abLoop.a) { abLoop.b = abLoop.a; abLoop.a = t; }
+      else abLoop.b = t;
+      renderSeekMarkers();
+      syncStatusPills();
+      showOsd(`Looping ${fmtTime(abLoop.a)} → ${fmtTime(abLoop.b)}`);
+    } else {
+      abLoop = { a: null, b: null };
+      renderSeekMarkers();
+      syncStatusPills();
+      showOsd('A–B Loop cleared');
+    }
+    if (isDockOpen() && dockTab === 'chapters') renderDockBody();
+  }
+  function togglePlayerSleepPop() {
+    const old = $('.p-sleep-pop', el);
+    if (old) { old.remove(); focusPlayer(); wakeControls(); return; }
+    closePopovers();
+    const isSeries = !o?.live && o?.kind === 'series';
+    const pop = document.createElement('div');
+    pop.className = 'cast-menu p-sleep-pop';
+    const opts = [['off', 'Turn off sleep timer'], ...(isSeries ? [['ep', 'End of this episode']] : []), [15, '15 minutes'], [30, '30 minutes'], [45, '45 minutes'], [60, '60 minutes'], [90, '90 minutes']];
+    pop.innerHTML = '<b>Sleep Timer</b>' + opts.map(([v, l]) => {
+      const active = (v === 'off' && !sleepMode) || (v === 'ep' && sleepMode === 'ep');
+      return `<button type="button" class="${active ? 'on' : ''}" data-psl="${v}">${esc(l)}</button>`;
+    }).join('');
+    stageHost().appendChild(pop);
+    $$('[data-psl]', pop).forEach((b) => (b.onclick = () => { setSleepTimer(b.dataset.psl); pop.remove(); focusPlayer(); }));
+    wakeControls();
+    setTimeout(() => document.addEventListener('click', function off(e) {
+      if (!pop.isConnected) return document.removeEventListener('click', off);
+      if (!pop.contains(e.target) && !e.target.closest('#pSleepPill')) { pop.remove(); document.removeEventListener('click', off); wakeControls(); }
+    }), 0);
+  }
+  function minimizeToCorner() {
+    if (!o || miniFloat || pro || casting) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+      try { navigator.keyboard?.unlock?.(); } catch {}
+    }
+    closePopovers();
+    el.scrollTop = 0;
+    el.classList.remove('dock-open', 'mini-hidden', 'idle');
+    clearInterval(dockStatsTimer); dockStatsTimer = null;
+    clearTimeout(idleTimer);
+    miniFloat = true;
+    el.classList.add('mini-float');
+    document.body.classList.remove('playing');
+    document.body.classList.add('mini-playing');
+    document.body.style.overflow = modal.hidden && $('#cmdk')?.hidden !== false ? '' : 'hidden';
+    const exp = $('#pmExpand', el);
+    if (exp) { exp.title = 'Return to full player'; const sp = $('span', exp); if (sp) sp.textContent = 'Expand'; }
+    const hid = $('#pmHide', el);
+    if (hid) hid.title = 'Close player';
+    syncDockLiveBar();
+  }
+  function expandFromMini() {
+    if (!o || !miniFloat) return;
+    miniFloat = false;
+    el.classList.remove('mini-float');
+    document.body.classList.remove('mini-playing');
+    document.body.classList.add('playing');
+    document.body.style.overflow = 'hidden';
+    const exp = $('#pmExpand', el);
+    if (exp) { exp.title = 'Return to full video (Esc)'; const sp = $('span', exp); if (sp) sp.textContent = 'Full Video'; }
+    const hid = $('#pmHide', el);
+    if (hid) hid.title = 'Hide corner preview';
+    focusPlayer();
+    wakeControls();
+  }
+  function toggleMiniFloat() {
+    if (miniFloat) expandFromMini();
+    else minimizeToCorner();
+  }
   function setSleepTimer(val) {
     clearSleepTimer(true);
     if (!val || val === 'off') {
       showOsd('Sleep timer: Off');
+      syncStatusPills();
       if (isDockOpen()) renderDockHeaderOnly();
       return;
     }
     if (val === 'ep') {
       sleepMode = 'ep';
       showOsd('Sleep timer: Stop after this episode');
+      syncStatusPills();
       if (isDockOpen()) renderDockHeaderOnly();
       return;
     }
@@ -4730,6 +5045,7 @@ const Player = (() => {
     sleepEndAt = Date.now() + mins * 60000;
     sleepBaseVol = video ? video.volume : Math.max(0, Math.min(1, +localGet('vol', 1)));
     showOsd(`Sleep timer: ${mins} min`);
+    syncStatusPills();
     sleepInterval = setInterval(() => {
       if (!o || sleepMode !== 'time') return clearSleepTimer(false);
       const remSec = (sleepEndAt - Date.now()) / 1000;
@@ -4749,13 +5065,17 @@ const Player = (() => {
         try { video.volume = Math.max(0.02, sleepBaseVol * (remSec / 10)); } catch {}
       }
       syncDockLiveBar();
+      syncStatusPills();
     }, 1000);
     if (isDockOpen()) renderDockHeaderOnly();
   }
 
   const bmKey = () => `bm.${o?.progressKey || `${o?.kind}:${o?.id}`}`;
-  const BM_MAX_PER_TITLE = 20;
-  const BM_MAX_GLOBAL = 60;
+  const bmServerKey = () => o?.progressKey || `${o?.kind}:${o?.id}`;
+  const BM_MAX_PER_TITLE = 30;
+  const BM_MAX_GLOBAL = 80;
+  const BM_MAX_THUMBS = 24;
+  let bmLastSyncAt = 0;
   function bmReadAllEntries() {
     const out = [];
     try {
@@ -4767,6 +5087,30 @@ const Player = (() => {
       }
     } catch {}
     return out;
+  }
+  function bmEnforceThumbCap(activeFullKey, activeList) {
+    const all = bmReadAllEntries();
+    const withThumb = [];
+    for (const b of activeList) {
+      if (b && b.thumb) withThumb.push({ entry: null, b, ts: b.created || 0, isCur: true });
+    }
+    for (const entry of all) {
+      if (entry.k === activeFullKey) continue;
+      for (const b of entry.arr) {
+        if (b && b.thumb) withThumb.push({ entry, b, ts: b.created || 0, isCur: false });
+      }
+    }
+    if (withThumb.length <= BM_MAX_THUMBS) return;
+    withThumb.sort((a, b) => (a.isCur ? 1 : 0) - (b.isCur ? 1 : 0) || a.ts - b.ts);
+    const drop = withThumb.length - BM_MAX_THUMBS;
+    const dirty = new Set();
+    for (let i = 0; i < drop; i++) {
+      withThumb[i].b.thumb = '';
+      if (withThumb[i].entry) dirty.add(withThumb[i].entry);
+    }
+    for (const entry of dirty) {
+      try { localStorage.setItem(entry.k, JSON.stringify(entry.arr)); } catch {}
+    }
   }
   function bmEnforceGlobalCap(activeFullKey, activeList) {
     const all = bmReadAllEntries().filter((x) => x.k !== activeFullKey);
@@ -4817,8 +5161,10 @@ const Player = (() => {
     const trimmed = (Array.isArray(list) ? list : []).slice(0, BM_MAX_PER_TITLE);
     const fullKey = 'mq.' + bmKey();
     bmEnforceGlobalCap(fullKey, trimmed);
+    bmEnforceThumbCap(fullKey, trimmed);
     const write = (arr) => {
-      localStorage.setItem(fullKey, JSON.stringify(arr));
+      if (arr.length) localStorage.setItem(fullKey, JSON.stringify(arr));
+      else localStorage.removeItem(fullKey);
     };
     try {
       write(trimmed);
@@ -4835,40 +5181,71 @@ const Player = (() => {
       }
     }
     if (syncServer) {
-      const key = o.progressKey || `${o.kind}:${o.id}`;
+      const key = bmServerKey();
       post('/api/bookmarks', {
         key,
         bookmarks: trimmed.map(({ id, t, label, created }) => ({ id, t, label, created })),
       }).catch(() => {});
     }
   }
-  async function syncBookmarksFromServer() {
+  async function syncBookmarksFromServer({ authoritative = false } = {}) {
     if (!o || o.live) return;
     const me = o;
-    const key = o.progressKey || `${o.kind}:${o.id}`;
+    const key = bmServerKey();
     const r = await api(`/api/bookmarks?key=${encodeURIComponent(key)}`).catch(() => null);
     if (!r || o !== me) return;
+    bmLastSyncAt = Date.now();
     const remote = Array.isArray(r) ? r : (Array.isArray(r.bookmarks) ? r.bookmarks : null);
-    if (!remote || !remote.length) return;
+    if (!remote) return;
     const local = getBookmarks();
-    const byId = new Map(local.map((b) => [b.id, b]));
-    let changed = false;
+    // Migrate legacy local-only bookmarks up to server if server has none yet
+    if (!remote.length && local.length && !authoritative) {
+      post('/api/bookmarks', {
+        key,
+        bookmarks: local.map(({ id, t, label, created }) => ({ id, t, label, created })),
+      }).catch(() => {});
+      return;
+    }
+    const thumbOf = (rb) => {
+      if (rb.thumb) return rb.thumb;
+      const byId = rb.id ? local.find((x) => x.id === rb.id && x.thumb) : null;
+      if (byId) return byId.thumb;
+      const byT = local.find((x) => Math.abs(x.t - +rb.t) <= 2 && x.thumb);
+      return byT ? byT.thumb : '';
+    };
+    const next = [];
     for (const rb of remote) {
       if (!rb || !Number.isFinite(+rb.t)) continue;
-      if (rb.id && byId.has(rb.id)) continue;
-      if (local.some((lb) => Math.abs(lb.t - +rb.t) <= 2)) continue;
-      local.push({
+      next.push({
         id: rb.id || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         t: Math.max(0, Math.round(+rb.t)),
         label: (rb.label || '').trim() || `Scene at ${fmtTime(+rb.t)}`,
-        thumb: rb.thumb || '',
+        thumb: thumbOf(rb),
         created: rb.created || Date.now(),
       });
-      changed = true;
     }
+    if (!authoritative) {
+      // Preserve any unsynced local entries not yet on server and push merged set once
+      let pushedLocal = false;
+      for (const lb of local) {
+        if (!next.some((x) => x.id === lb.id || Math.abs(x.t - lb.t) <= 2)) {
+          next.push(lb);
+          pushedLocal = true;
+        }
+      }
+      next.sort((a, b) => a.t - b.t);
+      const changed = next.length !== local.length || next.some((x, i) => x.id !== local[i]?.id || x.t !== local[i]?.t || x.label !== local[i]?.label);
+      if (changed || pushedLocal) {
+        saveBookmarks(next, { syncServer: pushedLocal });
+        syncChaptersBadge();
+        if (isDockOpen() && dockTab === 'chapters') renderDockBody();
+      }
+      return;
+    }
+    next.sort((a, b) => a.t - b.t);
+    const changed = next.length !== local.length || next.some((x, i) => x.id !== local[i]?.id || x.t !== local[i]?.t || x.label !== local[i]?.label);
     if (changed) {
-      local.sort((a, b) => a.t - b.t);
-      saveBookmarks(local, { syncServer: false });
+      saveBookmarks(next, { syncServer: false });
       syncChaptersBadge();
       if (isDockOpen() && dockTab === 'chapters') renderDockBody();
     }
@@ -4878,7 +5255,7 @@ const Player = (() => {
       if (!video || !video.videoWidth || !video.videoHeight) return '';
       const c = document.createElement('canvas'); c.width = 160; c.height = 90;
       c.getContext('2d').drawImage(video, 0, 0, 160, 90);
-      return c.toDataURL('image/jpeg', 0.72);
+      return c.toDataURL('image/jpeg', 0.65);
     } catch { return ''; }
   }
   function wireFadeImgs(root) {
@@ -4900,18 +5277,30 @@ const Player = (() => {
   function addBookmark(customLabel = '') {
     if (!o || o.live) return;
     const t = Math.max(0, Math.round(pos()));
-    const list = getBookmarks().filter((x) => Math.abs(x.t - t) > 2);
-    list.push({
+    const entry = {
       id: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       t, label: (customLabel || '').trim() || `Scene at ${fmtTime(t)}`,
       thumb: captureFrameThumb(), created: Date.now(),
-    });
+    };
+    const list = getBookmarks().filter((x) => Math.abs(x.t - t) > 2);
+    list.push(entry);
     list.sort((a, b) => a.t - b.t);
-    saveBookmarks(list);
+    saveBookmarks(list, { syncServer: false });
+    // Single-entry upsert keeps concurrent mpv / Phone Remote bookmarks intact
+    post('/api/bookmarks', {
+      key: bmServerKey(), id: entry.id, t: entry.t, label: entry.label, created: entry.created,
+    }).catch(() => {});
     syncChaptersBadge();
     showOsd(`Bookmarked ${fmtTime(t)}`);
     toast(`🔖 Saved bookmark at ${fmtTime(t)}`);
     if (isDockOpen() && dockTab === 'chapters') renderDockBody();
+  }
+  function deleteBookmark(id) {
+    if (!o || o.live || !id) return;
+    const key = bmServerKey();
+    saveBookmarks(getBookmarks().filter((x) => x.id !== id), { syncServer: false });
+    api(`/api/bookmarks/${encodeURIComponent(id)}?key=${encodeURIComponent(key)}`, { method: 'DELETE' }).catch(() => {});
+    syncChaptersBadge();
   }
 
   function syncEpisodeState(d, matchFn, patch) {
@@ -5019,21 +5408,22 @@ const Player = (() => {
   }
 
   function syncDockLiveBar() {
-    if (!canDock()) return;
+    if (!o) return;
     const p = pos();
     const paused = video ? video.paused : (casting ? casting.state !== 'PLAYING' : false);
     const muted = casting ? !!casting.muted : !!(video?.muted || (video?.volume ?? 1) <= 0.001);
     const pmPlay = $('#pmPlay', el); if (pmPlay) pmPlay.innerHTML = paused ? I.play : I.pause;
     const pmMute = $('#pmMute', el); if (pmMute) pmMute.innerHTML = volIcon(casting ? (casting.vol ?? 1) : (video?.volume ?? 1), muted);
-    if (!el.classList.contains('dock-open')) return;
+    const pctStr = !o.live && duration ? `${Math.min(100, Math.max(0, (p / duration) * 100))}%` : (o.live ? '100%' : '0%');
+    const pmFill = $('#pmProgFill', el);
+    if (pmFill) pmFill.style.width = pctStr;
+    el.classList.toggle('is-paused', paused);
+    if (!canDock() || !el.classList.contains('dock-open')) return;
     const pdPlay = $('#pdPlay', el); if (pdPlay) pdPlay.innerHTML = paused ? I.play : I.pause;
     const pdTime = $('#pdTime', el);
     if (pdTime) pdTime.textContent = o.spoilerFree ? '' : (duration ? `${fmtTime(p)} / ${fmtTime(duration)}` : fmtTime(p));
     const pdFill = $('#pdProgFill', el);
-    const pctStr = duration ? `${Math.min(100, Math.max(0, (p / duration) * 100))}%` : '0%';
     if (pdFill && duration) pdFill.style.width = pctStr;
-    const pmFill = $('#pmProgFill', el);
-    if (pmFill && duration) pmFill.style.width = pctStr;
     const pdSleepLbl = $('#pdSleepLbl', el);
     if (pdSleepLbl) {
       const sl = sleepLabel();
@@ -5513,7 +5903,7 @@ const Player = (() => {
         <div class="pd-card">
           <div class="pd-card-hd">
             <h4>Scene Bookmarks (${bms.length})</h4>
-            <span class="muted">Saved locally with frame preview</span>
+            <span class="muted">Synced across Web, Pro Player &amp; Phone Remote</span>
           </div>
           <div class="pd-bm-add">
             <input type="text" id="pdBmLabel" class="pd-ep-search" placeholder="Label this moment (optional)…">
@@ -5566,18 +5956,18 @@ const Player = (() => {
     });
     $$('[data-bm-del]', body).forEach((btn) => (btn.onclick = (ev) => {
       ev.stopPropagation();
-      saveBookmarks(getBookmarks().filter((x) => x.id !== btn.dataset.bmDel));
-      syncChaptersBadge();
+      deleteBookmark(btn.dataset.bmDel);
       renderDockChapters(body);
     }));
-    $('#pdLoopA', body).onclick = () => { abLoop.a = pos(); if (abLoop.b !== null && abLoop.b <= abLoop.a + 1) abLoop.b = null; renderSeekMarkers(); renderDockChapters(body); toast(`Loop start A set at ${fmtTime(abLoop.a)}`); };
+    if (Date.now() - bmLastSyncAt > 2500) syncBookmarksFromServer({ authoritative: true });
+    $('#pdLoopA', body).onclick = () => { abLoop.a = pos(); if (abLoop.b !== null && abLoop.b <= abLoop.a + 1) abLoop.b = null; renderSeekMarkers(); syncStatusPills(); renderDockChapters(body); toast(`Loop start A set at ${fmtTime(abLoop.a)}`); };
     $('#pdLoopB', body).onclick = () => {
       const t = pos();
       if (abLoop.a === null) abLoop.a = Math.max(0, t - 15);
       if (t <= abLoop.a + 1) { abLoop.b = abLoop.a; abLoop.a = t; } else { abLoop.b = t; }
-      renderSeekMarkers(); renderDockChapters(body); toast(`Looping ${fmtTime(abLoop.a)} → ${fmtTime(abLoop.b)}`);
+      renderSeekMarkers(); syncStatusPills(); renderDockChapters(body); toast(`Looping ${fmtTime(abLoop.a)} → ${fmtTime(abLoop.b)}`);
     };
-    if ($('#pdLoopClr', body)) $('#pdLoopClr', body).onclick = () => { abLoop = { a: null, b: null }; renderSeekMarkers(); renderDockChapters(body); toast('Scene loop cleared'); };
+    if ($('#pdLoopClr', body)) $('#pdLoopClr', body).onclick = () => { abLoop = { a: null, b: null }; renderSeekMarkers(); syncStatusPills(); renderDockChapters(body); toast('Scene loop cleared'); };
   }
 
   function renderDockStream(body) {
@@ -5621,6 +6011,11 @@ const Player = (() => {
 
         <div class="pd-card">
           <div class="pd-card-hd"><h4>Subtitle Studio</h4><span class="muted">Offset: ${userShift > 0 ? '+' : ''}${(userShift / 1000).toFixed(2)}s${syncedOnce ? ' · Auto-synced' : ''}</span></div>
+          ${o.kind === 'series' && o.sid && getSeriesLang(o.sid) ? (() => {
+            const sl = getSeriesLang(o.sid);
+            const parts = [sl.audioLang ? `Audio: ${langName(sl.audioLang) || sl.audioLang.toUpperCase()}` : '', sl.sub !== undefined ? `Subs: ${sl.sub === 'off' ? 'Off' : sl.sub === 'ext' ? 'Online' : (langName(sl.sub) || sl.sub.toUpperCase())}` : ''].filter(Boolean).join(' · ');
+            return parts ? `<div class="pd-slang-bar"><span>Series memory: <b>${esc(parts)}</b></span><button type="button" class="pd-mini-act" id="pdSlangClr">Reset to global</button></div>` : '';
+          })() : ''}
           <div class="pd-pill-wrap">
             <button type="button" class="chip sm ${subSel === -1 ? 'on' : ''}" data-pdsub="-1">Off</button>
             ${o.extSub ? `<button type="button" class="chip sm ${subSel === -3 ? 'on' : ''}" data-pdsub="-3">${esc(o.extSubLabel || 'English (Online)')}</button>` : ''}
@@ -5639,6 +6034,18 @@ const Player = (() => {
               <button type="button" data-pdsd="250">+0.25s</button><button type="button" data-pdsd="1000">+1s</button>
             </div>
           </div>
+          <div class="pd-sub-row">
+            <div class="pd-nudge"><span>OLED Brightness:</span>${SUB_LUMS.map(([k, l]) => `<button type="button" class="${subLum === k ? 'on' : ''}" data-pdslum="${k}">${esc(l)}</button>`).join('')}</div>
+          </div>
+          <div class="pd-sub-row">
+            <div class="pd-nudge"><span>Backdrop:</span>${SUB_BGS.map(([k, l]) => `<button type="button" class="${subBg === k ? 'on' : ''}" data-pdsbg="${k}">${esc(l)}</button>`).join('')}</div>
+          </div>
+          <div class="pd-sub-row pd-sub-off-row">
+            <span class="muted">Bottom Offset (2.39:1 bar):</span>
+            <input type="range" class="sub-off-range" id="pdSubOff" min="0" max="96" step="8" value="${subOffset}" aria-label="Subtitle bottom offset">
+            <b class="mono" id="pdSubOffVal">${subOffset}px</b>
+          </div>
+          <div class="sub-preview-box">${subPreviewHTML(subSize, subLum, subBg, subOffset)}</div>
         </div>
 
         <div class="pd-card">
@@ -5693,6 +6100,7 @@ const Player = (() => {
     }));
     $$('[data-pdaud]', body).forEach((b) => (b.onclick = () => {
       audio = +b.dataset.pdaud;
+      rememberSeriesAudio(audio);
       if ($('#pAudio', el)) $('#pAudio', el).value = String(audio);
       const at = pos(); offset = at;
       load({ target: at, splice: mseActive && started && !o.live });
@@ -5716,6 +6124,20 @@ const Player = (() => {
     $('#pdExtSub', body).onclick = () => { closeDock(); setTimeout(() => openExtSubsPicker(), 220); };
     $('#pdReplay8', body).onclick = () => { replayWithSubs(); closeDock(); };
     $$('[data-pdssz]', body).forEach((b) => (b.onclick = () => { setSubSize(b.dataset.pdssz, true); renderDockStream(body); }));
+    $$('[data-pdslum]', body).forEach((b) => (b.onclick = () => { setSubLum(b.dataset.pdslum, true); renderDockStream(body); }));
+    $$('[data-pdsbg]', body).forEach((b) => (b.onclick = () => { setSubBg(b.dataset.pdsbg, true); renderDockStream(body); }));
+    if ($('#pdSubOff', body)) {
+      $('#pdSubOff', body).oninput = (e) => {
+        setSubOffset(+e.target.value, false);
+        const v = $('#pdSubOffVal', body); if (v) v.textContent = `${subOffset}px`;
+        const pv = $('.sub-preview-box', body); if (pv) pv.innerHTML = subPreviewHTML(subSize, subLum, subBg, subOffset);
+      };
+    }
+    if ($('#pdSlangClr', body)) $('#pdSlangClr', body).onclick = () => {
+      clearSeriesLang(o.sid);
+      toast('Cleared series language memory');
+      renderDockStream(body);
+    };
     $$('[data-pdsd]', body).forEach((b) => (b.onclick = () => {
       if (b.dataset.pdsd === 'reset') { userShift = 0; localSet('subshift.' + sk(), 0); rebuildCues(); toast('Subtitle delay reset to 0.0s'); }
       else nudgeSubs(+b.dataset.pdsd);
@@ -6001,7 +6423,9 @@ const Player = (() => {
     try { document.activeElement?.blur?.(); } catch {}
     stopHero(); clearTimeout(detailTrailerT);
     $$('.hero-trailer, .trailer-frame').forEach((f) => f.remove()); $('#heroSound')?.remove();
+    document.body.classList.remove('mini-playing');
     document.body.classList.add('playing');
+    miniFloat = false;
     if (o) await close(true);
     if (my !== openGen) return;
     o = opts; credits = null; creditsEnd = null; creditsMixed = false; hasPostCredits = false; skipped = new Set(); userDismissed = new Set(); creditsDismissed = false; clearUndoSkip(); stalls = []; watchedSecs = 0; watchedAt = 0; offset = opts.resume > 5 ? opts.resume : 0; duration = opts.duration || 0; audio = 0; probe = null; historySent = false; nextShown = false; prespoolSent = false;
@@ -6029,13 +6453,15 @@ const Player = (() => {
     el.innerHTML = `<div class="p-stage" id="pStage">
       <div class="p-video-shell" id="pVideoShell">
         <video playsinline></video>
-        ${hasDock ? `<div class="p-mini-ctl" id="pMiniCtl" aria-label="Corner mini player controls">
+        <div class="p-mini-ctl" id="pMiniCtl" aria-label="Corner mini player controls">
           <button type="button" class="pmini-btn" id="pmPlay" title="Play / Pause">${I.pause}</button>
           <button type="button" class="pmini-btn" id="pmMute" title="Mute">${volIcon(savedVol, savedMuted)}</button>
+          <span class="pmini-title">${o.live ? '<span class="live-dot"></span> ' : ''}${esc(o.title)}</span>
           <span class="pmini-spacer"></span>
           <button type="button" class="pmini-btn pmini-back" id="pmExpand" title="Return to full video (Esc)">${I.chevUp}<span>Full Video</span></button>
           <button type="button" class="pmini-btn" id="pmHide" title="Hide corner preview">${I.close}</button>
-        </div><div class="pmini-prog"><i id="pmProgFill"></i></div>` : ''}
+        </div>
+        <div class="pmini-prog"><i id="pmProgFill"></i></div>
       </div>
       <div class="spin-wrap"><div class="spinner"></div><div class="spin-lbl">Loading…</div></div>
       <div class="p-osd-center" aria-hidden="true"></div>
@@ -6061,7 +6487,10 @@ const Player = (() => {
             ${o.live ? `<button class="pbtn pbtn-txt" id="pGuide" title="Mini-guide & live scores (G)">Guide</button>` : ''}
             ${o.live ? `<button class="pbtn pbtn-txt" id="pRec" title="Record live channel (DVR)">● REC</button>` : ''}
             <div class="vol-wrap"><button class="pbtn" id="pMute" title="Mute (M · Scroll wheel on Vol bar or Shift+Scroll)">${volIcon(savedVol, savedMuted)}</button><input class="vol" id="pVol" type="range" min="0" max="1" step="0.01" value="${savedMuted ? 0 : savedVol}" title="Volume (Scroll here, Shift+Scroll, or ↑ / ↓)" aria-label="Volume"></div>
-            <button type="button" class="time-btn" id="pTime" title="Click to toggle remaining time"></button><span class="spacer"></span>
+            <button type="button" class="time-btn" id="pTime" title="Click to toggle remaining time"></button>
+            <button type="button" class="pc-pill ab" id="pLoopPill" hidden></button>
+            <button type="button" class="pc-pill sleep" id="pSleepPill" hidden></button>
+            <span class="spacer"></span>
             ${hasDock ? `<button class="pbtn pbtn-txt" id="pDockBtn" title="${o.kind === 'series' ? 'Episodes, Chapters & Cast (E · Scroll down)' : 'Chapters, Cast & Details (E · Scroll down)'}">${I.episodes}<span>${o.kind === 'series' ? 'Episodes' : 'More'}</span></button>` : ''}
             <select id="pSubs" hidden title="Subtitles (C)"></select>
             <select id="pAudio" hidden title="Audio track (A)"></select>
@@ -6072,6 +6501,7 @@ const Player = (() => {
             ${o.next ? `<button class="pbtn" id="pNextEp" title="Next episode (N)">${I.next}</button>` : ''}
             <button class="pbtn" id="pInfo" title="Playback info (I)">${I.info}</button>
             <button class="pbtn" id="pPro" title="Open in the pro player (P)" hidden>${I.pro}</button>
+            <button class="pbtn" id="pMini" title="Minimize to corner (Shift+M)">${I.mini}</button>
             ${hasPip ? `<button class="pbtn" id="pPip" title="Picture-in-Picture (Shift+P)">${I.pip}</button>` : ''}
             <button class="pbtn" id="pCast" title="Play on a TV">${I.cast}</button>
             <button class="pbtn" id="pFull" title="Fullscreen (F)">${document.fullscreenElement ? I.unfull : I.full}</button>
@@ -6082,11 +6512,11 @@ const Player = (() => {
     ${hasDock ? '<section class="p-dock" id="pDock" aria-label="In-player episodes and details"></section>' : ''}`;
     el.hidden = false;
     el.classList.toggle('has-dock', hasDock);
-    el.classList.remove('dock-open', 'mini-hidden');
+    el.classList.remove('dock-open', 'mini-hidden', 'mini-float', 'is-paused');
     el.classList.toggle('spoiler-free', !!o.spoilerFree);
     el.classList.remove('zoom-fill', 'zoom-110');
-    el.classList.toggle('sub-sm', subSize === 'sm');
-    el.classList.toggle('sub-lg', subSize === 'lg');
+    applySubStyle();
+    syncStatusPills();
     document.body.style.overflow = 'hidden'; SKIPS = [];
     if (!PLAYER_STATE.open) {
       if (history.state?.modal) history.replaceState({ player: true }, '', location.href); else history.pushState({ player: true }, '', location.href);
@@ -6683,6 +7113,7 @@ const Player = (() => {
     $('#pBack').onclick = () => close();
     $('#pPlay').onclick = () => togglePlay(false);
     video.onclick = () => {
+      if (miniFloat) { expandFromMini(); return; }
       if (isDockOpen()) { closeDock(); return; }
       if (closePopovers()) return;
       clearTimeout(clickTimer);
@@ -6691,6 +7122,7 @@ const Player = (() => {
     video.ondblclick = (e) => {
       e.preventDefault();
       clearTimeout(clickTimer); clickTimer = null;
+      if (miniFloat) { expandFromMini(); return; }
       if (isDockOpen()) return closeDock();
       fullscreen();
     };
@@ -6698,8 +7130,21 @@ const Player = (() => {
     if ($('#pScrollCue')) $('#pScrollCue').onclick = () => openDock();
     if ($('#pmPlay')) $('#pmPlay').onclick = (e) => { e.stopPropagation(); togglePlay(false); syncDockLiveBar(); };
     if ($('#pmMute')) $('#pmMute').onclick = (e) => { e.stopPropagation(); toggleMute(true); syncDockLiveBar(); };
-    if ($('#pmExpand')) $('#pmExpand').onclick = (e) => { e.stopPropagation(); closeDock(); };
-    if ($('#pmHide')) $('#pmHide').onclick = (e) => { e.stopPropagation(); el.classList.add('mini-hidden'); renderDockHeaderOnly(); };
+    if ($('#pmExpand')) $('#pmExpand').onclick = (e) => { e.stopPropagation(); if (miniFloat) expandFromMini(); else closeDock(); };
+    if ($('#pmHide')) $('#pmHide').onclick = (e) => { e.stopPropagation(); if (miniFloat) close(); else { el.classList.add('mini-hidden'); renderDockHeaderOnly(); } };
+    if ($('#pMini')) $('#pMini').onclick = (e) => { e.stopPropagation(); minimizeToCorner(); };
+    if ($('#pLoopPill')) $('#pLoopPill').onclick = (e) => {
+      e.stopPropagation();
+      if (abLoop.a !== null && abLoop.b === null) toggleAbLoop();
+      else {
+        abLoop = { a: null, b: null };
+        renderSeekMarkers();
+        syncStatusPills();
+        if (isDockOpen() && dockTab === 'chapters') renderDockBody();
+        showOsd('A–B Loop cleared');
+      }
+    };
+    if ($('#pSleepPill')) $('#pSleepPill').onclick = (e) => { e.stopPropagation(); togglePlayerSleepPop(); };
     el.onscroll = () => {
       if (dockScrollRaf) return;
       dockScrollRaf = requestAnimationFrame(() => { dockScrollRaf = 0; syncDockScrollState(); });
@@ -6922,6 +7367,7 @@ const Player = (() => {
     playLive(target);
   }
   let drawerTab = 'scores';
+  let drawerChFilter = '';
   async function toggleMiniGuide(force) {
     if (!o?.live) return;
     const dr = $('#pDrawer', el); if (!dr) return;
@@ -6933,6 +7379,16 @@ const Player = (() => {
       <button class="pbtn" id="ldClose" title="Close (G / Esc)">${I.close}</button></div>
       <div class="ld-body"><div class="muted" style="padding:14px">Loading…</div></div>`;
     $('#ldClose', dr).onclick = () => toggleMiniGuide(false);
+    const wireItems = (scope) => {
+      $$('[data-ld-play]', scope).forEach((elItem) => {
+        elItem.onclick = () => {
+          const target = ITEMS.get(elItem.dataset.ldPlay);
+          if (!target) return;
+          toggleMiniGuide(false);
+          playLive(target);
+        };
+      });
+    };
     const renderBody = async () => {
       const body = $('.ld-body', dr); if (!body || dr.hidden) return;
       $$('[data-ldt]', dr).forEach((b) => b.classList.toggle('on', b.dataset.ldt === drawerTab));
@@ -6971,6 +7427,7 @@ const Player = (() => {
         body.innerHTML = (gameHtml || evHtml)
           ? (gameHtml ? `<div class="ld-sec">Live & Upcoming Games</div>${gameHtml}` : '') + (evHtml ? `<div class="ld-sec">Live Sport Channels</div>${evHtml}` : '')
           : '<div class="muted" style="padding:14px">No live sport fixtures right now.</div>';
+        wireItems(body);
       } else {
         const [rec, favs] = await Promise.all([api('/api/live/recent').catch(() => []), api('/api/live/channels?cat=favs').catch(() => [])]);
         if (!body.isConnected || dr.hidden) return;
@@ -6982,21 +7439,34 @@ const Player = (() => {
             ${ch.now ? `<div class="ld-title">${esc(ch.now.title)}</div><div class="ld-sub">until ${fmtClock(ch.now.e)}${ch.next ? ` · Next: ${esc(ch.next.title)}` : ''}</div>` : ''}
           </div>`;
         };
-        const grp = (o.channels || []).slice(0, 30);
-        body.innerHTML =
-          (rec.length ? `<div class="ld-sec">Recent Channels</div>${rec.map(chRow).join('')}` : '') +
-          (favs.length ? `<div class="ld-sec">Favourites</div>${favs.map(chRow).join('')}` : '') +
-          (grp.length ? `<div class="ld-sec">Current Group</div>${grp.map(chRow).join('')}` : '') ||
-          '<div class="muted" style="padding:14px">No channels loaded yet.</div>';
-      }
-      $$('[data-ld-play]', body).forEach((elItem) => {
-        elItem.onclick = () => {
-          const target = ITEMS.get(elItem.dataset.ldPlay);
-          if (!target) return;
-          toggleMiniGuide(false);
-          playLive(target);
+        body.innerHTML = `<div class="ld-search-wrap"><input type="search" id="ldChFilter" class="ld-search" placeholder="Filter channels in group, favs &amp; recent…" value="${esc(drawerChFilter)}" autocomplete="off"></div><div id="ldChList"></div>`;
+        const allGrp = o.channels || [];
+        const paintList = () => {
+          const listHost = $('#ldChList', body); if (!listHost) return;
+          const q = drawerChFilter.trim().toLowerCase();
+          const match = (ch) => !q || (ch.title || '').toLowerCase().includes(q) || (ch.now?.title || '').toLowerCase().includes(q);
+          const fRec = rec.filter(match);
+          const fFavs = favs.filter(match);
+          const fGrp = (q ? allGrp.filter(match).slice(0, 80) : allGrp.slice(0, 30));
+          listHost.innerHTML =
+            (fRec.length ? `<div class="ld-sec">Recent Channels</div>${fRec.map(chRow).join('')}` : '') +
+            (fFavs.length ? `<div class="ld-sec">Favourites</div>${fFavs.map(chRow).join('')}` : '') +
+            (fGrp.length ? `<div class="ld-sec">${q ? `Matches in Group (${fGrp.length})` : `Current Group (${allGrp.length})`}</div>${fGrp.map(chRow).join('')}` : '') ||
+            `<div class="muted" style="padding:14px">${q ? `No channels match “${esc(drawerChFilter)}”.` : 'No channels loaded yet.'}</div>`;
+          wireItems(listHost);
         };
-      });
+        const inp = $('#ldChFilter', body);
+        if (inp) {
+          inp.oninput = (e) => { drawerChFilter = e.target.value; paintList(); };
+          inp.onkeydown = (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              $('[data-ld-play]', body)?.click();
+            }
+          };
+        }
+        paintList();
+      }
     };
     $$('[data-ldt]', dr).forEach((b) => (b.onclick = () => { drawerTab = b.dataset.ldt; renderBody(); }));
     renderBody();
@@ -7030,22 +7500,28 @@ const Player = (() => {
       invalidateCache('/api/home', '/api/anime', '/api/docs', '/api/mylist');
       post('/api/display/restore', {}).catch(() => {});
       if (PLAYER_STATE.open) { PLAYER_STATE.open = false; if (history.state?.player) { PLAYER_STATE.ignorePop = true; history.back(); } }
+      try { navigator.keyboard?.unlock?.(); } catch {}
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-      el.hidden = true; el.innerHTML = ''; el.classList.remove('zoom-fill', 'zoom-110', 'sub-sm', 'sub-lg', 'has-dock', 'dock-open', 'mini-hidden'); document.body.style.overflow = modal.hidden ? '' : 'hidden'; document.body.classList.remove('playing');
+      miniFloat = false;
+      el.hidden = true; el.innerHTML = ''; el.classList.remove('zoom-fill', 'zoom-110', 'sub-sm', 'sub-lg', 'sub-lum-bright', 'sub-lum-comfort', 'sub-lum-dim', 'sub-bg-shadow', 'sub-bg-soft', 'sub-bg-opaque', 'has-dock', 'dock-open', 'mini-hidden', 'mini-float', 'is-paused');
+      document.body.style.overflow = modal.hidden && $('#cmdk')?.hidden !== false ? '' : 'hidden';
+      document.body.classList.remove('playing', 'mini-playing');
       if (typeof pushRemoteState === 'function') pushRemoteState(true);
       if (/^#\/(home|mylist)?$/.test(location.hash) || !location.hash) route();
     }
   }
 
   document.addEventListener('fullscreenchange', () => {
+    const fs = !!document.fullscreenElement;
+    if (fs) navigator.keyboard?.lock?.(['Escape']).catch(() => {});
+    else { try { navigator.keyboard?.unlock?.(); } catch {} }
     if (el.hidden || !o) return;
     const fb = $('#pFull', el);
     if (fb) {
-      const fs = !!document.fullscreenElement;
       fb.innerHTML = fs ? I.unfull : I.full;
       fb.title = fs ? 'Exit fullscreen (F)' : 'Fullscreen (F)';
     }
-    focusPlayer();
+    if (!miniFloat) focusPlayer();
   });
 
   // Smart wheel control:
@@ -7054,7 +7530,7 @@ const Player = (() => {
   //   (Episodes, Chapters, Bookmarks, Stream, Cast X-Ray, More); scroll up from top of panel returns to full video!
   // - On Live TV or wheelMode='vol': wheel adjusts volume over video while still allowing native scrolling inside open panels.
   window.addEventListener('wheel', (e) => {
-    if (el.hidden || !o || document.querySelector('.saver')) return;
+    if (el.hidden || !o || miniFloat || ($('#cmdk') && !$('#cmdk').hidden) || document.querySelector('.saver')) return;
     if (e.ctrlKey || e.metaKey) return;
     const tgt = e.target;
     const hasClosest = !!(tgt && typeof tgt.closest === 'function');
@@ -7102,7 +7578,7 @@ const Player = (() => {
 
   // Global capture-phase keyboard handler: works no matter what element had focus
   window.addEventListener('keydown', (e) => {
-    if (el.hidden || !o || document.querySelector('.saver')) return;
+    if (el.hidden || !o || miniFloat || ($('#cmdk') && !$('#cmdk').hidden) || document.querySelector('.saver')) return;
     if (e.ctrlKey || e.metaKey) return;
     if (/^F\d+$/.test(e.key)) return;
     const k = e.key.toLowerCase();
@@ -7162,18 +7638,20 @@ const Player = (() => {
 
     const stop = () => { e.preventDefault(); e.stopPropagation(); if (e.isTrusted) AUTOPLAY.chain = 0; Saver.touch?.(); };
 
-    // Escape / Backspace layered close: popovers -> Theater Dock -> exit player
+    // Escape / Backspace layered close: popovers -> Theater Dock -> Fullscreen -> exit player
     if (k === 'escape') {
       if (closePopovers()) { stop(); return; }
       if (isDockOpen()) { stop(); closeDock(); return; }
-      if (!document.fullscreenElement) { stop(); close(); }
+      if (document.fullscreenElement) { stop(); document.exitFullscreen().catch(() => {}); return; }
+      stop(); close();
       return;
     }
     if (k === 'backspace') {
       stop();
       if (closePopovers()) return;
       if (isDockOpen()) { closeDock(); return; }
-      if (!document.fullscreenElement) close();
+      if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+      close();
       return;
     }
 
@@ -7190,6 +7668,7 @@ const Player = (() => {
     if (k === 'j') { stop(); seekBy(e.shiftKey ? -30 : -10); return; }
     if (k === 'l') {
       stop();
+      if (e.shiftKey && !o.live && !pro && !casting) { toggleAbLoop(); return; }
       if (o.live) { if (!pro && !casting) toggleLastChannel(); }
       else seekBy(e.shiftKey ? 30 : 10);
       return;
@@ -7219,7 +7698,12 @@ const Player = (() => {
     if (k === 'pagedown' && o.live && !pro && !casting && o.channels?.length > 1) { stop(); zap(1); return; }
     if (e.key === '=' || e.key === '+') { stop(); stepVolume(0.05); return; }
     if (e.key === '-' || e.key === '_') { stop(); stepVolume(-0.05); return; }
-    if (k === 'm') { stop(); toggleMute(true); return; }
+    if (k === 'm') {
+      stop();
+      if (e.shiftKey) toggleMiniFloat();
+      else toggleMute(true);
+      return;
+    }
 
     // Direct jump 0-9 (0%..90%), Home, End
     if (!e.shiftKey && !e.altKey && /^[0-9]$/.test(e.key) && !o.live && duration > 0) {
@@ -7257,7 +7741,11 @@ const Player = (() => {
       return;
     }
     if (k === 'n' && o.next) { stop(); if (!pro && !casting) o.next.go(); return; }
-    if (k === 'b' && o.prev) { stop(); if (!pro && !casting) o.prev.go(); return; }
+    if (k === 'b') {
+      if (e.shiftKey && !o.live && !pro && !casting) { stop(); addBookmark(); return; }
+      if (o.prev) { stop(); if (!pro && !casting) o.prev.go(); }
+      return;
+    }
     if (k === 'g') {
       if (o.live) { if (!pro && !casting) { stop(); toggleMiniGuide(); } }
       else if (!pro && !casting && (subSel >= 0 || subSel === -3)) { stop(); nudgeSubs(-250); }
@@ -7322,6 +7810,7 @@ const Player = (() => {
     if (tracks.length < 2) return showOsd('Single audio track');
     const idx = (v !== undefined && v !== null && !Number.isNaN(+v)) ? Math.max(0, Math.min(tracks.length - 1, +v)) : (audio + 1) % tracks.length;
     audio = idx;
+    rememberSeriesAudio(idx);
     const as = $('#pAudio', el); if (as) as.value = String(idx);
     const a = tracks[idx];
     showOsd(`Audio: ${langName(a.lang) || `Track ${idx + 1}`}${a.ch > 2 ? ' · 5.1' : ''}`);
@@ -7433,7 +7922,7 @@ const Player = (() => {
     };
   }
 
-  return { open, close, back, cmd, snapshot, cycleSubs, _dbg: () => ({ ai, mse: mseActive, liveBufSecs, liveBehind, attempts: attempts.map((a) => a.id + (a.tx ? 'tx' : '') + (a.alt ? 'alt' : '')), src: video?.src }) };
+  return { open, close, back, cmd, snapshot, cycleSubs, syncSubStyle: applySubStyle, minimize: minimizeToCorner, expand: expandFromMini, isMinimized: () => miniFloat, _dbg: () => ({ ai, mse: mseActive, liveBufSecs, liveBehind, attempts: attempts.map((a) => a.id + (a.tx ? 'tx' : '') + (a.alt ? 'alt' : '')), src: video?.src }) };
 })();
 
 // OLED care: a black screen with a dim drifting clock after a while with nothing moving.
@@ -7513,6 +8002,15 @@ async function openSettings() {
       <label class="tog"><input type="checkbox" id="optSkipFillerSet" ${prefs.skipFiller ? 'checked' : ''}> Skip anime filler episodes automatically</label>
       <label class="tog"><input type="checkbox" id="optTv" ${document.body.classList.contains('tv') ? 'checked' : ''}> TV mode (big screen, arrows / gamepad)</label></div>
     <p class="muted">Intros, recaps and end credits combine MKV chapters, crowd-sourced TV &amp; anime skip databases (IntroDB, TheIntroDB, AniSkip — zero provider connections) and local audio fingerprinting.${skipCov} When a version stutters, playback moves to another copy of the same title, and the smoothest copy is picked first next time.</p>
+    <h4>Subtitles (OLED Studio)</h4>
+    <p>Tuned for dark-room OLED viewing: 75% grey avoids HDR eye fatigue, Outline/Shadow eliminates grey-box blooming, and Bottom Offset lifts cues cleanly above 2.39:1 letterbox bars.</p>
+    <div class="sub-set-box" id="subSetBox">
+      <div class="pd-sub-row"><div class="pd-nudge"><span>Size:</span>${SUB_SIZES.map(([k, l]) => `<button type="button" class="${localGet('subsize', 'md') === k ? 'on' : ''}" data-set-ssz="${k}">${l}</button>`).join('')}</div></div>
+      <div class="pd-sub-row"><div class="pd-nudge"><span>Luminance:</span>${SUB_LUMS.map(([k, l]) => `<button type="button" class="${localGet('subLum', 'comfort') === k ? 'on' : ''}" data-set-slum="${k}">${esc(l)}</button>`).join('')}</div></div>
+      <div class="pd-sub-row"><div class="pd-nudge"><span>Backdrop:</span>${SUB_BGS.map(([k, l]) => `<button type="button" class="${localGet('subBg', 'shadow') === k ? 'on' : ''}" data-set-sbg="${k}">${esc(l)}</button>`).join('')}</div></div>
+      <div class="pd-sub-row pd-sub-off-row"><span class="muted">Bottom offset:</span><input type="range" class="sub-off-range" id="setSubOff" min="0" max="96" step="8" value="${parseInt(localGet('subOffset', '0'), 10) || 0}" aria-label="Subtitle bottom offset"><b class="mono" id="setSubOffVal">${parseInt(localGet('subOffset', '0'), 10) || 0}px</b></div>
+      <div class="sub-preview-box" id="setSubPrev">${subPreviewHTML(localGet('subsize', 'md'), localGet('subLum', 'comfort'), localGet('subBg', 'shadow'), localGet('subOffset', '0'))}</div>
+    </div>
     <h4>Picture & display</h4><div id="dispBox"><p>…</p></div>
     <h4>System & network health</h4><div id="sysHealthBox"><p>…</p></div>
     <h4>Phone remote</h4><div id="remoteBox"><p>…</p></div>
@@ -7520,7 +8018,7 @@ async function openSettings() {
     <p><b>Letterboxd</b>: on <a href="https://letterboxd.com/settings/data/" target="_blank" rel="noopener">letterboxd.com/settings/data</a> choose <i>Export your data</i>, then pick the .zip here. Watched films, ratings (3½★+ = like, 2★ or less = dislike) and your watchlist come across.</p>
     <div class="btns"><label class="btn btn-ghost btn-sm" style="cursor:pointer">Choose Letterboxd export<input type="file" id="lbFile" accept=".zip,.csv" multiple hidden></label><span class="muted" id="lbStatus"></span></div>
     <div id="traktBox"><p>…</p></div>
-    <h4>Keyboard &amp; mouse</h4><p>In the player (works regardless of focus): Space / K play or pause · ← → or J / L skip 10s (Shift: 30s) · E or Scroll down for Episodes &amp; Theater Dock · Scroll wheel or ↑ ↓ volume (±5%) · M mute · F or double-click fullscreen · Shift+P Picture-in-Picture · 0–9 jump 0%–90% · &lt; &gt; speed · , . frame step · Z picture fit/crop · C subtitles · A audio track · V Clear Voice · R replay 8s with subtitles · S skip intro · U undo auto-skip · N / B next / prev episode · G / H subtitle delay · [ ] audio delay · I stats · P pro player (mpv) · ? shortcuts sheet · Live TV: G mini-guide, L last channel, PgUp/PgDn or Shift+↑/↓ zap, End live edge · Browse: Ctrl+K command palette, Arrows navigate, / search, Esc back</p>
+    <h4>Keyboard &amp; mouse</h4><p>In the player (works regardless of focus): Space / K play or pause · ← → or J / L skip 10s (Shift: 30s) · E or Scroll down for Episodes &amp; Theater Dock · Shift+B quick scene bookmark · Shift+L toggle A–B loop · Shift+M minimize to corner mini-player · Ctrl+K quick switcher (works in fullscreen!) · Scroll wheel or ↑ ↓ volume (±5%) · M mute · F or double-click fullscreen · Shift+P Picture-in-Picture · 0–9 jump 0%–90% · &lt; &gt; speed · , . frame step · Z picture fit/crop · C subtitles · A audio track · V Clear Voice · R replay 8s with subtitles · S skip intro · U undo auto-skip · N / B next / prev episode · G / H subtitle delay · [ ] audio delay · I stats · P pro player (mpv) · ? shortcuts sheet · Live TV: G mini-guide, L last channel, PgUp/PgDn or Shift+↑/↓ zap, End live edge · Browse: Ctrl+K command palette, Arrows navigate, / search, Esc back</p>
   </div>`);
   $('#saveKey').onclick = async () => {
     const v = $('#tmdbKey').value.trim(); if (!v) return;
@@ -7545,6 +8043,20 @@ async function openSettings() {
   $('#optAutoskipCredits').onchange = (e) => { localSet('autoSkipCredits', e.target.checked ? '1' : '0'); post('/api/prefs', { autoSkipCredits: e.target.checked }).catch(() => {}); };
   $('#optSkipFillerSet').onchange = (e) => post('/api/prefs', { skipFiller: e.target.checked }).then(() => toast(e.target.checked ? 'Anime filler skipping on' : 'Anime filler skipping off')).catch(() => {});
   $('#optTv').onchange = (e) => setTvMode(e.target.checked);
+  const refreshSubSet = () => {
+    const sz = localGet('subsize', 'md'); const lm = localGet('subLum', 'comfort');
+    const bg = localGet('subBg', 'shadow'); const off = parseInt(localGet('subOffset', '0'), 10) || 0;
+    $$('[data-set-ssz]', modal).forEach((b) => b.classList.toggle('on', b.dataset.setSsz === sz));
+    $$('[data-set-slum]', modal).forEach((b) => b.classList.toggle('on', b.dataset.setSlum === lm));
+    $$('[data-set-sbg]', modal).forEach((b) => b.classList.toggle('on', b.dataset.setSbg === bg));
+    if ($('#setSubOffVal', modal)) $('#setSubOffVal', modal).textContent = `${off}px`;
+    if ($('#setSubPrev', modal)) $('#setSubPrev', modal).innerHTML = subPreviewHTML(sz, lm, bg, off);
+    Player.syncSubStyle?.();
+  };
+  $$('[data-set-ssz]', modal).forEach((b) => (b.onclick = () => { localSet('subsize', b.dataset.setSsz); refreshSubSet(); }));
+  $$('[data-set-slum]', modal).forEach((b) => (b.onclick = () => { localSet('subLum', b.dataset.setSlum); refreshSubSet(); }));
+  $$('[data-set-sbg]', modal).forEach((b) => (b.onclick = () => { localSet('subBg', b.dataset.setSbg); refreshSubSet(); }));
+  if ($('#setSubOff', modal)) $('#setSubOff', modal).oninput = (e) => { localSet('subOffset', String(e.target.value)); refreshSubSet(); };
   renderRemote(); renderTrakt(); renderDisplay(prefs); renderSysHealth();
   api('/api/account?fresh=1').then((acct) => {
     ACCOUNT = { ...acct, _t: Date.now() };
@@ -7747,7 +8259,7 @@ async function pageTonight() {
 const NAV_SEL = '.card,.wide,.event,.ch,button:not([disabled]),a[href],select,input,[tabindex="0"]';
 function navVisible(e) { if (e.closest('[hidden]')) return false; const r = e.getBoundingClientRect(); return r.width > 4 && r.height > 4; }
 function navMove(dir) {
-  const playerOpen = !$('#player').hidden;
+  const playerOpen = isFullPlayerOpen();
   if (playerOpen) $('#player').dispatchEvent(new Event('mousemove'));
   const root = playerOpen ? $('#player') : !modal.hidden ? modal : document;
   const els = [...root.querySelectorAll(NAV_SEL)].filter((e) => (playerOpen || !e.closest('#player')) && navVisible(e));

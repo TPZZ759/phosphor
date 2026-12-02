@@ -181,7 +181,7 @@ async fn main() {
     // Self-test hook: tv.exe --subsync <audio.pcm> <subs.vtt>
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 4 && args[1] == "--intro" {
-        let rd = |p: &str| -> Vec<i16> { std::fs::read(p).unwrap_or_default().chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect() };
+        let rd = |p: &str| -> Vec<i16> { let bytes = std::fs::read(p).unwrap_or_default(); bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect() };
         let (a, b) = (intro::fingerprint(&rd(&args[2])), intro::fingerprint(&rd(&args[3])));
         let t = std::time::Instant::now(); let m = intro::best_match(&a, &b, 10.0);
         println!("{}", serde_json::json!({ "match": m.map(|m| [m.0, m.1, m.2, m.3]), "ms": t.elapsed().as_millis(), "frames": [a.len(), b.len()] })); return;
@@ -203,10 +203,11 @@ async fn main() {
         xc: xc::Xc::new(cfg.clone(), http.clone()),
         tmdb: tmdb::Tmdb::new(cfg.clone(), http.clone(), data.join("tmdb-cache.json")),
         cat: Default::default(), meta: std::sync::RwLock::new(meta::load(&data.join("meta.json"))),
-        meta_running: Default::default(), meta_progress: Default::default(), memo: Default::default(), epg: Default::default(),
+        meta_running: Default::default(), meta_progress: Default::default(), memo: Default::default(),
+        prewarm_running: Default::default(), prewarm_pending: Default::default(), epg: Default::default(),
         syncing: Default::default(), sync_error: Default::default(), stream: stream::Streamer::new(&data), fixtures: Default::default(),
         omdb: extras::Omdb::new(data.join("omdb.json")), kw_cache: Default::default(), acct: Default::default(), events_raw: Default::default(),
-        net_idx: Default::default(), xinfo: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), http, cfg, data,
+        net_idx: Default::default(), xinfo: Default::default(), xinfo_inflight: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), http, cfg, data,
     });
 
     tokio::spawn(startup(app.clone()));
@@ -218,7 +219,7 @@ async fn main() {
         .route("/api/status", get(status)).route("/api/account", get(account)).route("/api/preflight", get(preflight))
         .route("/api/shutdown", post(shutdown_route)).route("/api/backup", post(backup_route))
         .route("/api/settings", get(settings_get).post(settings_post)).route("/api/sync", post(sync_now))
-        .route("/api/hero", get(hero)).route("/api/home", get(home)).route("/api/movies", get(movies_page)).route("/api/series", get(series_page))
+        .route("/api/hero", get(hero)).route("/api/home", get(home)).route("/api/for-you", get(for_you_page)).route("/api/movies", get(movies_page)).route("/api/series", get(series_page))
         .route("/api/anime", get(anime_page)).route("/api/anime/browse", get(anime_browse)).route("/api/anime/check-dub", post(anime_check_dub)).route("/api/anime/check-series/{id}", post(anime_check_series)).route("/api/anime/dub-watch", get(anime_dub_watch_get).post(anime_dub_watch_post))
         .route("/api/docs", get(docs_page)).route("/api/docs/browse", get(docs_browse))
         .route("/api/fights", get(fights_page)).route("/api/fights/browse", get(fights_browse)).route("/api/fights/card/{id}", get(fights_card))
@@ -396,16 +397,57 @@ async fn sync(app: Arc<App>) {
     if ok { Box::pin(after_catalog(app)).await; }
 }
 pub async fn prewarm_pub(app: Arc<App>) { prewarm(app).await }
-/// Compute every shared page in the background so requests are answered from memory.
-async fn prewarm(app: Arc<App>) {
-    if !app.ready() { return; }
+
+struct AtomicFlagGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn prewarm_once(app: Arc<App>) {
     let t0 = std::time::Instant::now();
     let _ = tokio::join!(
-        app.memo("hero", 30 * 60_000, rec::hero), app.memo("home-shared", 30 * 60_000, rec::home_shared),
-        app.memo("movies", 30 * 60_000, |a| async move { page_rows(a, false).await }), app.memo("series", 30 * 60_000, |a| async move { page_rows(a, true).await }),
-        app.memo("sports", 45_000, sports_compute), app.memo("foryou", 20 * 60_000, rec::for_you), app.memo("anime", 30 * 60_000, anime::page), app.memo("docs", 30 * 60_000, docs::page),
-        app.memo("showcase", 20 * 60_000, |a| async move { tokio::task::spawn_blocking(move || showcase::hub(&a)).await.unwrap_or_default() }));
+        app.memo("hero", 30 * 60_000, rec::hero),
+        app.memo("home-shared", 30 * 60_000, rec::home_shared),
+        app.memo("movies", 30 * 60_000, |a| async move { page_rows(a, false).await }),
+        app.memo("series", 30 * 60_000, |a| async move { page_rows(a, true).await }),
+        app.memo("sports", 45_000, sports_compute),
+        app.memo("foryou", 20 * 60_000, rec::for_you),
+        app.memo("anime", 30 * 60_000, anime::page),
+        app.memo("docs", 30 * 60_000, docs::page),
+        app.memo("showcase", 20 * 60_000, |a| async move {
+            tokio::task::spawn_blocking(move || showcase::hub(&a)).await.unwrap_or_default()
+        })
+    );
     println!("[prewarm] pages ready in {}ms", t0.elapsed().as_millis());
+}
+
+/// Compute every shared page in the background so requests are answered from memory.
+/// Single-flight coalesced via `AtomicBool`: concurrent calls never overlap and coalesce into at most one follow-up pass.
+async fn prewarm(app: Arc<App>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !app.ready() { return; }
+    if app.prewarm_running.swap(true, SeqCst) {
+        app.prewarm_pending.store(true, SeqCst);
+        return;
+    }
+    loop {
+        {
+            let _guard = AtomicFlagGuard(&app.prewarm_running);
+            loop {
+                app.prewarm_pending.store(false, SeqCst);
+                prewarm_once(app.clone()).await;
+                if !app.prewarm_pending.swap(false, SeqCst) {
+                    break;
+                }
+            }
+        }
+        // Close the race window if another caller set `prewarm_pending` right before `_guard` dropped.
+        if !app.prewarm_pending.load(SeqCst) || app.prewarm_running.swap(true, SeqCst) {
+            break;
+        }
+    }
 }
 fn spawn_loops(app: Arc<App>) {
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(1)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || b.state.flush()).await; } });
@@ -508,7 +550,7 @@ async fn status(State(app): A) -> Response {
         "epgChannels": app.epg.read().unwrap().len(), "streaming": app.stream.is_active() || mpv::running(&app) || livebuf::is_active() || livebuf::is_recording(), "recording": livebuf::is_recording(), "slot": slot::status(), "proPlayer": mpv::running(&app), "engine": "rust" }))
 }
 async fn account(State(app): A, Query(q): Q) -> Response {
-    match app.account(q.get("fresh").map_or(false, |x| x == "1")).await {
+    match app.account(q.get("fresh").is_some_and(|x| x == "1")).await {
         Ok(a) => j(json!({ "status": a.status, "active": a.active, "max": a.max, "exp": a.exp, "daysLeft": if a.exp > 0 { Some(((a.exp - now_ms()) as f64 / 86_400_000.0).ceil() as i64) } else { None }, "ours": app.stream.is_active() })),
         Err(e) => err(502, &e),
     }
@@ -535,6 +577,7 @@ async fn settings_post(State(app): A, Json(b): Json<Value>) -> Response {
             return err(400, "TMDB rejected that key. Check it and try again.");
         }
         app.cfg.set("tmdbKey", json!(trimmed));
+        app.kw_cache.lock().unwrap().clear();
         app.memo.clear();
         tokio::spawn(prewarm(app.clone()));
     }
@@ -552,14 +595,53 @@ async fn sync_now(State(app): A) -> Response { tokio::spawn(sync(app.clone())); 
 // ---------------------------------------------------------------- pages
 async fn hero(State(app): A) -> Response { if let Some(r) = not_ready(&app) { return r; } ja(app.memo("hero", 30 * 60_000, rec::hero).await) }
 async fn home(State(app): A) -> Response { if let Some(r) = not_ready(&app) { return r; } j(rec::home(&app).await) }
+async fn for_you_page(State(app): A, Query(q): Q) -> Response {
+    if let Some(r) = not_ready(&app) { return r; }
+    let limit = q.get("limit").and_then(|x| x.parse::<usize>().ok()).unwrap_or(40).clamp(1, 80);
+    let fast = q.get("mode").is_some_and(|m| m.eq_ignore_ascii_case("fast"))
+        || q.get("instant").is_some_and(|x| x == "1");
+    if fast || !app.tmdb.enabled() {
+        let a = app.clone();
+        let items = tokio::task::spawn_blocking(move || rec::taste_for_you(&a, limit))
+            .await
+            .unwrap_or_default();
+        return j(Value::Array(items));
+    }
+    let v = app.memo("foryou", 20 * 60_000, rec::for_you).await;
+    if v.as_array().is_some_and(|a| a.len() >= limit || limit == 40) {
+        if limit == 40 {
+            return ja(v);
+        }
+        return j(Value::Array(v.as_array().unwrap().iter().take(limit).cloned().collect()));
+    }
+    ja(v)
+}
 async fn page_rows(app: Arc<App>, tv: bool) -> Value {
     let mt = if tv { "tv" } else { "movie" };
-    let base = if tv { rec::series(app.clone()).await } else { rec::movies(app.clone()).await };
-    let curated = app.memo(&format!("curated-{mt}"), 20 * 60_000, move |a| async move { discover::curated(a, tv).await }).await;
+    let base_fut = async {
+        if tv { rec::series(app.clone()).await } else { rec::movies(app.clone()).await }
+    };
+    let curated_key = format!("curated-{mt}");
+    let curated_fut = app.memo(&curated_key, 20 * 60_000, move |a| async move {
+        discover::curated(a, tv).await
+    });
+    let extra_fut = async {
+        if tv {
+            vec![]
+        } else {
+            let a_fr = app.clone();
+            let (fr, cs) = tokio::join!(
+                async move { tokio::task::spawn_blocking(move || discover::franchises(&a_fr)).await.unwrap_or_default() },
+                discover::coming_soon(&app)
+            );
+            vec![
+                json!({ "id": "franchises", "title": "Franchises", "sub": "Play the whole series in order", "items": fr, "style": "franchise" }),
+                json!({ "id": "coming", "title": "Coming Soon to Cinemas", "sub": "Get alerted when they land", "items": cs }),
+            ]
+        }
+    };
+    let (base, curated, extra) = tokio::join!(base_fut, curated_fut, extra_fut);
     let curated: Vec<Value> = curated.as_array().cloned().unwrap_or_default();
-    let extra: Vec<Value> = if tv { vec![] } else { vec![
-        json!({ "id": "franchises", "title": "Franchises", "sub": "Play the whole series in order", "items": discover::franchises(&app), "style": "franchise" }),
-        json!({ "id": "coming", "title": "Coming Soon to Cinemas", "sub": "Get alerted when they land", "items": discover::coming_soon(&app).await })] };
     let mut out: Vec<Value> = vec![];
     for r in base.as_array().into_iter().flatten() {
         out.push(r.clone());
@@ -567,7 +649,7 @@ async fn page_rows(app: Arc<App>, tv: bool) -> Value {
     }
     let rest: Vec<Value> = curated.iter().skip(3).cloned().chain(extra.iter().skip(1).cloned()).collect();
     match out.iter().position(|r| crate::re!(r"^(m|s)-g").is_match(r["id"].as_str().unwrap_or(""))) { Some(at) => { out.splice(at..at, rest); } None => out.extend(rest) }
-    Value::Array(out.into_iter().filter(|r| r["items"].as_array().map_or(false, |a| !a.is_empty())).collect())
+    Value::Array(out.into_iter().filter(|r| r["items"].as_array().is_some_and(|a| !a.is_empty())).collect())
 }
 fn saved_rows_for(app: &App, mt: &str) -> Vec<Value> {
     let rows: Vec<Value> = app.state.read(|st| st["savedRows"].as_array().cloned().unwrap_or_default());
@@ -575,7 +657,7 @@ fn saved_rows_for(app: &App, mt: &str) -> Vec<Value> {
         let mut q: HashMap<String, String> = r["params"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), s(v))).collect()).unwrap_or_default();
         q.insert("kind".into(), mt.into()); q.insert("per".into(), "40".into());
         json!({ "id": format!("saved-{}", s(&r["id"])), "savedId": r["id"], "title": r["name"], "sub": "Your saved filter", "items": discover::browse(app, &q)["items"] })
-    }).filter(|r| r["items"].as_array().map_or(false, |a| !a.is_empty())).collect()
+    }).filter(|r| r["items"].as_array().is_some_and(|a| !a.is_empty())).collect()
 }
 async fn movies_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -597,17 +679,17 @@ async fn anime_page(State(app): A) -> Response {
     let mut v = (*base).clone();
     let cat = app.catalog();
     let cw: Vec<Value> = cw_all.into_iter().filter(|it| {
-        if it["k"] == "e" { it["sid"].as_i64().and_then(|sid| cat.series_item(sid)).map_or(false, |s| anime::is_anime_item(&app, s)) }
-        else if it["k"] == "m" { it["id"].as_i64().and_then(|id| cat.movie(id)).map_or(false, |m| anime::is_anime_item(&app, m)) }
+        if it["k"] == "e" { it["sid"].as_i64().and_then(|sid| cat.series_item(sid)).is_some_and(|s| anime::is_anime_item(&app, s)) }
+        else if it["k"] == "m" { it["id"].as_i64().and_then(|id| cat.movie(id)).is_some_and(|m| anime::is_anime_item(&app, m)) }
         else { false }
     }).collect();
     let new_eps: Vec<Value> = rec::new_episodes(&app).into_iter().filter(|it| {
-        it["id"].as_i64().and_then(|sid| cat.series_item(sid)).map_or(false, |s| anime::is_anime_item(&app, s))
+        it["id"].as_i64().and_then(|sid| cat.series_item(sid)).is_some_and(|s| anime::is_anime_item(&app, s))
     }).collect();
     let fy_anime: Vec<Value> = fy_all.as_array().into_iter().flatten().filter(|it| {
         let id = it["id"].as_i64().unwrap_or(0);
-        if it["k"] == "s" { cat.series_item(id).map_or(false, |s| anime::is_anime_item(&app, s)) }
-        else if it["k"] == "m" { cat.movie(id).map_or(false, |m| anime::is_anime_item(&app, m)) }
+        if it["k"] == "s" { cat.series_item(id).is_some_and(|s| anime::is_anime_item(&app, s)) }
+        else if it["k"] == "m" { cat.movie(id).is_some_and(|m| anime::is_anime_item(&app, m)) }
         else { false }
     }).cloned().collect();
     if let Some(rows) = v["rows"].as_array_mut() {
@@ -637,8 +719,8 @@ async fn docs_page(State(app): A) -> Response {
     let mut v = (*base).clone();
     let cat = app.catalog();
     let cw: Vec<Value> = rec::continue_watching(&app).await.into_iter().filter(|it| {
-        if it["k"] == "e" { it["sid"].as_i64().and_then(|sid| cat.series_item(sid)).map_or(false, |s| docs::is_doc_item(&app, s)) }
-        else if it["k"] == "m" { it["id"].as_i64().and_then(|id| cat.movie(id)).map_or(false, |m| docs::is_doc_item(&app, m)) }
+        if it["k"] == "e" { it["sid"].as_i64().and_then(|sid| cat.series_item(sid)).is_some_and(|s| docs::is_doc_item(&app, s)) }
+        else if it["k"] == "m" { it["id"].as_i64().and_then(|id| cat.movie(id)).is_some_and(|m| docs::is_doc_item(&app, m)) }
         else { false }
     }).collect();
     if !cw.is_empty() {
@@ -712,9 +794,10 @@ async fn specials_browse(State(app): A, Query(q): Q) -> Response {
 }
 async fn marathons_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let a = app.clone();
-    let v = tokio::task::spawn_blocking(move || marathons::list(&a)).await.unwrap_or_default();
-    j(v)
+    let v = app.memo("marathons", 10 * 60_000, |a| async move {
+        tokio::task::spawn_blocking(move || marathons::list(&a)).await.unwrap_or_default()
+    }).await;
+    ja(v)
 }
 async fn marathons_detail(State(app): A, Path(slug): Path<String>, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -727,6 +810,7 @@ async fn marathons_set_order(State(app): A, Path(slug): Path<String>, Json(b): J
     let order = s(&b["order"]);
     let a = app.clone();
     let v = tokio::task::spawn_blocking(move || marathons::set_order(&a, &slug, &order)).await.unwrap_or_else(|_| json!({ "ok": false }));
+    app.memo.remove_prefix("marathons");
     j(v)
 }
 async fn anime_check_dub(State(app): A, Json(b): Json<Value>) -> Response {
@@ -1040,7 +1124,7 @@ async fn watched(State(app): A, Json(b): Json<Value>) -> Response {
     let k = format!("{}:{}", s(&b["mt"]), s(&b["tmdb"]));
     app.state.with(|st| if b["on"].as_bool().unwrap_or(false) { st["watched"][&k] = json!({ "t": now_ms(), "title": b["title"] }); } else if let Some(m) = st["watched"].as_object_mut() { m.remove(&k); });
     sync::push(&app, if b["on"].as_bool().unwrap_or(false) { "history" } else { "unhistory" }, sync::ids_body(&s(&b["mt"]), &s(&b["tmdb"])));
-    app.state.save(); app.memo.remove_prefix("curated"); app.memo.remove_prefix("foryou"); app.memo.remove_prefix("dna"); app.memo.remove_prefix("showcase"); app.memo.remove_prefix("specials"); j(json!({ "ok": true }))
+    app.state.save(); app.memo.remove_prefix("curated"); app.memo.remove_prefix("foryou"); app.memo.remove_prefix("dna"); app.memo.remove_prefix("showcase"); app.memo.remove_prefix("specials"); app.memo.remove_prefix("marathons"); j(json!({ "ok": true }))
 }
 async fn episodes_watched(State(app): A, Json(b): Json<Value>) -> Response {
     let on = b["on"].as_bool().unwrap_or(false);
@@ -1065,14 +1149,83 @@ async fn episodes_watched(State(app): A, Json(b): Json<Value>) -> Response {
             sync::push(&app, if on { "history" } else { "unhistory" }, body);
         }
     }
-    app.state.save(); app.memo.remove_prefix("dna"); app.memo.remove_prefix("radar"); app.memo.remove_prefix("foryou"); j(json!({ "ok": true }))
+    app.state.save(); app.memo.remove_prefix("dna"); app.memo.remove_prefix("radar"); app.memo.remove_prefix("foryou"); app.memo.remove_prefix("marathons"); j(json!({ "ok": true }))
 }
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PrefsChange {
+    catalog_filter: bool, // `hide` or `hideCams`
+    skip_filler: bool,    // `skipFiller`
+    ufc_spoiler: bool,    // `ufcSpoilerFree`
+}
+
+impl PrefsChange {
+    fn needs_prewarm(&self) -> bool {
+        self.catalog_filter || self.skip_filler || self.ufc_spoiler
+    }
+}
+
+fn apply_prefs_update(prefs: &mut Value, b: &Value) -> PrefsChange {
+    if !prefs.is_object() {
+        *prefs = json!({});
+    }
+    let mut ch = PrefsChange::default();
+    if let Some(h) = b["hide"].as_array() {
+        let next = Value::Array(h.iter().filter(|x| x.is_string()).cloned().collect());
+        if prefs["hide"] != next {
+            prefs["hide"] = next;
+            ch.catalog_filter = true;
+        }
+    }
+    for k in [
+        "prefer4k", "matchRate", "autoHdr", "sdrOffHdr", "preferHdr", "mse",
+        "mpvVsr", "mpvAnimeSharp", "mpvIccAuto", "mpvSmoothCadence",
+        "skipFiller", "hideCams", "ufcSpoilerFree",
+        "autoplay", "autoskip", "autoSkipRecap", "autoSkipCredits",
+    ] {
+        if let Some(v) = b[k].as_bool() {
+            let next = json!(v);
+            if prefs[k] != next {
+                prefs[k] = next;
+                match k {
+                    "hideCams" => ch.catalog_filter = true,
+                    "skipFiller" => ch.skip_filler = true,
+                    "ufcSpoilerFree" => ch.ufc_spoiler = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    for k in ["display", "pro", "oledPeak", "mpvShaders"] {
+        if let Some(v) = b[k].as_str() {
+            let next = json!(v);
+            if prefs[k] != next {
+                prefs[k] = next;
+            }
+        }
+    }
+    ch
+}
+
 async fn prefs_get(State(app): A) -> Response { j(app.state.read(|st| st["prefs"].clone())) }
 async fn prefs_post(State(app): A, Json(b): Json<Value>) -> Response {
-    if let Some(h) = b["hide"].as_array() { let h: Vec<Value> = h.iter().filter(|x| x.is_string()).cloned().collect(); app.state.with(|st| st["prefs"]["hide"] = json!(h)); }
-    for k in ["prefer4k", "matchRate", "autoHdr", "sdrOffHdr", "preferHdr", "mse", "mpvVsr", "mpvAnimeSharp", "mpvIccAuto", "mpvSmoothCadence", "skipFiller", "hideCams", "ufcSpoilerFree", "autoplay", "autoskip", "autoSkipRecap", "autoSkipCredits"] { if let Some(v) = b[k].as_bool() { app.state.with(|st| st["prefs"][k] = json!(v)); } }
-    for k in ["display", "pro", "oledPeak", "mpvShaders"] { if let Some(v) = b[k].as_str() { app.state.with(|st| st["prefs"][k] = json!(v)); } }
-    app.state.save(); app.memo.clear(); tokio::spawn(prewarm(app.clone()));
+    let ch = app.state.with(|st| apply_prefs_update(&mut st["prefs"], &b));
+    app.state.save();
+    if ch.catalog_filter {
+        for p in ["hero", "home-shared", "movies", "series", "curated", "foryou", "anime", "docs", "showcase", "specials", "dna", "marathons"] {
+            app.memo.remove_prefix(p);
+        }
+    }
+    if ch.skip_filler {
+        app.memo.remove_prefix("anime");
+    }
+    if ch.ufc_spoiler {
+        app.memo.remove_prefix("sports");
+        app.memo.remove_prefix("radar");
+    }
+    if ch.needs_prewarm() {
+        tokio::spawn(prewarm(app.clone()));
+    }
     j(json!({ "ok": true, "prefs": app.state.read(|st| st["prefs"].clone()) }))
 }
 async fn health_reset(State(app): A) -> Response {
@@ -1132,7 +1285,7 @@ fn read_hdr_cal_profile() -> Value {
             let name = e.file_name().to_string_lossy().to_lowercase();
             if name.ends_with(".icc") && (name.contains("hdr") || name.contains("mhc")) {
                 if let Ok(mt) = e.metadata().and_then(|m| m.modified()) {
-                    if newest.as_ref().map_or(true, |(t, _)| mt > *t) { newest = Some((mt, e.path())); }
+                    if newest.as_ref().is_none_or(|(t, _)| mt > *t) { newest = Some((mt, e.path())); }
                 }
             }
         }
@@ -1215,17 +1368,38 @@ async fn saved_rows(State(app): A, Json(b): Json<Value>) -> Response {
 
 // ---------------------------------------------------------------- sports
 async fn sports_compute(app: Arc<App>) -> Value {
-    let fx = fixtures::with_feeds(&app).await;
-    let shown: Vec<Value> = fx.into_iter().filter(|f| f["feeds"].as_array().map_or(false, |a| !a.is_empty()) || f["fav"].as_bool().unwrap_or(false)).collect();
-    let used: std::collections::HashSet<i64> = shown.iter().flat_map(|f| f["feeds"].as_array().cloned().unwrap_or_default()).filter_map(|x| x["id"].as_i64()).collect();
-    let evs: Vec<sports::Event> = sports::events(&app, false).iter().filter(|e| !used.contains(&e.id) && !e.alts.iter().any(|a| a["id"].as_i64().map_or(false, |i| used.contains(&i)))).cloned().collect();
-    let mut events: Vec<&sports::Event> = evs.iter().filter(|e| e.status != "listed").take(300).collect();
-    events.extend(evs.iter().filter(|e| e.status == "listed" && e.en).take(60));
-    let mut leagues: Vec<String> = vec![];
-    for l in shown.iter().map(|f| s(&f["sport"])).chain(events.iter().map(|e| e.league.clone())) { if !leagues.contains(&l) { leagues.push(l); } }
-    let cat = app.catalog();
-    let mut rep: Vec<&catalog::Item> = cat.movies.iter().filter(|x| x.sport && !x.poster.is_empty()).collect(); rep.sort_by(|a, b| b.added.cmp(&a.added));
-    json!({ "fixtures": shown, "events": events, "leagues": leagues, "replays": rep.into_iter().take(40).map(|x| app.card(x, None)).collect::<Vec<_>>() })
+    let raw_fixtures = fixtures::all(&app).await;
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || {
+        // Parse sport live channels ONCE (`raw_evs`), reuse for both fixture feed-matching and deduped events!
+        let raw_evs = sports::events(&a, true);
+        let fx = fixtures::attach_feeds(&a, raw_fixtures, &raw_evs);
+        let shown: Vec<Value> = fx
+            .into_iter()
+            .filter(|f| f["feeds"].as_array().is_some_and(|a| !a.is_empty()) || f["fav"].as_bool().unwrap_or(false))
+            .collect();
+        let used: std::collections::HashSet<i64> = shown
+            .iter()
+            .flat_map(|f| f["feeds"].as_array().cloned().unwrap_or_default())
+            .filter_map(|x| x["id"].as_i64())
+            .collect();
+        let evs: Vec<sports::Event> = sports::dedup_events(&raw_evs)
+            .into_iter()
+            .filter(|e| !used.contains(&e.id) && !e.alts.iter().any(|a| a["id"].as_i64().is_some_and(|i| used.contains(&i))))
+            .collect();
+        let mut events: Vec<&sports::Event> = evs.iter().filter(|e| e.status != "listed").take(300).collect();
+        events.extend(evs.iter().filter(|e| e.status == "listed" && e.en).take(60));
+        let mut leagues: Vec<String> = vec![];
+        for l in shown.iter().map(|f| s(&f["sport"])).chain(events.iter().map(|e| e.league.clone())) {
+            if !leagues.contains(&l) { leagues.push(l); }
+        }
+        let cat = a.catalog();
+        let mut rep: Vec<&catalog::Item> = cat.movies.iter().filter(|x| x.sport && !x.poster.is_empty()).collect();
+        rep.sort_by_key(|x| std::cmp::Reverse(x.added));
+        json!({ "fixtures": shown, "events": events, "leagues": leagues, "replays": rep.into_iter().take(40).map(|x| a.card(x, None)).collect::<Vec<_>>() })
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "fixtures": [], "events": [], "leagues": [], "replays": [] }))
 }
 async fn sports_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -1339,7 +1513,7 @@ async fn live_recent_post(State(app): A, Json(b): Json<Value>) -> Response {
 async fn live_channel_info(State(app): A, Path(id): Path<i64>) -> Response {
     let cat = app.catalog();
     let Some(ch) = cat.live_item(id) else { return err(404, "not found") };
-    let fav = app.state.read(|st| st["favs"].get(&format!("l:{id}")).is_some());
+    let fav = app.state.read(|st| st["favs"].get(format!("l:{id}")).is_some());
     let mut v = sports::channel_json(&app, ch);
     v["fav"] = json!(fav);
     v["feeds"] = json!(guide::feeds_for(&app, ch));
@@ -1348,12 +1522,12 @@ async fn live_channel_info(State(app): A, Path(id): Path<i64>) -> Response {
 async fn live_keepalive() -> Response { livebuf::touch(); j(json!({ "ok": true })) }
 async fn live_groups(State(app): A, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let all = q.get("all").map_or(false, |x| x == "1"); let cat = app.catalog();
+    let all = q.get("all").is_some_and(|x| x == "1"); let cat = app.catalog();
     let mut groups: Vec<&catalog::Cat> = cat.cats.values().filter(|c| c.kind == "live" && c.count > 0 && (all || c.en || c.sport)).collect();
     groups.sort_by_key(|c| c.id.parse::<i64>().unwrap_or(0));
     let favs: Vec<Value> = app.state.read(|st| st["favs"].as_object().map(|m| m.values().map(|f| f["item"].clone()).collect()).unwrap_or_default());
     let ep = app.epg.read().unwrap().clone(); let mut cov: HashMap<&str, usize> = HashMap::new();
-    for x in cat.live.iter() { if ep.get(&x.epg).map_or(false, |l| !l.is_empty()) { *cov.entry(x.cat.as_str()).or_default() += 1; } }
+    for x in cat.live.iter() { if ep.get(&x.epg).is_some_and(|l| !l.is_empty()) { *cov.entry(x.cat.as_str()).or_default() += 1; } }
     j(json!({ "groups": groups.iter().map(|c| json!({ "id": c.id, "name": c.name, "count": c.count, "sport": c.sport, "epg": cov.get(c.id.as_str()).copied().unwrap_or(0), "country": crate::re!(r"^([A-Z0-9]{2,4})\s*\|").captures(&c.name).map(|x| x[1].to_string()).unwrap_or_default() })).collect::<Vec<_>>(), "favs": favs, "recent": recent_live_list(&app) }))
 }
 async fn live_channels(State(app): A, Query(q): Q) -> Response {
@@ -1397,14 +1571,14 @@ fn cert_of(d: &Value, movie: bool) -> String {
 fn cast_ids(d: &Value) -> Value {
     Value::Array(d["credits"]["cast"].as_array().into_iter().flatten().take(12).map(|c| json!({ "id": c["id"], "name": c["name"], "role": c["character"], "photo": tmdb_img(c["profile_path"].as_str().unwrap_or(""), "w185") })).collect())
 }
-fn split_list(v: &str) -> Vec<String> { v.split(|c| c == ',' || c == '/').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() }
+fn split_list(v: &str) -> Vec<String> { v.split([',', '/']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() }
 
 fn apply_ufc_spoiler_mask(out: &mut Value, title: &str, cat_name: &str, ufc_spoiler_free: bool) -> bool {
     if !ufc_spoiler_free {
         return false;
     }
     let is_ufc = fights::classify_sport(title, cat_name) == Some("ufc")
-        || fights::parse_fight(title, cat_name, None, 0).map_or(false, |f| f.sport_key == "ufc");
+        || fights::parse_fight(title, cat_name, None, 0).is_some_and(|f| f.sport_key == "ufc");
     if !is_ufc {
         return false;
     }
@@ -1518,7 +1692,7 @@ async fn movie_detail(State(app): A, Path(id): Path<i64>) -> Response {
         } else { base.to_string() };
         let k = n.entry(base_s.clone()).or_insert(0); *k += 1;
         let label = if *k > 1 { format!("{base_s} {k}") } else { base_s };
-        let non_en = sub_mkt && app.dubs.get(&format!("m:{id}")).map_or(false, |d| !d.has_en);
+        let non_en = sub_mkt && app.dubs.get(&format!("m:{id}")).is_some_and(|d| !d.has_en);
         json!({
             "id": id, "ext": ext, "cat": c, "catId": cid,
             "uhd": uhd, "hdr": hdr, "cam": cam, "dv": dv, "bluray": bluray, "dolbyAudio": dolby_audio,
@@ -1969,6 +2143,7 @@ async fn continue_done(State(app): A, Json(b): Json<Value>) -> Response {
     app.memo.remove_prefix("dna");
     app.memo.remove_prefix("radar");
     app.memo.remove_prefix("showcase");
+    app.memo.remove_prefix("marathons");
     j(json!({ "ok": true, "items": rec::continue_watching(&app).await }))
 }
 pub(crate) async fn progress(State(app): A, Json(b): Json<Value>) -> Response {
@@ -1984,14 +2159,15 @@ pub(crate) async fn progress(State(app): A, Json(b): Json<Value>) -> Response {
             st["history"] = json!(h);
         }
     });
-    if b["historyKind"].is_string() { app.memo.remove_prefix("foryou"); app.memo.remove_prefix("dna"); }
-    if d > 0.0 && p / d >= util::COMPLETE_RATIO { sync::finished(&app, &key, &b["item"], &b["tmdb"]); app.memo.remove_prefix("dna"); app.memo.remove_prefix("radar"); }
+    if b["historyKind"].is_string() { app.memo.remove_prefix("foryou"); app.memo.remove_prefix("dna"); app.memo.remove_prefix("marathons"); }
+    if d > 0.0 && p / d >= util::COMPLETE_RATIO { sync::finished(&app, &key, &b["item"], &b["tmdb"]); app.memo.remove_prefix("dna"); app.memo.remove_prefix("radar"); app.memo.remove_prefix("marathons"); }
     app.state.save(); j(json!({ "ok": true }))
 }
 async fn list(State(app): A, Json(b): Json<Value>) -> Response {
     let key = s(&b["key"]); let on = b["on"].as_bool().unwrap_or(false);
     app.state.with(|st| if on { st["list"][&key] = json!({ "item": b["item"], "t": now_ms() }); } else if let Some(m) = st["list"].as_object_mut() { m.remove(&key); });
     app.state.save();
+    app.memo.remove_prefix("marathons");
     if on { if let Some(sid) = key.strip_prefix("s:") { extras::follow(&app, sid, true, &b["item"]); } }
     j(json!({ "ok": true }))
 }
@@ -2062,7 +2238,7 @@ fn trim_per_key_bookmarks(arr: &mut Vec<Value>) {
 }
 
 fn enforce_bookmarks_cap(map: &mut serde_json::Map<String, Value>, preferred_key: Option<&str>) {
-    map.retain(|_, v| v.as_array().map_or(false, |a| !a.is_empty()));
+    map.retain(|_, v| v.as_array().is_some_and(|a| !a.is_empty()));
     for v in map.values_mut() {
         if let Some(arr) = v.as_array_mut() {
             trim_per_key_bookmarks(arr);
@@ -2080,7 +2256,7 @@ fn enforce_bookmarks_cap(map: &mut serde_json::Map<String, Value>, preferred_key
                 if let Some(arr) = v.as_array() {
                     for (idx, bm) in arr.iter().enumerate() {
                         let c = bm["created"].as_i64().unwrap_or(0);
-                        if victim.as_ref().map_or(true, |cur| c < cur.2) {
+                        if victim.as_ref().is_none_or(|cur| c < cur.2) {
                             victim = Some((k.clone(), idx, c));
                         }
                     }
@@ -2294,7 +2470,7 @@ async fn skips_resolve(State(app): A, Query(q): Q) -> Response {
     let abs_ep = num("abs");
     let ep = num("ep");
     let dur = q.get("dur").and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
-    let q_anime = q.get("anime").map_or(false, |v| v == "1" || v == "true");
+    let q_anime = q.get("anime").is_some_and(|v| v == "1" || v == "true");
     let (tmdb, imdb, is_anime) = resolve_series_ids(&app, sid, q.get("tmdb").map(|s| s.as_str()), q.get("imdb").map(|s| s.as_str()), q_anime);
     let remote = if sn >= 0 && en > 0 {
         skipdb::resolve_episode(&app, &tmdb, &imdb, sn, en, abs_ep, dur, is_anime).await
@@ -2326,7 +2502,7 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
     yield_background(&app).await;
     let num = |k: &str| q.get(k).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
     let (sid, sn, en, abs_ep) = (num("sid"), num("s"), num("n"), num("abs"));
-    let q_anime = q.get("anime").map_or(false, |v| v == "1" || v == "true");
+    let q_anime = q.get("anime").is_some_and(|v| v == "1" || v == "true");
     let (tmdb, imdb, is_anime) = if kind == "series" {
         resolve_series_ids(&app, sid, q.get("tmdb").map(|s| s.as_str()), q.get("imdb").map(|s| s.as_str()), q_anime)
     } else {
@@ -2338,24 +2514,22 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
     // so resolving crowd-sourced intro/recap/credits adds 0ms to playback startup!
     let probe_fut = async {
         let ua = app.cfg.str("userAgent");
-        if kind == "movie" || kind == "series" {
-            if !app.stream.is_active() || spool::attached(&url) {
-                if !was_recently_failed(&url) {
-                    let attached = spool::attach(&url, &ua).await;
-                    if attached.is_none() && was_recently_failed(&url) {
-                        // Fail hook may have rotated xc to a backup server; try it once.
-                        let rotated = upstream(&app, &kind, &id, q.get("ext"), false);
-                        if rotated != url && !was_recently_failed(&rotated) {
-                            url = rotated;
-                            let _ = spool::attach(&url, &ua).await;
-                        }
-                    }
-                } else {
+        if (kind == "movie" || kind == "series") && (!app.stream.is_active() || spool::attached(&url)) {
+            if !was_recently_failed(&url) {
+                let attached = spool::attach(&url, &ua).await;
+                if attached.is_none() && was_recently_failed(&url) {
+                    // Fail hook may have rotated xc to a backup server; try it once.
                     let rotated = upstream(&app, &kind, &id, q.get("ext"), false);
                     if rotated != url && !was_recently_failed(&rotated) {
                         url = rotated;
                         let _ = spool::attach(&url, &ua).await;
                     }
+                }
+            } else {
+                let rotated = upstream(&app, &kind, &id, q.get("ext"), false);
+                if rotated != url && !was_recently_failed(&rotated) {
+                    url = rotated;
+                    let _ = spool::attach(&url, &ua).await;
                 }
             }
         }
@@ -2418,7 +2592,7 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     if let Some(start) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split('-').next()).and_then(|n| n.parse::<u64>().ok()) {
         if start > 0 { println!("[stream] refused mid-stream range retry ({start} bytes in)"); return (StatusCode::RANGE_NOT_SATISFIABLE, "resume with ?t=").into_response(); }
     }
-    let ts = q.get("fmt").map_or(false, |x| x == "ts");
+    let ts = q.get("fmt").is_some_and(|x| x == "ts");
     // catch-up: a past programme via the provider's timeshift (minute resolution; played like live TV)
     let catchup = kind == "catchup";
     let mut url = if catchup {
@@ -2436,10 +2610,10 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
                 pad,
             )
         }
-    } else { upstream(&app, &kind, &id, q.get("ext"), q.get("alt").map_or(false, |x| x == "1")) };
+    } else { upstream(&app, &kind, &id, q.get("ext"), q.get("alt").is_some_and(|x| x == "1")) };
     let ua = app.cfg.str("userAgent"); let live = kind == "live" || catchup;
     let is_live_ch = kind == "live";
-    let mse = q.get("mse").map_or(false, |x| x == "1");
+    let mse = q.get("mse").is_some_and(|x| x == "1");
     let num = |k: &str| q.get(k).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
     // The provider takes a moment to release the single connection after a stop: don't race it.
     // newest request wins: an older one still waiting below must not start ffmpeg over it
@@ -2493,10 +2667,10 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     if let Some(d) = info.as_ref().and_then(|i| i["duration"].as_f64()) { spool::set_duration(&url, d); }
     if app.stream_gen.load(std::sync::atomic::Ordering::SeqCst) != gen { return err(409, "superseded"); }
     *app.stream.owner.lock().unwrap() = page;
-    let night = q.get("nd").map_or(false, |x| x == "1");
-    let deint = q.get("di").map_or(false, |x| x == "1");
+    let night = q.get("nd").is_some_and(|x| x == "1");
+    let deint = q.get("di").is_some_and(|x| x == "1");
     let req_start = if catchup { 0.0 } else { num("t") };
-    let Some((seq, out)) = app.stream.start(&url, &ua, &format!("{kind}:{id}"), live, req_start, num("a") as i64, q.get("tx").map_or(false, |x| x == "1"), info.as_ref(), num("ad") as i64, ts, q.get("sc").map_or(false, |x| x == "1"), live_local.as_deref(), night, deint) else { return err(500, "ffmpeg failed to start") };
+    let Some((seq, out)) = app.stream.start(&url, &ua, &format!("{kind}:{id}"), live, req_start, num("a") as i64, q.get("tx").is_some_and(|x| x == "1"), info.as_ref(), num("ad") as i64, ts, q.get("sc").is_some_and(|x| x == "1"), live_local.as_deref(), night, deint) else { return err(500, "ffmpeg failed to start") };
     let guard = Guard { app: app.clone(), seq };
     if kind == "series" { if let (Ok(ep), Some(sid)) = (id.parse::<i64>(), q.get("sid").and_then(|x| x.parse::<i64>().ok())) {
         let (a2, start, dur) = (app.clone(), num("t"), info.as_ref().and_then(|i| i["duration"].as_f64()).unwrap_or(0.0));
@@ -2613,7 +2787,8 @@ async fn intro_worker(app: &Arc<App>) {
         flat.sort_by_key(|x| (x.0, x.1));
         let Some(ix) = flat.iter().position(|x| x.2 == last_ep) else { continue };
         // the episode being watched, the next two, and one before (a reference for matching)
-        let targets: Vec<(usize, (i64, i64, i64, String, f64))> = flat.iter().enumerate()
+        type EpTarget = (usize, (i64, i64, i64, String, f64));
+        let targets: Vec<EpTarget> = flat.iter().enumerate()
             .filter(|(i, _)| *i + 1 >= ix && *i <= ix + 2)
             .map(|(i, x)| (i + 1, x.clone()))
             .collect();
@@ -2624,8 +2799,8 @@ async fn intro_worker(app: &Arc<App>) {
             // First check free crowd-sourced skip DBs (IntroDB / TheIntroDB / AniSkip — zero provider load!).
             // Only audio-fingerprint segments still missing after crowd-sourced lookup!
             let remote = skipdb::resolve_episode(app, &tmdb, &imdb, sn, n, abs_idx as i64, dur, is_anime).await;
-            let have_remote_intro = remote.as_ref().map_or(false, |r| r.intro.is_some() && !r.intro_uncertain);
-            let have_remote_credits = remote.as_ref().map_or(false, |r| r.credits.is_some());
+            let have_remote_intro = remote.as_ref().is_some_and(|r| r.intro.is_some() && !r.intro_uncertain);
+            let have_remote_credits = remote.as_ref().is_some_and(|r| r.credits.is_some());
             for which in ["h", "t"] {
                 if (which == "h" && have_remote_intro) || (which == "t" && have_remote_credits) { continue; }
                 if app.skips.has(ep, which) || (which == "t" && dur < 600.0) || grabs >= 6 { continue; }
@@ -2708,8 +2883,14 @@ fn quality_score(v: &Value, pref4k: bool, pro: bool, hdr_pref: bool) -> f64 {
     // never silently lose to 1080p; when OFF, prefer 1080p > 4K > 720p > SD.
     let tier = if pref4k {
         if h >= 2000.0 { 3.5 } else if h >= 1000.0 { 2.0 } else if h >= 700.0 { 1.0 } else { 0.0 }
+    } else if (1000.0..2000.0).contains(&h) {
+        3.5
+    } else if h >= 2000.0 {
+        2.0
+    } else if h >= 700.0 {
+        1.0
     } else {
-        if h >= 1000.0 && h < 2000.0 { 3.5 } else if h >= 2000.0 { 2.0 } else if h >= 700.0 { 1.0 } else { 0.0 }
+        0.0
     };
     // HDR in the browser can look greyer than a good SDR copy on an OLED: only prefer HDR where it's shown
     // properly (pro player installed, or the viewer asked for it); otherwise an SDR copy of the same size wins.
@@ -2743,12 +2924,12 @@ fn quality_score(v: &Value, pref4k: bool, pro: bool, hdr_pref: bool) -> f64 {
     tier * 10.0 + hdr * 3.0 + cat_boost + native_bonus + codec_bonus + audio_bonus + (q["kbps"].as_f64().unwrap_or(0.0) / 8_000.0).min(5.0)
 }
 /// Best first: healthiest, then best picture (default; gigabit) or 1080p HD first if the viewer turned 4K off.
-fn rank_sources(app: &App, v: &mut Vec<Value>) {
+fn rank_sources(app: &App, v: &mut [Value]) {
     let pref4k = app.state.read(|st| st["prefs"]["prefer4k"].as_bool().unwrap_or(true));
     let pro = mpv::find(app).is_some(); let hdr_pref = app.state.read(|st| st["prefs"]["preferHdr"].as_bool().unwrap_or(false));
     rank_sources_with(v, pref4k, pro, hdr_pref);
 }
-fn rank_sources_with(v: &mut Vec<Value>, pref4k: bool, pro: bool, hdr_pref: bool) {
+fn rank_sources_with(v: &mut [Value], pref4k: bool, pro: bool, hdr_pref: bool) {
     for x in v.iter_mut() { let qs = quality_score(x, pref4k, pro, hdr_pref); x["qs"] = json!(qs); let q = x["q"].clone(); if let Some(lab) = quality_label(&q) { x["label"] = json!(lab); } }
     // one score: picture quality minus a penalty for real trouble (failures, frequent stalls, slow
     // starts). CAM rips & confirmed non-English cross-market copies drop to the bottom when clean copies exist.
@@ -2836,7 +3017,7 @@ async fn quality_worker(app: &Arc<App>) {
             if let Some(c) = crate::re!(r"(?i)S(\d+):E(\d+)").captures(sub) {
                 let (sn, en) = (c[1].parse::<i64>().unwrap_or(1), c[2].parse::<i64>().unwrap_or(1));
                 let ts = x["t"].as_i64().unwrap_or(0);
-                if m.get(&sid).map_or(true, |prev| ts > prev.2) { m.insert(sid, (sn, en, ts)); }
+                if m.get(&sid).is_none_or(|prev| ts > prev.2) { m.insert(sid, (sn, en, ts)); }
             }
         }
         m.into_iter().map(|(k, (sn, en, _))| (k, (sn, en))).collect()
@@ -2974,7 +3155,7 @@ fn apply_pick_val(p: &Value, v: &mut Vec<Value>) {
     let p_cat = p["cat"].as_str().filter(|s| !s.is_empty());
     let idx = p_cid.and_then(|cid| v.iter().position(|x| x["catId"].as_str() == Some(cid)))
         .or_else(|| pid.and_then(|id| v.iter().position(|x| x["id"].as_i64() == Some(id))))
-        .or_else(|| p_cat.and_then(|c| v.iter().position(|x| x["cat"].as_str().map_or(false, |xc| xc == c || xc.starts_with(&format!("{c} 4K"))))))
+        .or_else(|| p_cat.and_then(|c| v.iter().position(|x| x["cat"].as_str().is_some_and(|xc| xc == c || xc.starts_with(&format!("{c} 4K"))))))
         .or_else(|| p_cat.and_then(|c| v.iter().position(|x| x["cat"].as_str() == Some(c))));
     let Some(i) = idx else { return };
     if v[i]["health"].as_f64().unwrap_or(0.0) >= 5.0 || v[i]["nonEn"].as_bool().unwrap_or(false) { return; }
@@ -3010,7 +3191,7 @@ async fn ep_alts(State(app): A, Path((sid, season, n)): Path<(i64, i64, i64)>) -
         let base_s = if *sub_mkt { format!("{base} · Nordic") } else { base.to_string() };
         let k = cnt.entry(base_s.clone()).or_insert(0); *k += 1;
         let label = if *k > 1 { format!("{base_s} {k}") } else { base_s };
-        let non_en = *sub_mkt && app.dubs.get(&format!("e:{eid}")).map_or(false, |d| !d.has_en);
+        let non_en = *sub_mkt && app.dubs.get(&format!("e:{eid}")).is_some_and(|d| !d.has_en);
         out.push(json!({
             "id": eid, "ext": ext, "uhd": uhd, "dv": dv, "bluray": bluray, "dolbyAudio": da, "cam": cam,
             "subMarket": sub_mkt, "nonEn": non_en, "catId": cid, "cat": cname,
@@ -3549,5 +3730,54 @@ mod quality_tests {
         assert!(!tmdb.test_key("   ").await);
         assert_eq!(cfg.str("tmdbKey"), "existing-good-key");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_update_only_invalidates_memos_for_catalog_filtering_prefs() {
+        let mut prefs = json!({
+            "hide": ["kids"],
+            "hideCams": true,
+            "skipFiller": false,
+            "ufcSpoilerFree": false,
+            "matchRate": true,
+            "autoHdr": true,
+            "oledPeak": "800"
+        });
+
+        // Playback / display toggles must NEVER trigger memo invalidation or prewarm
+        let c1 = apply_prefs_update(
+            &mut prefs,
+            &json!({
+                "matchRate": false,
+                "autoHdr": false,
+                "prefer4k": false,
+                "mpvVsr": true,
+                "oledPeak": "1000",
+                "autoplay": false
+            }),
+        );
+        assert_eq!(c1, PrefsChange::default());
+        assert!(!c1.needs_prewarm());
+
+        // Sending identical catalog-filtering values must also be a no-op
+        let c2 = apply_prefs_update(&mut prefs, &json!({ "hide": ["kids"], "hideCams": true }));
+        assert_eq!(c2, PrefsChange::default());
+        assert!(!c2.needs_prewarm());
+
+        // Changing `skipFiller` only flags `skip_filler`
+        let c3 = apply_prefs_update(&mut prefs, &json!({ "skipFiller": true }));
+        assert_eq!(c3, PrefsChange { catalog_filter: false, skip_filler: true, ufc_spoiler: false });
+        assert!(c3.needs_prewarm());
+
+        // Changing `ufcSpoilerFree` only flags `ufc_spoiler`
+        let c4 = apply_prefs_update(&mut prefs, &json!({ "ufcSpoilerFree": true }));
+        assert_eq!(c4, PrefsChange { catalog_filter: false, skip_filler: false, ufc_spoiler: true });
+        assert!(c4.needs_prewarm());
+
+        // Changing `hide` or `hideCams` flags `catalog_filter`
+        let c5 = apply_prefs_update(&mut prefs, &json!({ "hide": ["kids", "horror"] }));
+        assert_eq!(c5, PrefsChange { catalog_filter: true, skip_filler: false, ufc_spoiler: false });
+        let c6 = apply_prefs_update(&mut prefs, &json!({ "hideCams": false }));
+        assert_eq!(c6, PrefsChange { catalog_filter: true, skip_filler: false, ufc_spoiler: false });
     }
 }

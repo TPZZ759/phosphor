@@ -81,17 +81,35 @@ fn is_doc_with(it: &Item, cat_upper: &str, meta: Option<&Meta>) -> bool {
     it.genre.to_lowercase().contains("documentary")
 }
 
+pub(crate) fn is_doc_item_with(cat: &crate::catalog::Catalog, db: &HashMap<String, Meta>, it: &Item) -> bool {
+    if !it.en || it.sport || (it.k != "m" && it.k != "s") {
+        return false;
+    }
+    let mt = if it.k == "s" { "tv" } else { "movie" };
+    let meta = it
+        .tmdb
+        .as_deref()
+        .and_then(|t| db.get(&format!("{mt}:{t}")))
+        .filter(|m| !m.missing);
+    if let Some(m) = meta {
+        if m.g.contains(&99) {
+            return true;
+        }
+    }
+    let cat_upper = cat
+        .cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat)
+        .to_uppercase();
+    is_doc_with(it, &cat_upper, meta)
+}
+
 /// True for English non-sport documentaries (movies & series).
 pub fn is_doc_item(app: &App, it: &Item) -> bool {
     if !it.en || it.sport || (it.k != "m" && it.k != "s") {
         return false;
     }
-    let cat_upper = app
-        .catalog()
-        .cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat)
-        .to_uppercase();
-    let meta = app.meta_of(it);
-    is_doc_with(it, &cat_upper, meta.as_ref())
+    let cat = app.catalog();
+    let db = app.meta.read().unwrap();
+    is_doc_item_with(&cat, &db, it)
 }
 
 fn topic_regex(slug: &str) -> &'static regex::Regex {
@@ -173,19 +191,30 @@ fn classify_topics(
     (scored.into_iter().take(3).map(|x| x.1).collect(), true)
 }
 
-/// Classify a documentary into 1–3 topic slugs from `DOC_TOPICS`.
-pub fn doc_topics(app: &App, it: &Item) -> Vec<&'static str> {
-    let cat_name = app.catalog().cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat);
-    let meta = app.meta_of(it);
+pub(crate) fn doc_topics_with(cat: &crate::catalog::Catalog, it: &Item, meta: Option<&Meta>) -> Vec<&'static str> {
+    let cat_name = cat.cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat);
     classify_topics(
         &it.title,
-        meta.as_ref().map(|m| m.ov.as_str()).unwrap_or(""),
+        meta.map(|m| m.ov.as_str()).unwrap_or(""),
         &it.plot,
         &it.genre,
         &cat_name,
-        meta.as_ref().map(|m| m.g.as_slice()).unwrap_or(&[]),
+        meta.map(|m| m.g.as_slice()).unwrap_or(&[]),
     )
     .0
+}
+
+/// Classify a documentary into 1–3 topic slugs from `DOC_TOPICS`.
+pub fn doc_topics(app: &App, it: &Item) -> Vec<&'static str> {
+    let cat = app.catalog();
+    let db = app.meta.read().unwrap();
+    let mt = if it.k == "s" { "tv" } else { "movie" };
+    let meta = it
+        .tmdb
+        .as_deref()
+        .and_then(|t| db.get(&format!("{mt}:{t}")))
+        .filter(|m| !m.missing);
+    doc_topics_with(&cat, it, meta)
 }
 
 /// Human-readable labels corresponding to `doc_topics(app, it)`.
@@ -258,17 +287,17 @@ impl DocEntry {
         self.meta.as_ref().map(|m| m.rt).unwrap_or(0)
     }
     fn has_poster(&self) -> bool {
-        !self.item.poster.is_empty() || self.meta.as_ref().map_or(false, |m| !m.pp.is_empty())
+        !self.item.poster.is_empty() || self.meta.as_ref().is_some_and(|m| !m.pp.is_empty())
     }
     fn has_backdrop(&self, tm: Option<&Value>) -> bool {
         !self.item.backdrop.is_empty()
-            || self.meta.as_ref().map_or(false, |m| !m.bd.is_empty())
-            || tm.and_then(|t| t["backdrop_path"].as_str()).map_or(false, |b| !b.is_empty())
+            || self.meta.as_ref().is_some_and(|m| !m.bd.is_empty())
+            || tm.and_then(|t| t["backdrop_path"].as_str()).is_some_and(|b| !b.is_empty())
     }
     fn has_overview(&self, tm: Option<&Value>) -> bool {
-        self.meta.as_ref().map_or(false, |m| m.ov.len() >= 20)
+        self.meta.as_ref().is_some_and(|m| m.ov.len() >= 20)
             || self.item.plot.len() >= 20
-            || tm.and_then(|t| t["overview"].as_str()).map_or(false, |o| o.len() >= 20)
+            || tm.and_then(|t| t["overview"].as_str()).is_some_and(|o| o.len() >= 20)
     }
     fn hidden(&self, hide: &HashSet<String>) -> bool {
         if let Some(t) = &self.item.tmdb {
@@ -286,47 +315,60 @@ fn item_has_clean_uhd(it: &Item) -> bool {
 fn doc_pool(app: &App) -> Vec<DocEntry> {
     let cat = app.catalog();
     let hide_cams = crate::discover::hide_cams_enabled(app);
+    // Precompute uppercased EN category names once (avoids ~60K `format!()` + `.to_uppercase()` allocs).
+    let cat_lookup: HashMap<(&str, &str), (&str, String)> = cat
+        .cats
+        .values()
+        .filter(|c| c.en && (c.kind == "movie" || c.kind == "series"))
+        .map(|c| ((c.kind, c.id.as_str()), (c.name.as_str(), c.name.to_uppercase())))
+        .collect();
     let db = app.meta.read().unwrap();
     let mut out: Vec<DocEntry> = Vec::new();
-    for (kind, mt, list) in [("movie", "movie", &cat.movies), ("series", "tv", &cat.series)] {
-        for it in list {
-            if !it.en || it.sport {
-                continue;
-            }
-            if hide_cams && crate::showcase::is_cam_only(app, it) {
-                continue;
-            }
-            let cat_name = cat.cat_name(kind, &it.cat);
-            let cat_upper = cat_name.to_uppercase();
-            let meta = it
-                .tmdb
-                .as_ref()
-                .and_then(|t| db.get(&format!("{mt}:{t}")))
-                .filter(|m| !m.missing);
-            if !is_doc_with(it, &cat_upper, meta) {
-                continue;
-            }
-            let (topics, explicit_topic) = classify_topics(
-                &it.title,
-                meta.map(|m| m.ov.as_str()).unwrap_or(""),
-                &it.plot,
-                &it.genre,
-                &cat_name,
-                meta.map(|m| m.g.as_slice()).unwrap_or(&[]),
-            );
-            let platforms = cat.item_platforms(it);
-            let countries = item_countries(it, meta);
-            let is_uhd = item_has_clean_uhd(it);
-            out.push(DocEntry {
-                item: it.clone(),
-                meta: meta.cloned(),
-                topics,
-                explicit_topic,
-                platforms,
-                countries,
-                is_uhd,
-            });
+    let mut process = |kind: &str, mt: &str, it: &Item| {
+        if it.sport {
+            return;
         }
+        if hide_cams && crate::showcase::is_cam_only(app, it) {
+            return;
+        }
+        let meta = it
+            .tmdb
+            .as_deref()
+            .and_then(|t| db.get(&format!("{mt}:{t}")))
+            .filter(|m| !m.missing);
+        let (cat_name, cat_upper) = cat_lookup
+            .get(&(kind, it.cat.as_str()))
+            .map(|(n, u)| (*n, u.as_str()))
+            .unwrap_or(("", ""));
+        if !is_doc_with(it, cat_upper, meta) {
+            return;
+        }
+        let (topics, explicit_topic) = classify_topics(
+            &it.title,
+            meta.map(|m| m.ov.as_str()).unwrap_or(""),
+            &it.plot,
+            &it.genre,
+            cat_name,
+            meta.map(|m| m.g.as_slice()).unwrap_or(&[]),
+        );
+        let platforms = cat.item_platforms(it);
+        let countries = item_countries(it, meta);
+        let is_uhd = item_has_clean_uhd(it);
+        out.push(DocEntry {
+            item: it.clone(),
+            meta: meta.cloned(),
+            topics,
+            explicit_topic,
+            platforms,
+            countries,
+            is_uhd,
+        });
+    };
+    for it in cat.en_movie_items() {
+        process("movie", "movie", it);
+    }
+    for it in cat.en_series_items() {
+        process("series", "tv", it);
     }
     out
 }
@@ -435,8 +477,38 @@ fn push_row(rows: &mut Vec<Value>, id: &str, title: &str, sub: Option<&str>, ite
 
 /// GET /api/docs: Hero + curated documentary rows + facet summaries & counts.
 pub async fn page(app: Arc<App>) -> Value {
-    let pool = doc_pool(&app);
-    let hide = hidden_ratings(&app);
+    let a_pool = app.clone();
+    let pool_fut = tokio::task::spawn_blocking(move || doc_pool(&a_pool));
+    let tmdb_fut = async {
+        if app.tmdb.enabled() {
+            Some(tokio::join!(
+                app.tmdb.pages(
+                    "/discover/movie",
+                    3,
+                    [sp("with_genres", "99"), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "30")],
+                    6 * TTL_H,
+                ),
+                app.tmdb.pages(
+                    "/discover/tv",
+                    3,
+                    [sp("with_genres", "99"), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "20")],
+                    6 * TTL_H,
+                )
+            ))
+        } else {
+            None
+        }
+    };
+    let (pool_res, tmdb_res) = tokio::join!(pool_fut, tmdb_fut);
+    let pool = pool_res.unwrap_or_default();
+
+    tokio::task::spawn_blocking(move || page_assemble(&app, pool, tmdb_res))
+        .await
+        .unwrap_or_else(|_| json!({ "hero": [], "rows": [] }))
+}
+
+fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, Vec<Value>)>) -> Value {
+    let hide = hidden_ratings(app);
     let (topics_facet, platforms_facet, countries_facet, movies_cnt, series_cnt, uhd_cnt) = {
         let vis_refs: Vec<&DocEntry> = pool.iter().filter(|e| !e.hidden(&hide)).collect();
         compute_facets(&vis_refs)
@@ -449,21 +521,7 @@ pub async fn page(app: Arc<App>) -> Value {
 
     // TMDB trending & popular documentaries intersected with our library.
     let mut tmdb_interleaved: Vec<(usize, Value)> = vec![];
-    if app.tmdb.enabled() {
-        let (tr_mv, tr_tv) = tokio::join!(
-            app.tmdb.pages(
-                "/discover/movie",
-                3,
-                [sp("with_genres", "99"), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "30")],
-                6 * TTL_H,
-            ),
-            app.tmdb.pages(
-                "/discover/tv",
-                3,
-                [sp("with_genres", "99"), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "20")],
-                6 * TTL_H,
-            )
-        );
+    if let Some((tr_mv, tr_tv)) = tmdb_res {
         let cat = app.catalog();
         let match_tmdb = |results: &[Value], mt: &str| -> Vec<(usize, Value)> {
             let mut hits = vec![];
@@ -520,7 +578,7 @@ pub async fn page(app: Arc<App>) -> Value {
         hero_seen.insert(*idx);
         let mut sc = e.bayes() + (3.2 - (rank as f64 * 0.06)).max(0.4) + (e.pop() + 1.0).log10() * 0.5;
         if e.is_uhd { sc += 1.1; }
-        if e.topics.first().map_or(false, |t| flagship(t)) { sc += 0.8; }
+        if e.topics.first().is_some_and(|t| flagship(t)) { sc += 0.8; }
         else if e.topics.iter().any(|t| flagship(t)) { sc += 0.4; }
         hero_cands.push((sc, *idx, Some(r.clone())));
     }
@@ -534,7 +592,7 @@ pub async fn page(app: Arc<App>) -> Value {
         }
         let mut sc = e.bayes() + (e.pop() + 1.0).log10() * 0.55;
         if e.is_uhd { sc += 1.1; }
-        if e.topics.first().map_or(false, |t| flagship(t)) { sc += 0.8; }
+        if e.topics.first().is_some_and(|t| flagship(t)) { sc += 0.8; }
         else if e.topics.iter().any(|t| flagship(t)) { sc += 0.4; }
         if e.votes() < 20 { sc -= 1.4; }
         hero_cands.push((sc, idx, None));
@@ -574,7 +632,7 @@ pub async fn page(app: Arc<App>) -> Value {
     }
     let hero: Vec<Value> = hero_picks
         .into_iter()
-        .map(|(idx, tm)| doc_card_with(&app, &pool[idx].item, tm.as_ref(), &pool[idx].topics))
+        .map(|(idx, tm)| doc_card_with(app, &pool[idx].item, tm.as_ref(), &pool[idx].topics))
         .collect();
 
     // Curated rows (each emitted only if >= 3 items).
@@ -585,7 +643,7 @@ pub async fn page(app: Arc<App>) -> Value {
     let mut trend_seen: HashSet<usize> = HashSet::new();
     for (idx, r) in tmdb_interleaved.iter().take(40) {
         if trend_seen.insert(*idx) {
-            trend_items.push(doc_card_with(&app, &pool[*idx].item, Some(r), &pool[*idx].topics));
+            trend_items.push(doc_card_with(app, &pool[*idx].item, Some(r), &pool[*idx].topics));
         }
     }
     if trend_items.len() < 40 {
@@ -600,7 +658,7 @@ pub async fn page(app: Arc<App>) -> Value {
             sb.total_cmp(&sa)
         });
         for idx in local_top.into_iter().take(40 - trend_items.len()) {
-            trend_items.push(doc_card_with(&app, &pool[idx].item, None, &pool[idx].topics));
+            trend_items.push(doc_card_with(app, &pool[idx].item, None, &pool[idx].topics));
         }
     }
     push_row(&mut rows, "doc-trend", "Trending & Acclaimed Documentaries", Some("Popular & critically acclaimed"), trend_items);
@@ -615,7 +673,7 @@ pub async fn page(app: Arc<App>) -> Value {
     let uhd_items: Vec<Value> = uhd_ids
         .into_iter()
         .take(40)
-        .map(|i| doc_card_with(&app, &pool[i].item, None, &pool[i].topics))
+        .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
         .collect();
     push_row(&mut rows, "doc-4k", "4K & Dolby Vision Documentaries", Some("Ultra HD showcase"), uhd_items);
 
@@ -624,7 +682,7 @@ pub async fn page(app: Arc<App>) -> Value {
         let mut ids: Vec<usize> = visible
             .iter()
             .copied()
-            .filter(|i| pool[*i].topics.iter().any(|t| *t == slug))
+            .filter(|i| pool[*i].topics.contains(&slug))
             .collect();
         ids.sort_by(|a, b| {
             let score = |i: usize| {
@@ -639,7 +697,7 @@ pub async fn page(app: Arc<App>) -> Value {
         });
         ids.into_iter()
             .take(40)
-            .map(|i| doc_card_with(&app, &pool[i].item, None, &pool[i].topics))
+            .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
             .collect()
     };
 
@@ -658,7 +716,7 @@ pub async fn page(app: Arc<App>) -> Value {
     let mut lim_ids: Vec<usize> = visible
         .iter()
         .copied()
-        .filter(|i| pool[*i].item.k == "s" && pool[*i].meta.as_ref().map_or(false, |m| m.ns == 1))
+        .filter(|i| pool[*i].item.k == "s" && pool[*i].meta.as_ref().is_some_and(|m| m.ns == 1))
         .collect();
     lim_ids.sort_by(|a, b| {
         let sa = pool[*a].bayes() * 1.2 + (pool[*a].pop() + 1.0).log10() * 0.7;
@@ -668,7 +726,7 @@ pub async fn page(app: Arc<App>) -> Value {
     let lim_items: Vec<Value> = lim_ids
         .into_iter()
         .take(40)
-        .map(|i| doc_card_with(&app, &pool[i].item, None, &pool[i].topics))
+        .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
         .collect();
     push_row(&mut rows, "doc-limited", "Limited Docuseries (1 Season)", Some("Complete in one season"), lim_items);
 
@@ -686,7 +744,7 @@ pub async fn page(app: Arc<App>) -> Value {
     let short_items: Vec<Value> = short_ids
         .into_iter()
         .take(40)
-        .map(|i| doc_card_with(&app, &pool[i].item, None, &pool[i].topics))
+        .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
         .collect();
     push_row(&mut rows, "doc-short", "Short Documentaries (Under 90 min)", None, short_items);
 
@@ -699,7 +757,7 @@ pub async fn page(app: Arc<App>) -> Value {
     let added_items: Vec<Value> = added_ids
         .into_iter()
         .take(40)
-        .map(|i| doc_card_with(&app, &pool[i].item, None, &pool[i].topics))
+        .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
         .collect();
     push_row(&mut rows, "doc-added", "Recently Added Documentaries", None, added_items);
 
@@ -740,7 +798,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
         .collect();
     let req_countries: Vec<String> = get("country")
         .split(',')
-        .map(|x| norm_country(x))
+        .map(norm_country)
         .filter(|x| !x.is_empty())
         .collect();
     let lang = get("lang").trim().to_lowercase();
@@ -779,20 +837,16 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
             // format
             match format.as_str() {
                 "limited" => {
-                    if !(e.item.k == "s" && e.meta.as_ref().map_or(false, |m| m.ns == 1)) {
+                    if !(e.item.k == "s" && e.meta.as_ref().is_some_and(|m| m.ns == 1)) {
                         return false;
                     }
                 }
                 "multi" => {
-                    if !(e.item.k == "s" && e.meta.as_ref().map_or(false, |m| m.ns >= 2)) {
+                    if !(e.item.k == "s" && e.meta.as_ref().is_some_and(|m| m.ns >= 2)) {
                         return false;
                     }
                 }
-                "feature" => {
-                    if e.item.k != "m" {
-                        return false;
-                    }
-                }
+                "feature" if e.item.k != "m" => return false,
                 _ => {}
             }
             // uhd
@@ -802,9 +856,9 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
             // topic (OR by default, AND when tmode=all)
             if !req_topics.is_empty() {
                 let ok = if topic_all {
-                    req_topics.iter().all(|t| e.topics.iter().any(|x| *x == t.as_str()))
+                    req_topics.iter().all(|t| e.topics.contains(&t.as_str()))
                 } else {
-                    req_topics.iter().any(|t| e.topics.iter().any(|x| *x == t.as_str()))
+                    req_topics.iter().any(|t| e.topics.contains(&t.as_str()))
                 };
                 if !ok {
                     return false;
@@ -837,7 +891,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
             }
             // minimum TMDB vote_average (vc >= 15 for docs)
             if rmin > 0.0 {
-                let ok = e.meta.as_ref().map_or(false, |m| m.va >= rmin && m.vc >= 15);
+                let ok = e.meta.as_ref().is_some_and(|m| m.va >= rmin && m.vc >= 15);
                 if !ok {
                     return false;
                 }
@@ -932,7 +986,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
         }),
         "runtime_desc" => matched.sort_by(|a, b| b.runtime().cmp(&a.runtime()).then(b.bayes().total_cmp(&a.bayes()))),
         "added" => matched.sort_by(|a, b| b.item.added.cmp(&a.item.added).then(b.bayes().total_cmp(&a.bayes()))),
-        "az" => matched.sort_by(|a, b| a.item.title.to_lowercase().cmp(&b.item.title.to_lowercase())),
+        "az" => matched.sort_by_key(|a| a.item.title.to_lowercase()),
         _ => matched.sort_by(|a, b| b.pop().total_cmp(&a.pop()).then(b.bayes().total_cmp(&a.bayes()))),
     }
 

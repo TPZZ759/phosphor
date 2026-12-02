@@ -65,6 +65,8 @@ pub struct Catalog {
     pub movies: Vec<Item>,          // de-duplicated list (primaries)
     pub series: Vec<Item>,
     pub live: Vec<Item>,
+    pub en_movies: Vec<usize>,      // precomputed indices into `movies` where `en == true`
+    pub en_series: Vec<usize>,      // precomputed indices into `series` where `en == true`
     pub movie_raw: HashMap<i64, Item>, // every movie by stream id (incl. variants)
     pub series_raw: HashMap<i64, Item>,
     pub movie_by_tmdb: HashMap<String, usize>, // -> index into movies
@@ -73,6 +75,30 @@ pub struct Catalog {
     pub series_by_id: HashMap<i64, usize>,     // primary + every variant series_id -> canonical index in series
     pub live_by_id: HashMap<i64, usize>,
     pub loaded_at: i64,
+}
+
+/// Zero-allocation iterator over English `(index, &Item)` entries.
+/// Uses precomputed `en_movies` / `en_series` whenever populated (always true after `Catalog::load`),
+/// and gracefully falls back to filtering synthetic `Catalog::default()` fixtures in unit tests.
+pub enum EnIter<'a> {
+    Indexed {
+        items: &'a [Item],
+        idxs: std::slice::Iter<'a, usize>,
+    },
+    Fallback {
+        iter: std::iter::Enumerate<std::slice::Iter<'a, Item>>,
+    },
+}
+
+impl<'a> Iterator for EnIter<'a> {
+    type Item = (usize, &'a Item);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            EnIter::Indexed { items, idxs } => idxs.next().map(|&ix| (ix, &items[ix])),
+            EnIter::Fallback { iter } => iter.find(|(_, it)| it.en),
+        }
+    }
 }
 
 pub fn clean_cat(n: &str) -> String {
@@ -785,9 +811,44 @@ impl Catalog {
             c.live_by_id.insert(it.id, c.live.len());
             c.live.push(it);
         });
+        c.en_movies = c.movies.iter().enumerate().filter_map(|(ix, it)| it.en.then_some(ix)).collect();
+        c.en_series = c.series.iter().enumerate().filter_map(|(ix, it)| it.en.then_some(ix)).collect();
         c.loaded_at = crate::util::now_ms();
-        println!("[catalog] {} movies (+{} cross-market 4K/HDR/Dolby), {} series (+{} cross-market 4K/Dolby), {} channels in {}ms", c.movies.len(), attached_movie_4k, c.series.len(), attached_sub_4k, c.live.len(), t0.elapsed().as_millis());
+        println!(
+            "[catalog] {} movies ({} EN, +{} cross-market 4K/HDR/Dolby), {} series ({} EN, +{} cross-market 4K/Dolby), {} channels in {}ms",
+            c.movies.len(), c.en_movies.len(), attached_movie_4k,
+            c.series.len(), c.en_series.len(), attached_sub_4k,
+            c.live.len(), t0.elapsed().as_millis()
+        );
         c
+    }
+
+    #[inline]
+    pub fn en_movie_entries(&self) -> EnIter<'_> {
+        if self.loaded_at > 0 || !self.en_movies.is_empty() {
+            EnIter::Indexed { items: &self.movies, idxs: self.en_movies.iter() }
+        } else {
+            EnIter::Fallback { iter: self.movies.iter().enumerate() }
+        }
+    }
+
+    #[inline]
+    pub fn en_series_entries(&self) -> EnIter<'_> {
+        if self.loaded_at > 0 || !self.en_series.is_empty() {
+            EnIter::Indexed { items: &self.series, idxs: self.en_series.iter() }
+        } else {
+            EnIter::Fallback { iter: self.series.iter().enumerate() }
+        }
+    }
+
+    #[inline]
+    pub fn en_movie_items(&self) -> impl Iterator<Item = &Item> + '_ {
+        self.en_movie_entries().map(|(_, it)| it)
+    }
+
+    #[inline]
+    pub fn en_series_items(&self) -> impl Iterator<Item = &Item> + '_ {
+        self.en_series_entries().map(|(_, it)| it)
     }
 
     pub fn cat_name(&self, kind: &str, id: &str) -> String { self.cats.get(&format!("{kind}:{id}")).map(|c| c.name.clone()).unwrap_or_default() }
@@ -988,7 +1049,7 @@ impl Catalog {
                             if let Some(os) = score_text(&o_norm, &o_compact, o_low.as_deref(), allow_fuzzy) {
                                 // Slight discount vs primary English title so native title wins ties
                                 let adj = os * 0.92;
-                                if best.map_or(true, |b| adj > b) { best = Some(adj); }
+                                if best.is_none_or(|b| adj > b) { best = Some(adj); }
                             }
                         }
                     }
@@ -1063,7 +1124,7 @@ fn osa_bounded(a: &str, b: &str, mask_a: u32, max_d: usize) -> Option<usize> {
     let mut prev2 = [0u8; 50];
     let mut prev1 = [0u8; 50];
     let mut cur = [0u8; 50];
-    for j in 0..=lb { prev1[j] = j as u8; }
+    for (j, slot) in prev1.iter_mut().enumerate().take(lb + 1) { *slot = j as u8; }
     for i in 1..=la {
         cur[0] = i as u8;
         let mut row_min = cur[0];
@@ -1221,6 +1282,16 @@ mod tests {
         let ch = cat.live_item(300).expect("live channel 300");
         assert!(ch.uhd);
         assert!(ch.hdr);
+
+        // Precomputed EN index vecs contain strictly EN items (excluding Nordic non-EN entries)
+        assert!(!cat.en_movies.is_empty());
+        assert!(cat.en_movies.iter().all(|&ix| cat.movies[ix].en));
+        assert_eq!(cat.en_movies.len(), cat.movies.iter().filter(|m| m.en).count());
+        assert!(!cat.en_series.is_empty());
+        assert!(cat.en_series.iter().all(|&ix| cat.series[ix].en));
+        assert_eq!(cat.en_series.len(), cat.series.iter().filter(|s| s.en).count());
+        assert_eq!(cat.en_movie_items().count(), cat.en_movies.len());
+        assert_eq!(cat.en_series_items().count(), cat.en_series.len());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

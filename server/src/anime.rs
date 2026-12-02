@@ -354,13 +354,16 @@ fn is_anime_pre_meta_fallback(cat_upper: &str, origin: &str, genre: &str) -> boo
     false
 }
 
-/// True for authentic Japanese anime (movies & series) in English/Anime categories,
-/// excluding Western cartoons (e.g. Korra, Cuphead, Disenchantment, Alvin & the Chipmunks)
-/// that IPTV providers frequently file into NETFLIX ANIME or EN - MANGA/ANIME.
-pub fn is_anime_item(app: &App, it: &Item) -> bool {
+fn meta_ref<'a>(db: &'a HashMap<String, Meta>, it: &Item) -> Option<&'a Meta> {
+    it.tmdb
+        .as_deref()
+        .and_then(|t| db.get(&format!("{}:{t}", if it.k == "s" { "tv" } else { "movie" })))
+        .filter(|m| !m.missing)
+}
+
+pub(crate) fn is_anime_item_with(cat: &crate::catalog::Catalog, db: &HashMap<String, Meta>, it: &Item) -> bool {
     if !it.en { return false; }
-    let cat_name = app.catalog().cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat).to_uppercase();
-    if let Some(m) = app.meta_of(it) {
+    if let Some(m) = meta_ref(db, it) {
         let is_anim = m.g.contains(&16);
         let is_jp = m.l == "ja" || m.oc.iter().any(|c| c == "JP");
         if is_anim && is_jp { return true; }
@@ -370,7 +373,18 @@ pub fn is_anime_item(app: &App, it: &Item) -> bool {
         if !m.g.is_empty() && !is_anim { return false; }
     }
     // Fallback before TMDB metadata is indexed
+    let cat_name = cat.cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat).to_uppercase();
     is_anime_pre_meta_fallback(&cat_name, &it.origin, &it.genre)
+}
+
+/// True for authentic Japanese anime (movies & series) in English/Anime categories,
+/// excluding Western cartoons (e.g. Korra, Cuphead, Disenchantment, Alvin & the Chipmunks)
+/// that IPTV providers frequently file into NETFLIX ANIME or EN - MANGA/ANIME.
+pub fn is_anime_item(app: &App, it: &Item) -> bool {
+    if !it.en { return false; }
+    let cat = app.catalog();
+    let db = app.meta.read().unwrap();
+    is_anime_item_with(&cat, &db, it)
 }
 
 fn canonical_anime_genre(g: i64) -> i64 {
@@ -447,24 +461,28 @@ fn is_hidden_anime(app: &App, it: &Item, disliked: &HashSet<String>, hide_cams: 
     false
 }
 
-fn anime_pool_with_cache(app: &App, include_sub_only: bool) -> (Vec<Item>, Vec<Item>, HashMap<i64, (&'static str, usize, usize)>) {
+type DubSummaryMap = HashMap<i64, (&'static str, usize, usize)>;
+
+fn anime_pool_with_cache(app: &App, include_sub_only: bool) -> (Vec<Item>, Vec<Item>, DubSummaryMap) {
     let cat = app.catalog();
     let disliked = crate::rec::hidden_ratings(app);
     let hide_cams = crate::discover::hide_cams_enabled(app);
-    let mut tv_dubs: HashMap<i64, (&'static str, usize, usize)> = HashMap::new();
+    let mut tv_dubs: DubSummaryMap = HashMap::new();
     let mut tv: Vec<Item> = vec![];
-    for it in cat.series.iter().filter(|it| is_anime_item(app, it) && !is_hidden_anime(app, it, &disliked, hide_cams)) {
+    let mut mv: Vec<Item> = vec![];
+    let db = app.meta.read().unwrap();
+    for it in cat.en_series_items().filter(|it| is_anime_item_with(&cat, &db, it) && !is_hidden_anime(app, it, &disliked, hide_cams)) {
         let sum = series_dub_summary(app, it.id);
         tv_dubs.insert(it.id, sum);
         if include_sub_only || sum.0 != "no" {
             tv.push(it.clone());
         }
     }
-    let mv: Vec<Item> = cat.movies.iter()
-        .filter(|it| is_anime_item(app, it) && !is_hidden_anime(app, it, &disliked, hide_cams))
-        .filter(|it| include_sub_only || movie_dub_status(app, it) != "no")
-        .cloned()
-        .collect();
+    for it in cat.en_movie_items().filter(|it| is_anime_item_with(&cat, &db, it) && !is_hidden_anime(app, it, &disliked, hide_cams)) {
+        if include_sub_only || movie_dub_status(app, it) != "no" {
+            mv.push(it.clone());
+        }
+    }
     (tv, mv, tv_dubs)
 }
 
@@ -473,53 +491,58 @@ fn anime_pool(app: &App) -> (Vec<Item>, Vec<Item>) {
     (tv, mv)
 }
 
-fn sort_pairs<'a>(mut v: Vec<(&'a Item, Option<Meta>)>, mode: &str) -> Vec<&'a Item> {
+fn sort_pairs_ref<'a>(mut v: Vec<(&'a Item, Option<&Meta>)>, mode: &str) -> Vec<&'a Item> {
     match mode {
         "rating" => v.sort_by(|a, b| {
-            let sa = a.1.as_ref().map(|m| m.bayes()).unwrap_or(a.0.rating);
-            let sb = b.1.as_ref().map(|m| m.bayes()).unwrap_or(b.0.rating);
+            let sa = a.1.map(|m| m.bayes()).unwrap_or(a.0.rating);
+            let sb = b.1.map(|m| m.bayes()).unwrap_or(b.0.rating);
             sb.total_cmp(&sa)
         }),
         "votes" => v.sort_by(|a, b| {
-            let va = a.1.as_ref().map(|m| m.vc).unwrap_or(0);
-            let vb = b.1.as_ref().map(|m| m.vc).unwrap_or(0);
+            let va = a.1.map(|m| m.vc).unwrap_or(0);
+            let vb = b.1.map(|m| m.vc).unwrap_or(0);
             vb.cmp(&va).then_with(|| {
-                let sa = a.1.as_ref().map(|m| m.bayes()).unwrap_or(a.0.rating);
-                let sb = b.1.as_ref().map(|m| m.bayes()).unwrap_or(b.0.rating);
+                let sa = a.1.map(|m| m.bayes()).unwrap_or(a.0.rating);
+                let sb = b.1.map(|m| m.bayes()).unwrap_or(b.0.rating);
                 sb.total_cmp(&sa)
             })
         }),
         "newest" => v.sort_by(|a, b| {
-            let da = a.1.as_ref().map(|m| m.d.as_str()).unwrap_or("");
-            let db = b.1.as_ref().map(|m| m.d.as_str()).unwrap_or("");
+            let da = a.1.map(|m| m.d.as_str()).unwrap_or("");
+            let db = b.1.map(|m| m.d.as_str()).unwrap_or("");
             db.cmp(da).then(b.0.year.cmp(&a.0.year))
         }),
         "oldest" => v.sort_by(|a, b| {
-            let da = a.1.as_ref().map(|m| m.d.as_str()).filter(|s| !s.is_empty()).unwrap_or("9999");
-            let db = b.1.as_ref().map(|m| m.d.as_str()).filter(|s| !s.is_empty()).unwrap_or("9999");
+            let da = a.1.map(|m| m.d.as_str()).filter(|s| !s.is_empty()).unwrap_or("9999");
+            let db = b.1.map(|m| m.d.as_str()).filter(|s| !s.is_empty()).unwrap_or("9999");
             da.cmp(db).then(a.0.year.unwrap_or(9999).cmp(&b.0.year.unwrap_or(9999)))
         }),
-        "added" => v.sort_by(|a, b| b.0.added.cmp(&a.0.added)),
+        "added" => v.sort_by_key(|a| std::cmp::Reverse(a.0.added)),
         "az" => v.sort_by(|a, b| {
             a.0.title.bytes().map(|c| c.to_ascii_lowercase())
                 .cmp(b.0.title.bytes().map(|c| c.to_ascii_lowercase()))
         }),
         _ => v.sort_by(|a, b| {
-            let pa = a.1.as_ref().map(|m| m.p).unwrap_or(a.0.rating);
-            let pb = b.1.as_ref().map(|m| m.p).unwrap_or(b.0.rating);
+            let pa = a.1.map(|m| m.p).unwrap_or(a.0.rating);
+            let pb = b.1.map(|m| m.p).unwrap_or(b.0.rating);
             pb.total_cmp(&pa)
         }),
     }
     v.into_iter().map(|x| x.0).collect()
 }
 
-fn sort_meta<'a>(app: &App, list: Vec<&'a Item>, mode: &str) -> Vec<&'a Item> {
-    let v: Vec<(&'a Item, Option<Meta>)> = list.into_iter().map(|it| (it, app.meta_of(it))).collect();
-    sort_pairs(v, mode)
+fn sort_meta_with<'a>(db: &HashMap<String, Meta>, list: Vec<&'a Item>, mode: &str) -> Vec<&'a Item> {
+    let v: Vec<(&'a Item, Option<&Meta>)> = list.into_iter().map(|it| (it, meta_ref(db, it))).collect();
+    sort_pairs_ref(v, mode)
 }
 
-fn has_kw_or_genre(app: &App, it: &Item, genres: &[i64], plot_re: &regex::Regex) -> bool {
-    if let Some(m) = app.meta_of(it) {
+fn sort_meta<'a>(app: &App, list: Vec<&'a Item>, mode: &str) -> Vec<&'a Item> {
+    let db = app.meta.read().unwrap();
+    sort_meta_with(&db, list, mode)
+}
+
+fn has_kw_or_genre_with(db: &HashMap<String, Meta>, it: &Item, genres: &[i64], plot_re: &regex::Regex) -> bool {
+    if let Some(m) = meta_ref(db, it) {
         if genres.iter().any(|g| m.g.contains(g)) { return true; }
         if plot_re.is_match(&m.ov) { return true; }
     }
@@ -528,246 +551,318 @@ fn has_kw_or_genre(app: &App, it: &Item, genres: &[i64], plot_re: &regex::Regex)
 
 /// GET /api/anime: Modern hero + rich curated anime rows (matching & exceeding the TV Series hub).
 pub async fn page(app: Arc<App>) -> Value {
-    let (tv, mv, tv_dubs) = anime_pool_with_cache(&app, false);
-    let disliked = crate::rec::hidden_ratings(&app);
-    let hide_cams = crate::discover::hide_cams_enabled(&app);
-    let cat = app.catalog();
-    let mut rows: Vec<Value> = vec![];
-    let mut hero_items: Vec<Value> = vec![];
+    let cur_year = chrono::Datelike::year(&chrono::Utc::now());
+    let a_pool = app.clone();
+    let pool_fut = tokio::task::spawn_blocking(move || anime_pool_with_cache(&a_pool, false));
+    let tmdb_fut = async {
+        if app.tmdb.enabled() {
+            let modern_from = format!("{}-01-01", (cur_year - 9).max(2016));
+            let recent_from = format!("{}-01-01", (cur_year - 2).max(2024));
+            Some(tokio::join!(
+                app.tmdb.pages("/trending/tv/week", 4, crate::tmdb::NO, 3 * TTL_H),
+                app.tmdb.pages("/tv/on_the_air", 4, crate::tmdb::NO, 3 * TTL_H),
+                app.tmdb.pages("/discover/tv", 3, [sp("with_genres", "16"), sp("with_original_language", "ja"), sp("first_air_date.gte", &modern_from), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "80")], 6 * TTL_H),
+                app.tmdb.pages("/discover/tv", 3, [sp("with_genres", "16"), sp("with_original_language", "ja"), sp("first_air_date.gte", &recent_from), sp("sort_by", "popularity.desc")], 6 * TTL_H),
+                app.tmdb.pages("/discover/movie", 2, [sp("with_genres", "16"), sp("with_original_language", "ja"), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "50")], 6 * TTL_H)
+            ))
+        } else {
+            None
+        }
+    };
+    let (pool_res, tmdb_data) = tokio::join!(pool_fut, tmdb_fut);
+    let (tv, mv, tv_dubs) = pool_res.unwrap_or_default();
 
-    if app.tmdb.enabled() {
-        let cur_year = chrono::Datelike::year(&chrono::Utc::now());
-        let modern_from = format!("{}-01-01", (cur_year - 9).max(2016));
-        let recent_from = format!("{}-01-01", (cur_year - 2).max(2024));
-        let (wk_trend, on_air, mod_pop, new_rel, tr_mv) = tokio::join!(
-            app.tmdb.pages("/trending/tv/week", 4, crate::tmdb::NO, 3 * TTL_H),
-            app.tmdb.pages("/tv/on_the_air", 4, crate::tmdb::NO, 3 * TTL_H),
-            app.tmdb.pages("/discover/tv", 3, [sp("with_genres", "16"), sp("with_original_language", "ja"), sp("first_air_date.gte", &modern_from), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "80")], 6 * TTL_H),
-            app.tmdb.pages("/discover/tv", 3, [sp("with_genres", "16"), sp("with_original_language", "ja"), sp("first_air_date.gte", &recent_from), sp("sort_by", "popularity.desc")], 6 * TTL_H),
-            app.tmdb.pages("/discover/movie", 2, [sp("with_genres", "16"), sp("with_original_language", "ja"), sp("sort_by", "popularity.desc"), sp("vote_count.gte", "50")], 6 * TTL_H)
-        );
-        let decorate_tv = |app: &App, list: Vec<Value>| -> Vec<Value> {
-            let cat = app.catalog();
-            list.into_iter().filter_map(|mut c| {
-                let id = c["id"].as_i64().unwrap_or(0);
-                let it = cat.series_item(id)?;
-                if !is_anime_item(app, it) || is_hidden_anime(app, it, &disliked, hide_cams) { return None; }
-                let (st, dc, _) = tv_dubs.get(&it.id).copied().unwrap_or_else(|| series_dub_summary(app, it.id));
-                if st == "no" { return None; }
-                c["isAnime"] = json!(true);
-                c["dubStatus"] = json!(st);
-                if dc > 0 { c["dubbedCount"] = json!(dc); }
-                if let Some(sf) = crate::filler::cached_lookup(app, &s(&c["title"])) {
-                    c["fillerPct"] = json!(sf.filler_pct().round() as i64);
+    tokio::task::spawn_blocking(move || {
+        let disliked = crate::rec::hidden_ratings(&app);
+        let hide_cams = crate::discover::hide_cams_enabled(&app);
+        let cat = app.catalog();
+        let mut rows: Vec<Value> = vec![];
+        let mut hero_items: Vec<Value> = vec![];
+
+        let tv_refs: Vec<&Item> = tv.iter().collect();
+        let mv_refs: Vec<&Item> = mv.iter().collect();
+
+        // Hoist `app.meta.read()` ONCE across ALL filtering, sorting, and facet counting (zero per-item locks or Meta clones!).
+        let (
+            tmdb_rows,
+            local_new_picks,
+            fallback_hero_picks,
+            cr_picks,
+            nf_picks,
+            shonen_picks,
+            dark_picks,
+            fantasy_picks,
+            no_filler_picks,
+            short_binge_picks,
+            comedy_picks,
+            mystery_picks,
+            films_picks,
+            uhd_picks,
+            completed_picks,
+            verified_tv_picks,
+            verified_mv_picks,
+            recent_picks,
+            greats_picks,
+            g_counts,
+            p_counts,
+            uhd_total,
+        ) = {
+            let db = app.meta.read().unwrap();
+
+            let tmdb_rows = tmdb_data.map(|(wk_trend, on_air, mod_pop, new_rel, tr_mv)| {
+                let decorate_tv = |list: Vec<Value>| -> Vec<Value> {
+                    list.into_iter().filter_map(|mut c| {
+                        let id = c["id"].as_i64().unwrap_or(0);
+                        let it = cat.series_item(id)?;
+                        if !is_anime_item_with(&cat, &db, it) || is_hidden_anime(&app, it, &disliked, hide_cams) { return None; }
+                        let (st, dc, _) = tv_dubs.get(&it.id).copied().unwrap_or_else(|| series_dub_summary(&app, it.id));
+                        if st == "no" { return None; }
+                        c["isAnime"] = json!(true);
+                        c["dubStatus"] = json!(st);
+                        if dc > 0 { c["dubbedCount"] = json!(dc); }
+                        if let Some(sf) = crate::filler::cached_lookup(&app, &s(&c["title"])) {
+                            c["fillerPct"] = json!(sf.filler_pct().round() as i64);
+                        }
+                        Some(c)
+                    }).collect()
+                };
+                let decorate_mv = |list: Vec<Value>| -> Vec<Value> {
+                    list.into_iter().filter_map(|mut c| {
+                        let id = c["id"].as_i64().unwrap_or(0);
+                        let it = cat.movie(id)?;
+                        if !is_anime_item_with(&cat, &db, it) || is_hidden_anime(&app, it, &disliked, hide_cams) { return None; }
+                        let ds = movie_dub_status(&app, it);
+                        if ds == "no" { return None; }
+                        c["isAnime"] = json!(true);
+                        c["dubStatus"] = json!(ds);
+                        Some(c)
+                    }).collect()
+                };
+                let wk_hits = decorate_tv(match_results(&app, &wk_trend, Some("tv"), 40));
+                let air_hits = decorate_tv(match_results(&app, &on_air, Some("tv"), 40));
+                let mod_hits = decorate_tv(match_results(&app, &mod_pop, Some("tv"), 40));
+                let new_hits = decorate_tv(match_results(&app, &new_rel, Some("tv"), 40));
+                let mv_hits = decorate_mv(match_results(&app, &tr_mv, Some("movie"), 40));
+                (wk_hits, air_hits, mod_hits, new_hits, mv_hits)
+            });
+
+            let local_new_picks: Vec<&Item> = sort_meta_with(
+                &db,
+                tv_refs.iter().copied().filter(|it| {
+                    let yr = meta_ref(&db, it).map(|m| m.year()).filter(|&y| y > 0).or(it.year).unwrap_or(0);
+                    yr >= cur_year - 1
+                }).collect(),
+                "popular",
+            );
+
+            let fallback_hero_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.clone(), "popular")
+                .into_iter()
+                .filter(|x| !x.backdrop.is_empty() || meta_ref(&db, x).is_some_and(|m| !m.bd.is_empty()))
+                .take(12)
+                .collect();
+
+            let cr_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| cat.item_has_platform(it, "Crunchyroll")).collect(), "popular")
+                .into_iter().take(40).collect();
+            let nf_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| cat.item_has_platform(it, "Netflix")).collect(), "popular")
+                .into_iter().take(40).collect();
+
+            let shonen_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| has_kw_or_genre_with(&db, it, &[10759], crate::re!(r"(?i)battle|shonen|fighter|tournament|ninja|pirate|hero|hunter|slayer|curse|alchemy|clover|magic knight|soul reaper"))).collect(), "popular")
+                .into_iter().take(40).collect();
+            let dark_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| has_kw_or_genre_with(&db, it, &[80, 9648], crate::re!(r"(?i)demon|vampire|blood|death|dark|curse|ghoul|psycho|assassin|revenge|monster|titan|chainsaw|berserk|parasyte|hell|cyberpunk|vinland"))).collect(), "rating")
+                .into_iter().take(40).collect();
+            let fantasy_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| has_kw_or_genre_with(&db, it, &[10765], crate::re!(r"(?i)reincarnat|another world|isekai|dungeon|magic|guild|level|rpg|mecha|gundam|cyber|future|space|elf|slime"))).collect(), "popular")
+                .into_iter().take(40).collect();
+
+            let no_filler_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| {
+                let good = meta_ref(&db, it).map_or(it.rating >= 7.8, |m| m.va >= 7.8 && m.vc >= 150);
+                if !good { return false; }
+                match crate::filler::cached_lookup(&app, &it.title) {
+                    Some(sf) => sf.filler_pct() <= 15.0,
+                    None => true,
                 }
-                Some(c)
-            }).collect()
+            }).collect(), "rating").into_iter().take(40).collect();
+
+            let short_binge_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| {
+                meta_ref(&db, it).is_some_and(|m| m.st.eq_ignore_ascii_case("Ended") && m.va >= 7.6 && m.vc >= 80 && m.ns > 0 && m.ns <= 2)
+            }).collect(), "rating").into_iter().take(40).collect();
+
+            let comedy_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| has_kw_or_genre_with(&db, it, &[35], crate::re!(r"(?i)comedy|school|slice of life|hilarious|spy|family|romantic|romance"))).collect(), "rating")
+                .into_iter().take(40).collect();
+            let mystery_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| has_kw_or_genre_with(&db, it, &[9648], crate::re!(r"(?i)mystery|detective|supernatural|time travel|conspiracy|murder|thriller|psychic"))).collect(), "rating")
+                .into_iter().take(40).collect();
+
+            let films_picks: Vec<&Item> = sort_meta_with(&db, mv_refs.clone(), "rating").into_iter().take(40).collect();
+            let uhd_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().chain(mv_refs.iter().copied()).filter(|it| {
+                (!it.cam && (it.uhd || it.dv || it.hdr)) || it.variants.iter().any(|v| !v.cam && (v.uhd || v.dv || v.hdr))
+            }).collect(), "popular").into_iter().take(36).collect();
+            let completed_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| {
+                meta_ref(&db, it).is_some_and(|m| m.st.eq_ignore_ascii_case("Ended") && m.va >= 7.5)
+            }).collect(), "rating").into_iter().take(40).collect();
+            let verified_tv_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| tv_dubs.get(&it.id).is_some_and(|d| d.0 == "yes")).collect(), "popular");
+            let verified_mv_picks: Vec<&Item> = sort_meta_with(&db, mv_refs.iter().copied().filter(|it| movie_dub_status(&app, it) == "yes").collect(), "popular");
+            let recent_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.clone(), "added").into_iter().take(40).collect();
+            let greats_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().chain(mv_refs.iter().copied()).filter(|it| {
+                meta_ref(&db, it).map_or(it.rating >= 8.0, |m| m.va >= 8.0 && m.vc >= 100)
+            }).collect(), "rating").into_iter().take(40).collect();
+
+            let mut g_counts: HashMap<i64, usize> = HashMap::new();
+            let mut p_counts: HashMap<&'static str, usize> = HashMap::new();
+            let mut uhd_total = 0usize;
+            for it in tv.iter().chain(mv.iter()) {
+                if (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd) { uhd_total += 1; }
+                if let Some(m) = meta_ref(&db, it) {
+                    let mut seen_g = HashSet::new();
+                    for &g in &m.g {
+                        let canon = canonical_anime_genre(g);
+                        if seen_g.insert(canon) { *g_counts.entry(canon).or_default() += 1; }
+                    }
+                }
+                for p in cat.item_platforms(it) { *p_counts.entry(p).or_default() += 1; }
+            }
+
+            (
+                tmdb_rows,
+                local_new_picks,
+                fallback_hero_picks,
+                cr_picks,
+                nf_picks,
+                shonen_picks,
+                dark_picks,
+                fantasy_picks,
+                no_filler_picks,
+                short_binge_picks,
+                comedy_picks,
+                mystery_picks,
+                films_picks,
+                uhd_picks,
+                completed_picks,
+                verified_tv_picks,
+                verified_mv_picks,
+                recent_picks,
+                greats_picks,
+                g_counts,
+                p_counts,
+                uhd_total,
+            )
         };
-        let decorate_mv = |app: &App, list: Vec<Value>| -> Vec<Value> {
-            let cat = app.catalog();
-            list.into_iter().filter_map(|mut c| {
+
+        if let Some((wk_hits, air_hits, mod_hits, new_hits, mv_hits)) = tmdb_rows {
+            let mut trend_seen: HashSet<i64> = HashSet::new();
+            let mut trending: Vec<Value> = vec![];
+            for c in wk_hits.iter().chain(mod_hits.iter()) {
                 let id = c["id"].as_i64().unwrap_or(0);
-                let it = cat.movie(id)?;
-                if !is_anime_item(app, it) || is_hidden_anime(app, it, &disliked, hide_cams) { return None; }
-                let ds = movie_dub_status(app, it);
-                if ds == "no" { return None; }
-                c["isAnime"] = json!(true);
-                c["dubStatus"] = json!(ds);
-                Some(c)
-            }).collect()
-        };
-        let wk_hits = decorate_tv(&app, match_results(&app, &wk_trend, Some("tv"), 40));
-        let air_hits = decorate_tv(&app, match_results(&app, &on_air, Some("tv"), 40));
-        let mod_hits = decorate_tv(&app, match_results(&app, &mod_pop, Some("tv"), 40));
-        let new_hits = decorate_tv(&app, match_results(&app, &new_rel, Some("tv"), 40));
-        let mv_hits = decorate_mv(&app, match_results(&app, &tr_mv, Some("movie"), 40));
-
-        let mut trend_seen: HashSet<i64> = HashSet::new();
-        let mut trending: Vec<Value> = vec![];
-        for c in wk_hits.iter().chain(mod_hits.iter()) {
-            let id = c["id"].as_i64().unwrap_or(0);
-            if id > 0 && trend_seen.insert(id) { trending.push(c.clone()); }
-        }
-        trending.truncate(40);
-
-        let mut air_seen: HashSet<i64> = HashSet::new();
-        let mut airing: Vec<Value> = vec![];
-        for c in air_hits.iter().chain(new_hits.iter()) {
-            let id = c["id"].as_i64().unwrap_or(0);
-            if id > 0 && air_seen.insert(id) { airing.push(c.clone()); }
-        }
-        let local_new: Vec<&Item> = sort_meta(&app, tv.iter().filter(|it| {
-            let yr = app.meta_of(it).map(|m| m.year()).filter(|&y| y > 0).or(it.year).unwrap_or(0);
-            yr >= cur_year - 1
-        }).collect(), "popular");
-        for it in local_new {
-            if air_seen.insert(it.id) { airing.push(anime_card_with(&app, it, None, &tv_dubs)); }
-        }
-        airing.truncate(40);
-
-        let mut hero_seen: HashSet<i64> = HashSet::new();
-        let mut classics = 0usize;
-        for c in wk_hits.iter().chain(mod_hits.iter()).chain(air_hits.iter()).chain(mv_hits.iter()) {
-            if hero_items.len() >= 6 { break; }
-            let id = c["id"].as_i64().unwrap_or(0);
-            if id == 0 || s(&c["backdrop"]).is_empty() || s(&c["overview"]).is_empty() { continue; }
-            let yr = c["year"].as_i64().unwrap_or(0);
-            if yr > 0 && yr < 2015 {
-                if classics >= 1 { continue; }
-                classics += 1;
+                if id > 0 && trend_seen.insert(id) { trending.push(c.clone()); }
             }
-            if hero_seen.insert(id) { hero_items.push(c.clone()); }
-        }
+            trending.truncate(40);
 
-        if !trending.is_empty() {
-            rows.push(json!({ "id": "an-trend", "title": "Trending Anime This Week", "sub": "What's hot right now · auto-skip ready", "items": trending }));
-        }
-        if !airing.is_empty() {
-            rows.push(json!({ "id": "an-air", "title": "Airing Now & New Releases", "sub": format!("Currently airing & {}-{} drops", cur_year - 1, cur_year), "items": airing }));
-        }
-        if !mv_hits.is_empty() {
-            rows.push(json!({ "id": "an-films", "title": "Studio Ghibli & Popular Anime Films", "items": mv_hits }));
-        }
-    }
+            let mut air_seen: HashSet<i64> = HashSet::new();
+            let mut airing: Vec<Value> = vec![];
+            for c in air_hits.iter().chain(new_hits.iter()) {
+                let id = c["id"].as_i64().unwrap_or(0);
+                if id > 0 && air_seen.insert(id) { airing.push(c.clone()); }
+            }
+            for it in local_new_picks {
+                if airing.len() >= 40 { break; }
+                if air_seen.insert(it.id) { airing.push(anime_card_with(&app, it, None, &tv_dubs)); }
+            }
+            airing.truncate(40);
 
-    let tv_refs: Vec<&Item> = tv.iter().collect();
-    let mv_refs: Vec<&Item> = mv.iter().collect();
+            let mut hero_seen: HashSet<i64> = HashSet::new();
+            let mut classics = 0usize;
+            for c in wk_hits.iter().chain(mod_hits.iter()).chain(air_hits.iter()).chain(mv_hits.iter()) {
+                if hero_items.len() >= 6 { break; }
+                let id = c["id"].as_i64().unwrap_or(0);
+                if id == 0 || s(&c["backdrop"]).is_empty() || s(&c["overview"]).is_empty() { continue; }
+                let yr = c["year"].as_i64().unwrap_or(0);
+                if yr > 0 && yr < 2015 {
+                    if classics >= 1 { continue; }
+                    classics += 1;
+                }
+                if hero_seen.insert(id) { hero_items.push(c.clone()); }
+            }
 
-    if hero_items.len() < 3 {
-        let mut seen: HashSet<i64> = hero_items.iter().filter_map(|x| x["id"].as_i64()).collect();
-        for x in sort_meta(&app, tv_refs.clone(), "popular") {
-            if hero_items.len() >= 6 { break; }
-            let has_bd = !x.backdrop.is_empty() || app.meta_of(x).map_or(false, |m| !m.bd.is_empty());
-            if has_bd && seen.insert(x.id) { hero_items.push(anime_card_with(&app, x, None, &tv_dubs)); }
-        }
-    }
-
-    // Platform rows
-    let cr_items: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| cat.item_has_platform(it, "Crunchyroll")).collect(), "popular")
-        .into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if cr_items.len() >= 4 {
-        rows.push(json!({ "id": "an-plat-cr", "title": "Popular on Crunchyroll", "sub": "Simuldub & Crunchyroll originals", "items": cr_items }));
-    }
-    let nf_items: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| cat.item_has_platform(it, "Netflix")).collect(), "popular")
-        .into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if nf_items.len() >= 6 {
-        rows.push(json!({ "id": "an-plat-nf", "title": "Popular on Netflix Anime", "items": nf_items }));
-    }
-
-    // Shonen & Battle Classics
-    let shonen: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| has_kw_or_genre(&app, it, &[10759], crate::re!(r"(?i)battle|shonen|fighter|tournament|ninja|pirate|hero|hunter|slayer|curse|alchemy|clover|magic knight|soul reaper"))).collect(), "popular")
-        .into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if !shonen.is_empty() { rows.push(json!({ "id": "an-shonen", "title": "Shonen & Battle Classics", "items": shonen })); }
-
-    // Dark Fantasy, Seinen & Psychological
-    let dark: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| has_kw_or_genre(&app, it, &[80, 9648], crate::re!(r"(?i)demon|vampire|blood|death|dark|curse|ghoul|psycho|assassin|revenge|monster|titan|chainsaw|berserk|parasyte|hell|cyberpunk|vinland"))).collect(), "rating")
-        .into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if !dark.is_empty() { rows.push(json!({ "id": "an-dark", "title": "Dark Fantasy & Seinen", "items": dark })); }
-
-    // Isekai, Magic & Fantasy
-    let fantasy: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| has_kw_or_genre(&app, it, &[10765], crate::re!(r"(?i)reincarnat|another world|isekai|dungeon|magic|guild|level|rpg|mecha|gundam|cyber|future|space|elf|slime"))).collect(), "popular")
-        .into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if !fantasy.is_empty() { rows.push(json!({ "id": "an-fantasy", "title": "Isekai, Magic & Sci-Fi", "items": fantasy })); }
-
-    // Zero & Low-Filler Bangers
-    let no_filler: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| {
-        let good = app.meta_of(it).map_or(it.rating >= 7.8, |m| m.va >= 7.8 && m.vc >= 150);
-        if !good { return false; }
-        match crate::filler::cached_lookup(&app, &it.title) {
-            Some(sf) => sf.filler_pct() <= 15.0,
-            None => true,
-        }
-    }).collect(), "rating").into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if no_filler.len() >= 6 {
-        rows.push(json!({ "id": "an-nofiller", "title": "Zero & Low-Filler Bangers", "sub": "All story, minimal filler (<15%)", "items": no_filler }));
-    }
-
-    // Short & Complete
-    let short_binge: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| {
-        app.meta_of(it).map_or(false, |m| m.st.eq_ignore_ascii_case("Ended") && m.va >= 7.6 && m.vc >= 80 && m.ns > 0 && m.ns <= 2)
-    }).collect(), "rating").into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if short_binge.len() >= 6 {
-        rows.push(json!({ "id": "an-short", "title": "Short & Complete (1–2 Seasons)", "sub": "Finished stories you can binge this weekend", "items": short_binge }));
-    }
-
-    // Comedy & Slice of Life
-    let comedy: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| has_kw_or_genre(&app, it, &[35], crate::re!(r"(?i)comedy|school|slice of life|hilarious|spy|family|romantic|romance"))).collect(), "rating")
-        .into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if comedy.len() >= 6 { rows.push(json!({ "id": "an-comedy", "title": "Comedy & Slice of Life", "items": comedy })); }
-
-    // Mystery & Supernatural Thriller
-    let mystery: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| has_kw_or_genre(&app, it, &[9648], crate::re!(r"(?i)mystery|detective|supernatural|time travel|conspiracy|murder|thriller|psychic"))).collect(), "rating")
-        .into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if mystery.len() >= 6 { rows.push(json!({ "id": "an-mystery", "title": "Mystery & Supernatural", "items": mystery })); }
-
-    // Anime Films fallback if TMDB disabled
-    let films: Vec<Value> = sort_meta(&app, mv_refs.clone(), "rating").into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if !films.is_empty() && !rows.iter().any(|r| r["id"] == "an-films") {
-        rows.push(json!({ "id": "an-films", "title": "Studio Ghibli & Anime Films", "items": films }));
-    }
-
-    // 4K & Remastered Anime
-    let uhd_items: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().chain(mv_refs.iter().copied()).filter(|it| {
-        (!it.cam && (it.uhd || it.dv || it.hdr)) || it.variants.iter().any(|v| !v.cam && (v.uhd || v.dv || v.hdr))
-    }).collect(), "popular").into_iter().take(36).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if uhd_items.len() >= 3 {
-        rows.push(json!({ "id": "an-4k", "title": "4K & HDR Anime", "sub": "Ultra-sharp OLED showcase", "items": uhd_items }));
-    }
-
-    // Completed Binge-Ready Series
-    let completed: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| {
-        app.meta_of(it).map_or(false, |m| m.st.eq_ignore_ascii_case("Ended") && m.va >= 7.5)
-    }).collect(), "rating").into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if !completed.is_empty() { rows.push(json!({ "id": "an-done", "title": "Completed Series (Binge-Ready)", "items": completed })); }
-
-    // Verified English Dubbed row
-    let verified: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| tv_dubs.get(&it.id).map_or(false, |d| d.0 == "yes")).collect(), "popular")
-        .into_iter().chain(sort_meta(&app, mv_refs.iter().copied().filter(|it| movie_dub_status(&app, it) == "yes").collect(), "popular"))
-        .take(36).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if verified.len() >= 3 {
-        rows.push(json!({ "id": "an-verified", "title": "Verified English Dubs", "sub": "Confirmed English audio tracks", "items": verified }));
-    }
-
-    // Recently Updated Anime
-    let recent: Vec<Value> = sort_meta(&app, tv_refs.clone(), "added").into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if !recent.is_empty() { rows.push(json!({ "id": "an-new", "title": "Recently Updated Anime", "items": recent })); }
-
-    // All-Time Greats (8.0+)
-    let all_items: Vec<&Item> = tv_refs.iter().copied().chain(mv_refs.iter().copied()).filter(|it| {
-        app.meta_of(it).map_or(it.rating >= 8.0, |m| m.va >= 8.0 && m.vc >= 100)
-    }).collect();
-    let greats: Vec<Value> = sort_meta(&app, all_items, "rating").into_iter().take(40).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
-    if !greats.is_empty() { rows.push(json!({ "id": "an-top", "title": "All-Time Anime Greats (8.0+)", "items": greats })); }
-
-    // Precompute filter-bar facet counts (canonicalized movie + TV genres, deduped per item)
-    let mut g_counts: HashMap<i64, usize> = HashMap::new();
-    let mut p_counts: HashMap<&'static str, usize> = HashMap::new();
-    let mut uhd_total = 0usize;
-    for it in tv.iter().chain(mv.iter()) {
-        if (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd) { uhd_total += 1; }
-        if let Some(m) = app.meta_of(it) {
-            let mut seen_g = HashSet::new();
-            for &g in &m.g {
-                let canon = canonical_anime_genre(g);
-                if seen_g.insert(canon) { *g_counts.entry(canon).or_default() += 1; }
+            if !trending.is_empty() {
+                rows.push(json!({ "id": "an-trend", "title": "Trending Anime This Week", "sub": "What's hot right now · auto-skip ready", "items": trending }));
+            }
+            if !airing.is_empty() {
+                rows.push(json!({ "id": "an-air", "title": "Airing Now & New Releases", "sub": format!("Currently airing & {}-{} drops", cur_year - 1, cur_year), "items": airing }));
+            }
+            if !mv_hits.is_empty() {
+                rows.push(json!({ "id": "an-films", "title": "Studio Ghibli & Popular Anime Films", "items": mv_hits }));
             }
         }
-        for p in cat.item_platforms(it) { *p_counts.entry(p).or_default() += 1; }
-    }
-    let mut plat_vec: Vec<(&str, usize)> = p_counts.into_iter().collect();
-    plat_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    plat_vec.truncate(10);
-    let g_map: serde_json::Map<String, Value> = g_counts.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
 
-    json!({
-        "hero": hero_items,
-        "rows": rows,
-        "counts": { "series": tv.len(), "movies": mv.len(), "total": tv.len() + mv.len(), "uhd": uhd_total },
-        "genres": Value::Object(g_map),
-        "platforms": plat_vec.into_iter().map(|(n, c)| json!({ "name": n, "count": c })).collect::<Vec<_>>(),
-        "dubStats": dub_stats(&app),
-        "skipStats": app.skipdb.stats()
+        if hero_items.len() < 3 {
+            let mut seen: HashSet<i64> = hero_items.iter().filter_map(|x| x["id"].as_i64()).collect();
+            for x in fallback_hero_picks {
+                if hero_items.len() >= 6 { break; }
+                if seen.insert(x.id) { hero_items.push(anime_card_with(&app, x, None, &tv_dubs)); }
+            }
+        }
+
+        let cr_items: Vec<Value> = cr_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if cr_items.len() >= 4 {
+            rows.push(json!({ "id": "an-plat-cr", "title": "Popular on Crunchyroll", "sub": "Simuldub & Crunchyroll originals", "items": cr_items }));
+        }
+        let nf_items: Vec<Value> = nf_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if nf_items.len() >= 6 {
+            rows.push(json!({ "id": "an-plat-nf", "title": "Popular on Netflix Anime", "items": nf_items }));
+        }
+        let shonen: Vec<Value> = shonen_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !shonen.is_empty() { rows.push(json!({ "id": "an-shonen", "title": "Shonen & Battle Classics", "items": shonen })); }
+        let dark: Vec<Value> = dark_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !dark.is_empty() { rows.push(json!({ "id": "an-dark", "title": "Dark Fantasy & Seinen", "items": dark })); }
+        let fantasy: Vec<Value> = fantasy_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !fantasy.is_empty() { rows.push(json!({ "id": "an-fantasy", "title": "Isekai, Magic & Sci-Fi", "items": fantasy })); }
+        let no_filler: Vec<Value> = no_filler_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if no_filler.len() >= 6 {
+            rows.push(json!({ "id": "an-nofiller", "title": "Zero & Low-Filler Bangers", "sub": "All story, minimal filler (<15%)", "items": no_filler }));
+        }
+        let short_binge: Vec<Value> = short_binge_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if short_binge.len() >= 6 {
+            rows.push(json!({ "id": "an-short", "title": "Short & Complete (1–2 Seasons)", "sub": "Finished stories you can binge this weekend", "items": short_binge }));
+        }
+        let comedy: Vec<Value> = comedy_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if comedy.len() >= 6 { rows.push(json!({ "id": "an-comedy", "title": "Comedy & Slice of Life", "items": comedy })); }
+        let mystery: Vec<Value> = mystery_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if mystery.len() >= 6 { rows.push(json!({ "id": "an-mystery", "title": "Mystery & Supernatural", "items": mystery })); }
+        if !films_picks.is_empty() && !rows.iter().any(|r| r["id"] == "an-films") {
+            let films: Vec<Value> = films_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+            rows.push(json!({ "id": "an-films", "title": "Studio Ghibli & Anime Films", "items": films }));
+        }
+        let uhd_items: Vec<Value> = uhd_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if uhd_items.len() >= 3 {
+            rows.push(json!({ "id": "an-4k", "title": "4K & HDR Anime", "sub": "Ultra-sharp OLED showcase", "items": uhd_items }));
+        }
+        let completed: Vec<Value> = completed_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !completed.is_empty() { rows.push(json!({ "id": "an-done", "title": "Completed Series (Binge-Ready)", "items": completed })); }
+        let verified: Vec<Value> = verified_tv_picks.into_iter().chain(verified_mv_picks)
+            .take(36).map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if verified.len() >= 3 {
+            rows.push(json!({ "id": "an-verified", "title": "Verified English Dubs", "sub": "Confirmed English audio tracks", "items": verified }));
+        }
+        let recent: Vec<Value> = recent_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !recent.is_empty() { rows.push(json!({ "id": "an-new", "title": "Recently Updated Anime", "items": recent })); }
+        let greats: Vec<Value> = greats_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !greats.is_empty() { rows.push(json!({ "id": "an-top", "title": "All-Time Anime Greats (8.0+)", "items": greats })); }
+
+        let mut plat_vec: Vec<(&str, usize)> = p_counts.into_iter().collect();
+        plat_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        plat_vec.truncate(10);
+        let g_map: serde_json::Map<String, Value> = g_counts.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+
+        json!({
+            "hero": hero_items,
+            "rows": rows,
+            "counts": { "series": tv.len(), "movies": mv.len(), "total": tv.len() + mv.len(), "uhd": uhd_total },
+            "genres": Value::Object(g_map),
+            "platforms": plat_vec.into_iter().map(|(n, c)| json!({ "name": n, "count": c })).collect::<Vec<_>>(),
+            "dubStats": dub_stats(&app),
+            "skipStats": app.skipdb.stats()
+        })
     })
+    .await
+    .unwrap_or_else(|_| json!({ "hero": [], "rows": [] }))
 }
 
 pub fn dub_stats(app: &App) -> Value {
@@ -1038,111 +1133,116 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
     if kind != "movie" { pool.extend(tv); }
     if kind != "tv" { pool.extend(mv); }
 
-    let mut matched: Vec<(&Item, Option<Meta>, bool)> = vec![];
-    for it in &pool {
-        if uhd && !((!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd)) { continue; }
-        if !platform.is_empty() && !cat.item_has_platform(it, &platform) { continue; }
-        if let Some(seen) = &seen {
-            if let Some(t) = &it.tmdb {
-                let mt = if it.k == "s" { "tv" } else { "movie" };
-                if seen.contains(&format!("{mt}:{t}")) { continue; }
-            }
-        }
-        let m = app.meta_of(it);
-        let yr = m.as_ref().map(|m| m.year()).filter(|&y| y > 0).or(it.year).unwrap_or(0);
-        if y1 > 0 && yr < y1 { continue; }
-        if y2 < 9999 && (yr == 0 || yr > y2) { continue; }
-        if rmin > 0.0 {
-            let ok = match &m {
-                Some(m) => m.va >= rmin && m.vc >= 25,
-                None => it.rating >= rmin,
-            };
-            if !ok { continue; }
-        }
-        if !genres.is_empty() {
-            let g_match = |g: i64| {
-                let cg = canonical_anime_genre(g);
-                m.as_ref().map_or(false, |m| {
-                    m.g.iter().any(|&mg| mg == g || canonical_anime_genre(mg) == cg)
-                })
-            };
-            let ok = if gmode == "all" { genres.iter().all(|&g| g_match(g)) } else { genres.iter().any(|&g| g_match(g)) };
-            if !ok { continue; }
-        }
-        if completed && !m.as_ref().map_or(false, |m| m.st.eq_ignore_ascii_case("Ended")) { continue; }
-        if airing_only && !m.as_ref().map_or(false, |m| m.st.eq_ignore_ascii_case("Returning Series") || m.st.eq_ignore_ascii_case("In Production")) { continue; }
-        if short_only && (it.k != "s" || !m.as_ref().map_or(false, |m| m.st.eq_ignore_ascii_case("Ended") && m.ns > 0 && m.ns <= 2)) { continue; }
-        if no_filler && it.k == "s" {
-            if let Some(sf) = crate::filler::cached_lookup(app, &it.title) {
-                if sf.filler_pct() > 20.0 { continue; }
-            }
-        }
-        if !terms.is_empty() {
-            let is_tv = it.k == "s";
-            let mut hay = it.title.to_lowercase();
-            if let Some(m) = &m {
-                if !m.ot.is_empty() { hay.push(' '); hay.push_str(&m.ot.to_lowercase()); }
-                if !m.ov.is_empty() { hay.push(' '); hay.push_str(&m.ov.to_lowercase()); }
-                for &g in &m.g {
-                    if let Some(gn) = crate::meta::genre_name(is_tv, g) {
-                        hay.push(' '); hay.push_str(&gn.to_lowercase());
-                    }
-                }
-            }
-            if !it.plot.is_empty() { hay.push(' '); hay.push_str(&it.plot.to_lowercase()); }
-            if !it.genre.is_empty() { hay.push(' '); hay.push_str(&it.genre.to_lowercase()); }
-            for p in cat.item_platforms(it) {
-                hay.push(' '); hay.push_str(&p.to_lowercase());
-            }
-            if !terms.iter().all(|w| hay.contains(w.as_str())) { continue; }
-        }
-        let is_ver = if it.k == "s" {
-            tv_dubs.get(&it.id).map_or(false, |d| d.0 == "yes")
-        } else {
-            movie_dub_status(app, it) == "yes"
-        };
-        if verified_only && !is_ver { continue; }
-        matched.push((it, m, is_ver));
-    }
-
-    // Canonicalize movie + TV genres in browse facets (matching `anime::page`)!
-    let mut g_counts: HashMap<i64, usize> = HashMap::new();
-    let mut p_counts: HashMap<&'static str, usize> = HashMap::new();
-    let (mut uhd_c, mut ver_c, mut mv_c, mut tv_c, mut done_c) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    for (it, m, is_ver) in &matched {
-        if it.k == "s" { tv_c += 1; } else { mv_c += 1; }
-        if (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd) { uhd_c += 1; }
-        if *is_ver { ver_c += 1; }
-        if let Some(m) = m {
-            let mut seen_g = HashSet::new();
-            for &g in &m.g {
-                let canon = canonical_anime_genre(g);
-                if seen_g.insert(canon) { *g_counts.entry(canon).or_default() += 1; }
-            }
-            if it.k == "s" && m.st.eq_ignore_ascii_case("Ended") { done_c += 1; }
-        }
-        for p in cat.item_platforms(it) { *p_counts.entry(p).or_default() += 1; }
-    }
-    let mut plat_vec: Vec<(&str, usize)> = p_counts.into_iter().collect();
-    plat_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    plat_vec.truncate(12);
-    let genres_json: serde_json::Map<String, Value> = g_counts.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    let facets = json!({
-        "genres": Value::Object(genres_json),
-        "platforms": plat_vec.into_iter().map(|(n, c)| json!({ "name": n, "count": c })).collect::<Vec<_>>(),
-        "uhd": uhd_c,
-        "verified": ver_c,
-        "movies": mv_c,
-        "series": tv_c,
-        "completed": done_c,
-    });
-
-    let pairs: Vec<(&Item, Option<Meta>)> = matched.into_iter().map(|(it, m, _)| (it, m)).collect();
-    let sorted = sort_pairs(pairs, if sort.is_empty() { "popular" } else { &sort });
-    let total = sorted.len();
     let page = get("page").parse::<usize>().unwrap_or(0);
     let per = get("per").parse::<usize>().unwrap_or(60).max(1);
-    let items: Vec<Value> = sorted.into_iter().skip(page * per).take(per).map(|it| anime_card_with(app, it, None, &tv_dubs)).collect();
+    let (total, facets, page_items): (usize, Value, Vec<&Item>) = {
+        let db = app.meta.read().unwrap();
+        let mut matched: Vec<(&Item, Option<&Meta>, bool)> = vec![];
+        for it in &pool {
+            if uhd && !((!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd)) { continue; }
+            if !platform.is_empty() && !cat.item_has_platform(it, &platform) { continue; }
+            if let Some(seen) = &seen {
+                if let Some(t) = &it.tmdb {
+                    let mt = if it.k == "s" { "tv" } else { "movie" };
+                    if seen.contains(&format!("{mt}:{t}")) { continue; }
+                }
+            }
+            let m = meta_ref(&db, it);
+            let yr = m.map(|m| m.year()).filter(|&y| y > 0).or(it.year).unwrap_or(0);
+            if y1 > 0 && yr < y1 { continue; }
+            if y2 < 9999 && (yr == 0 || yr > y2) { continue; }
+            if rmin > 0.0 {
+                let ok = match m {
+                    Some(m) => m.va >= rmin && m.vc >= 25,
+                    None => it.rating >= rmin,
+                };
+                if !ok { continue; }
+            }
+            if !genres.is_empty() {
+                let g_match = |g: i64| {
+                    let cg = canonical_anime_genre(g);
+                    m.is_some_and(|m| {
+                        m.g.iter().any(|&mg| mg == g || canonical_anime_genre(mg) == cg)
+                    })
+                };
+                let ok = if gmode == "all" { genres.iter().all(|&g| g_match(g)) } else { genres.iter().any(|&g| g_match(g)) };
+                if !ok { continue; }
+            }
+            if completed && !m.is_some_and(|m| m.st.eq_ignore_ascii_case("Ended")) { continue; }
+            if airing_only && !m.is_some_and(|m| m.st.eq_ignore_ascii_case("Returning Series") || m.st.eq_ignore_ascii_case("In Production")) { continue; }
+            if short_only && (it.k != "s" || !m.is_some_and(|m| m.st.eq_ignore_ascii_case("Ended") && m.ns > 0 && m.ns <= 2)) { continue; }
+            if no_filler && it.k == "s" {
+                if let Some(sf) = crate::filler::cached_lookup(app, &it.title) {
+                    if sf.filler_pct() > 20.0 { continue; }
+                }
+            }
+            if !terms.is_empty() {
+                let is_tv = it.k == "s";
+                let mut hay = it.title.to_lowercase();
+                if let Some(m) = m {
+                    if !m.ot.is_empty() { hay.push(' '); hay.push_str(&m.ot.to_lowercase()); }
+                    if !m.ov.is_empty() { hay.push(' '); hay.push_str(&m.ov.to_lowercase()); }
+                    for &g in &m.g {
+                        if let Some(gn) = crate::meta::genre_name(is_tv, g) {
+                            hay.push(' '); hay.push_str(&gn.to_lowercase());
+                        }
+                    }
+                }
+                if !it.plot.is_empty() { hay.push(' '); hay.push_str(&it.plot.to_lowercase()); }
+                if !it.genre.is_empty() { hay.push(' '); hay.push_str(&it.genre.to_lowercase()); }
+                for p in cat.item_platforms(it) {
+                    hay.push(' '); hay.push_str(&p.to_lowercase());
+                }
+                if !terms.iter().all(|w| hay.contains(w.as_str())) { continue; }
+            }
+            let is_ver = if it.k == "s" {
+                tv_dubs.get(&it.id).is_some_and(|d| d.0 == "yes")
+            } else {
+                movie_dub_status(app, it) == "yes"
+            };
+            if verified_only && !is_ver { continue; }
+            matched.push((it, m, is_ver));
+        }
+
+        // Canonicalize movie + TV genres in browse facets (matching `anime::page`)!
+        let mut g_counts: HashMap<i64, usize> = HashMap::new();
+        let mut p_counts: HashMap<&'static str, usize> = HashMap::new();
+        let (mut uhd_c, mut ver_c, mut mv_c, mut tv_c, mut done_c) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for (it, m, is_ver) in &matched {
+            if it.k == "s" { tv_c += 1; } else { mv_c += 1; }
+            if (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd) { uhd_c += 1; }
+            if *is_ver { ver_c += 1; }
+            if let Some(m) = m {
+                let mut seen_g = HashSet::new();
+                for &g in &m.g {
+                    let canon = canonical_anime_genre(g);
+                    if seen_g.insert(canon) { *g_counts.entry(canon).or_default() += 1; }
+                }
+                if it.k == "s" && m.st.eq_ignore_ascii_case("Ended") { done_c += 1; }
+            }
+            for p in cat.item_platforms(it) { *p_counts.entry(p).or_default() += 1; }
+        }
+        let mut plat_vec: Vec<(&str, usize)> = p_counts.into_iter().collect();
+        plat_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        plat_vec.truncate(12);
+        let genres_json: serde_json::Map<String, Value> = g_counts.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        let facets = json!({
+            "genres": Value::Object(genres_json),
+            "platforms": plat_vec.into_iter().map(|(n, c)| json!({ "name": n, "count": c })).collect::<Vec<_>>(),
+            "uhd": uhd_c,
+            "verified": ver_c,
+            "movies": mv_c,
+            "series": tv_c,
+            "completed": done_c,
+        });
+
+        let pairs: Vec<(&Item, Option<&Meta>)> = matched.into_iter().map(|(it, m, _)| (it, m)).collect();
+        let sorted = sort_pairs_ref(pairs, if sort.is_empty() { "popular" } else { &sort });
+        let total = sorted.len();
+        let page_items: Vec<&Item> = sorted.into_iter().skip(page * per).take(per).collect();
+        (total, facets, page_items)
+    };
+    let items: Vec<Value> = page_items.into_iter().map(|it| anime_card_with(app, it, None, &tv_dubs)).collect();
     json!({ "total": total, "page": page, "per": per, "facets": facets, "items": items })
 }
 

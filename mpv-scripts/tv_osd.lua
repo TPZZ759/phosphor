@@ -41,6 +41,8 @@ local REPLAY_RESTORE_SECS = 10
 local UP_NEXT_COUNTDOWN_SECS = 10
 local UP_NEXT_CREDITS_SKIP_SECS = 3
 local FOCUS_CLICK_GUARD_SECS = 0.35
+local SEEK_DRAG_THROTTLE_SECS = 0.07
+local DVR_POLL_INTERVAL_SECS = 4.0
 
 local C = {
     black        = "&H000000&", -- #000000 Pure OLED pixel-off black
@@ -58,8 +60,10 @@ local C = {
     dim          = "&H666666&", -- #666666 Subtle track/hint
     track_bg     = "&H2C2C2C&", -- #2C2C2C Seek bar track
     track_cache  = "&H4A4A4A&", -- #4A4A4A Buffered range
+    violet       = "&HF755A8&", -- #A855F7 Recap marker highlight
     cyan         = "&HFFD400&", -- #00D4FF Intro marker highlight
-    amber        = "&H00B3FF&", -- #FFB300 Credits marker highlight
+    amber        = "&H00B3FF&", -- #FFB300 Credits & bookmark highlight
+    amber_dim    = "&H08324A&", -- #4A3208 Subtle amber pill tint
 }
 
 local SHADER_PRESET_ORDER = { "off", "film", "anime", "anime_hq" }
@@ -287,6 +291,8 @@ local state = {
     dragging_seek = false,
     dragging_vol = false,
     seek_drag_time = nil,
+    last_drag_seek_at = 0,
+    pending_drag_seek_target = nil,
 
     -- Playback
     paused = false,
@@ -298,9 +304,21 @@ local state = {
     mute = false,
     media_title = "",
     tracks = {},
+    chapters = {},
     vid_w = 0,
     vid_h = 0,
     sub_visibility = true,
+
+    -- Shared Scene Bookmarks, Live DVR & Tune Popover
+    bookmarks = {},
+    bookmark_saving = false,
+    dvr_recording = false,
+    dvr_busy = false,
+    dvr_started_at = nil,
+    dvr_mb = 0,
+    dvr_last_poll = 0,
+    tune_open = false,
+    tune_esc_bound = false,
 
     -- Features
     night_active = false,
@@ -366,6 +384,8 @@ local replay_timer = nil
 local crop_timer = nil
 local toast_timer = nil
 local click_pause_timer = nil
+local seek_drag_timer = nil
+local schedule_hide -- forward declaration
 local render -- forward declaration
 
 --------------------------------------------------------------------------------
@@ -389,8 +409,35 @@ end
 
 local function truncate_text(str, max_chars)
     if not str then return "" end
+    str = tostring(str)
     if #str <= max_chars then return str end
-    return str:sub(1, math.max(1, max_chars - 3)) .. "..."
+    local chars = 0
+    local cut_byte = 0
+    local limit = math.max(1, max_chars - 3)
+    local i = 1
+    local len = #str
+    while i <= len do
+        local b = str:byte(i)
+        local step = 1
+        if b >= 240 then step = 4
+        elseif b >= 224 then step = 3
+        elseif b >= 192 then step = 2
+        end
+        chars = chars + 1
+        if chars <= limit then
+            cut_byte = math.min(len, i + step - 1)
+        end
+        i = i + step
+    end
+    if chars <= max_chars then return str end
+    return str:sub(1, cut_byte) .. "..."
+end
+
+local function url_encode(str)
+    if not str then return "" end
+    return (tostring(str):gsub("([^%w%-_%.~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
 end
 
 local function fmt_time(secs)
@@ -416,20 +463,34 @@ end
 
 local function estimate_text_w(str, font_size)
     if not str or str == "" then return 0 end
+    str = tostring(str)
     local units = 0
-    for i = 1, #str do
-        local ch = str:sub(i, i)
-        if ch:match("[ilI1!.,:;'| ]") then
-            units = units + 0.30
-        elseif ch:match("[MWQG@#%%]") then
-            units = units + 0.78
-        elseif ch:match("[A-Z]") then
-            units = units + 0.62
-        elseif ch:match("[0-9]") then
-            units = units + 0.55
-        else
-            units = units + 0.50
+    local i = 1
+    local len = #str
+    while i <= len do
+        local b = str:byte(i)
+        local step = 1
+        if b >= 240 then step = 4
+        elseif b >= 224 then step = 3
+        elseif b >= 192 then step = 2
         end
+        if step > 1 then
+            units = units + 0.62
+        else
+            local ch = str:sub(i, i)
+            if ch:match("[ilI1!.,:;'| ]") then
+                units = units + 0.30
+            elseif ch:match("[MWQG@#%%]") then
+                units = units + 0.78
+            elseif ch:match("[A-Z]") then
+                units = units + 0.62
+            elseif ch:match("[0-9]") then
+                units = units + 0.55
+            else
+                units = units + 0.50
+            end
+        end
+        i = i + step
     end
     return math.ceil(units * font_size)
 end
@@ -439,12 +500,8 @@ local function point_in_rect(px, py, r)
 end
 
 local function file_exists(path)
-    local f = io.open(path, "r")
-    if f then
-        f:close()
-        return true
-    end
-    return false
+    if not path or path == "" then return false end
+    return utils.file_info(path) ~= nil
 end
 
 local function show_toast(text, duration)
@@ -1007,6 +1064,381 @@ local function trigger_replay()
 end
 
 --------------------------------------------------------------------------------
+-- Local Server Async HTTP Helper (curl.exe via mp.command_native_async)
+--------------------------------------------------------------------------------
+local function api_base_url()
+    return (opts.api_base ~= "" and opts.api_base or "http://127.0.0.1:7878"):gsub("/+$", "")
+end
+
+local function api_request_async(method, path, payload_tbl, timeout_secs, cb)
+    local url = api_base_url() .. path
+    local args = {
+        "curl.exe",
+        "-sS",
+        "-m", tostring(timeout_secs or 10),
+    }
+    if method == "POST" or method == "DELETE" or method == "PUT" then
+        args[#args + 1] = "-X"
+        args[#args + 1] = method
+    end
+    if payload_tbl ~= nil then
+        local json_body = utils.format_json(payload_tbl) or "{}"
+        args[#args + 1] = "-H"
+        args[#args + 1] = "Content-Type: application/json"
+        args[#args + 1] = "-d"
+        args[#args + 1] = json_body
+    elseif method == "POST" then
+        args[#args + 1] = "-H"
+        args[#args + 1] = "Content-Type: application/json"
+        args[#args + 1] = "-d"
+        args[#args + 1] = "{}"
+    end
+    args[#args + 1] = url
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = true,
+        args = args,
+    }, function(success, result, err)
+        if not cb then return end
+        if not success or not result or result.status ~= 0 then
+            cb(false, nil, tostring(err or (result and result.stderr) or "request error"))
+            return
+        end
+        local data = utils.parse_json(result.stdout or "")
+        cb(true, data, nil)
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- Feature: Chapters (Tick Marks, Tooltip Titles, Prev/Next Jump)
+--------------------------------------------------------------------------------
+local function chapter_display_title(ch, idx)
+    local t = ch and tostring(ch.title or ""):gsub("^%s+", ""):gsub("%s+$", "") or ""
+    if t ~= "" then return t end
+    return "Chapter " .. tostring(idx or 1)
+end
+
+local function find_chapter_at(sec)
+    local list = state.chapters
+    if not list or #list == 0 then return nil, 0 end
+    local found, found_idx = nil, 0
+    for i, ch in ipairs(list) do
+        if sec + 0.05 >= ch.time then
+            found = ch
+            found_idx = i
+        else
+            break
+        end
+    end
+    return found, found_idx
+end
+
+local function jump_to_chapter(idx)
+    local list = state.chapters
+    if not list or #list == 0 then
+        show_toast("No chapters available")
+        return
+    end
+    idx = clamp(idx, 1, #list)
+    local ch = list[idx]
+    state.self_seek_until = mp.get_time() + 1.0
+    mp.set_property_number("chapter", idx - 1)
+    show_toast(string.format("Ch %d/%d · %s", idx, #list, truncate_text(chapter_display_title(ch, idx), 34)), 2.4)
+    render()
+end
+
+local function prev_chapter()
+    if opts.is_live then
+        show_toast("Chapters unavailable on Live TV")
+        return
+    end
+    local list = state.chapters
+    if not list or #list == 0 then
+        show_toast("No chapters available")
+        return
+    end
+    local pos = state.time_pos or 0
+    local cur, cur_idx = find_chapter_at(pos)
+    if cur_idx <= 0 then
+        jump_to_chapter(1)
+    elseif cur and (pos - cur.time) > 3.0 then
+        -- Restart current chapter if more than 3s into it, else jump to previous
+        jump_to_chapter(cur_idx)
+    elseif cur_idx > 1 then
+        jump_to_chapter(cur_idx - 1)
+    else
+        jump_to_chapter(1)
+    end
+end
+
+local function next_chapter()
+    if opts.is_live then
+        show_toast("Chapters unavailable on Live TV")
+        return
+    end
+    local list = state.chapters
+    if not list or #list == 0 then
+        show_toast("No chapters available")
+        return
+    end
+    local pos = state.time_pos or 0
+    local _, cur_idx = find_chapter_at(pos)
+    if cur_idx < #list then
+        jump_to_chapter(cur_idx + 1)
+    else
+        show_toast("Already on last chapter", 2.0)
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Feature: Shared Scene Bookmarks (/api/bookmarks)
+--------------------------------------------------------------------------------
+local function normalize_bookmark_list(raw)
+    local out = {}
+    if type(raw) ~= "table" then return out end
+    for _, bm in ipairs(raw) do
+        if type(bm) == "table" then
+            local t = tonumber(bm.t or bm.pos)
+            if t and t >= 0 then
+                out[#out + 1] = {
+                    id = tostring(bm.id or ""),
+                    t = t,
+                    label = tostring(bm.label or ("Scene at " .. fmt_time(t))),
+                    created = tonumber(bm.created) or 0,
+                }
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.t < b.t end)
+    return out
+end
+
+local function fetch_bookmarks()
+    if opts.is_live or opts.key == "" then
+        state.bookmarks = {}
+        return
+    end
+    local req_key = opts.key
+    api_request_async("GET", "/api/bookmarks?key=" .. url_encode(req_key), nil, 8, function(ok, data)
+        if not ok or opts.key ~= req_key or type(data) ~= "table" then return end
+        local list = data.bookmarks
+        if type(list) == "table" then
+            state.bookmarks = normalize_bookmark_list(list)
+            render()
+        end
+    end)
+end
+
+local function add_scene_bookmark()
+    if opts.is_live then
+        show_toast("Bookmarks unavailable on Live TV")
+        return
+    end
+    if opts.key == "" then
+        show_toast("Bookmark unavailable (no media key)")
+        return
+    end
+    if state.bookmark_saving then
+        return
+    end
+    local pos = math.max(0, math.floor((state.time_pos or 0) + 0.5))
+    local label = "Scene at " .. fmt_time(pos)
+    local ch, ch_idx = find_chapter_at(pos)
+    if ch then
+        local raw_ch = tostring(ch.title or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        if raw_ch ~= "" and not raw_ch:lower():match("^chapter%s*%d+$") then
+            label = truncate_text(raw_ch, 34) .. " · " .. fmt_time(pos)
+        elseif ch_idx > 0 and #state.chapters > 1 then
+            label = "Ch " .. tostring(ch_idx) .. " · " .. fmt_time(pos)
+        end
+    end
+    state.bookmark_saving = true
+    local req_key = opts.key
+    api_request_async("POST", "/api/bookmarks", {
+        key = req_key,
+        t = pos,
+        label = label,
+    }, 10, function(ok, data, err)
+        state.bookmark_saving = false
+        if opts.key ~= req_key then return end
+        if not ok or type(data) ~= "table" or not data.ok then
+            local reason = (type(data) == "table" and data.error) or err or "server error"
+            show_toast("Bookmark failed: " .. tostring(reason), 2.8)
+            return
+        end
+        if type(data.bookmarks) == "table" then
+            state.bookmarks = normalize_bookmark_list(data.bookmarks)
+        end
+        show_toast("Bookmarked · " .. fmt_time(pos), 2.4)
+        render()
+    end)
+end
+
+local function jump_to_bookmark(bm)
+    if not bm or not bm.t then return end
+    state.self_seek_until = mp.get_time() + 1.0
+    mp.commandv("seek", string.format("%.3f", bm.t), "absolute+exact")
+    show_toast("Bookmark · " .. truncate_text(bm.label or fmt_time(bm.t), 34), 2.4)
+    render()
+end
+
+--------------------------------------------------------------------------------
+-- Feature: Live DVR Recording (/api/dvr/start, /api/dvr/stop, /api/dvr/status)
+--------------------------------------------------------------------------------
+local function dvr_elapsed_secs()
+    if not state.dvr_recording or not state.dvr_started_at then return 0 end
+    return math.max(0, mp.get_time() - state.dvr_started_at)
+end
+
+local function poll_dvr_status()
+    if not opts.is_live or state.dvr_busy then return end
+    state.dvr_last_poll = mp.get_time()
+    api_request_async("GET", "/api/dvr/status", nil, 5, function(ok, data)
+        if not ok or type(data) ~= "table" or state.dvr_busy then return end
+        local was_rec = state.dvr_recording
+        if data.recording == true then
+            state.dvr_recording = true
+            local dur = tonumber(data.durationSecs) or 0
+            state.dvr_started_at = mp.get_time() - dur
+            state.dvr_mb = tonumber(data.mb) or 0
+        else
+            state.dvr_recording = false
+            state.dvr_started_at = nil
+            state.dvr_mb = 0
+        end
+        if was_rec ~= state.dvr_recording or state.dvr_recording then
+            render()
+        end
+    end)
+end
+
+local function toggle_dvr_recording()
+    if not opts.is_live then
+        show_toast("Live DVR is available on Live TV channels only")
+        return
+    end
+    if state.dvr_busy then return end
+    state.dvr_busy = true
+    render()
+    if state.dvr_recording then
+        api_request_async("POST", "/api/dvr/stop", {}, 12, function(ok, data, err)
+            state.dvr_busy = false
+            if not ok or type(data) ~= "table" then
+                show_toast("DVR stop failed: " .. tostring(err or "request error"), 3.0)
+                poll_dvr_status()
+                render()
+                return
+            end
+            state.dvr_recording = false
+            state.dvr_started_at = nil
+            state.dvr_mb = 0
+            if data.ok then
+                local dur = tonumber(data.durationSecs) or 0
+                local mb = tonumber(data.mb) or 0
+                show_toast(string.format("DVR Saved (%s · %d MB) · Remuxing MKV", fmt_time(dur), mb), 3.4)
+            else
+                show_toast("DVR: " .. tostring(data.error or "Not recording"), 2.6)
+            end
+            render()
+        end)
+    else
+        local title = (opts.title ~= "" and opts.title) or (state.media_title ~= "" and state.media_title) or "Live TV"
+        api_request_async("POST", "/api/dvr/start", { title = title, retroSecs = 0 }, 12, function(ok, data, err)
+            state.dvr_busy = false
+            if ok and type(data) == "table" and (data.ok or data.recording) then
+                state.dvr_recording = true
+                local retro = tonumber(data.retroactiveSecs or data.retroSecs) or 0
+                state.dvr_started_at = mp.get_time() - retro
+                state.dvr_mb = 0
+                show_toast("● DVR Recording Started (zero extra connections)", 2.8)
+            else
+                local msg_err = (type(data) == "table" and data.error) or err or "Live buffer unavailable"
+                show_toast("DVR Start failed: " .. tostring(msg_err), 3.2)
+                poll_dvr_status()
+            end
+            render()
+        end)
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Feature: Tune Popover & Live Auto-Skip Prefs (/api/prefs)
+--------------------------------------------------------------------------------
+local function set_tune_open(open)
+    open = (open == true)
+    if state.tune_open == open then return end
+    state.tune_open = open
+    if open and not state.tune_esc_bound then
+        mp.add_forced_key_binding("ESC", "tv_osd_tune_esc", function()
+            set_tune_open(false)
+        end)
+        state.tune_esc_bound = true
+    elseif not open and state.tune_esc_bound then
+        mp.remove_key_binding("tv_osd_tune_esc")
+        state.tune_esc_bound = false
+    end
+    if open then
+        state.hud_visible = true
+        if hide_timer then
+            hide_timer:kill()
+            hide_timer = nil
+        end
+    else
+        if not state.paused then
+            schedule_hide()
+        end
+    end
+    render()
+end
+
+local function toggle_tune_menu()
+    set_tune_open(not state.tune_open)
+end
+
+local function toggle_autoskip_pref(kind)
+    local pref_key, opt_key, raw_key, label
+    if kind == "intro" then
+        pref_key = "autoskip"
+        opt_key = "autoskip"
+        raw_key = "autoskip"
+        label = opts.is_anime and "Opening" or "Intro"
+    elseif kind == "recap" then
+        pref_key = "autoSkipRecap"
+        opt_key = "autoskip_recap"
+        raw_key = "autoskip_recap"
+        label = "Recap"
+    elseif kind == "credits" then
+        pref_key = "autoSkipCredits"
+        opt_key = "autoskip_credits"
+        raw_key = "autoskip_credits"
+        label = opts.is_anime and "Ending" or "Credits"
+    elseif kind == "autoplay" then
+        pref_key = "autoplay"
+        opt_key = "autoplay"
+        raw_key = "autoplay"
+        label = "Autoplay Next"
+    else
+        return
+    end
+    local next_val = not opts[opt_key]
+    opts[opt_key] = next_val
+    raw_opts[raw_key] = next_val and "yes" or "no"
+    if kind == "autoplay" then
+        show_toast(label .. ": " .. (next_val and "ON" or "OFF"), 2.2)
+    else
+        show_toast("Auto-Skip " .. label .. ": " .. (next_val and "ON" or "OFF"), 2.2)
+    end
+    render()
+    api_request_async("POST", "/api/prefs", { [pref_key] = next_val }, 10, function(ok, data)
+        if not ok or (type(data) == "table" and data.ok == false) then
+            show_toast("Saved locally (server prefs sync failed)", 2.4)
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
 -- Feature: Async External Subtitle Sync (/api/extsubs/sync-mpv + sub-reload)
 --------------------------------------------------------------------------------
 local function trigger_sub_sync()
@@ -1018,31 +1450,14 @@ local function trigger_sub_sync()
         show_toast("Subtitle sync already running...", 2.0)
         return
     end
-    local base = (opts.api_base ~= "" and opts.api_base or "http://127.0.0.1:7878"):gsub("/+$", "")
-    local payload = utils.format_json({ key = opts.key or "" }) or "{}"
     state.sub_sync_running = true
     show_toast("Syncing external subtitles...", 4.0)
-    mp.command_native_async({
-        name = "subprocess",
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-        args = {
-            "curl.exe",
-            "-sS",
-            "-m", "45",
-            "-X", "POST",
-            "-H", "Content-Type: application/json",
-            "-d", payload,
-            base .. "/api/extsubs/sync-mpv",
-        },
-    }, function(success, result, err)
+    api_request_async("POST", "/api/extsubs/sync-mpv", { key = opts.key or "" }, 45, function(ok, data, err)
         state.sub_sync_running = false
-        if not success or not result or result.status ~= 0 then
-            show_toast("Sub sync failed: " .. tostring(err or (result and result.stderr) or "request error"), 3.2)
+        if not ok then
+            show_toast("Sub sync failed: " .. tostring(err or "request error"), 3.2)
             return
         end
-        local data = utils.parse_json(result.stdout or "")
         if type(data) ~= "table" then
             show_toast("Sub sync: invalid server response", 3.0)
             return
@@ -1171,14 +1586,31 @@ do_skip_intro = function(auto)
 end
 
 local function adopt_chapters(chapters)
-    if opts.is_live or type(chapters) ~= "table" or #chapters == 0 then return end
+    if opts.is_live or type(chapters) ~= "table" or #chapters == 0 then
+        state.chapters = {}
+        return
+    end
+    local norm = {}
+    for i, ch in ipairs(chapters) do
+        local st = tonumber(ch.time)
+        if st and st >= 0 then
+            norm[#norm + 1] = {
+                index = i,
+                time = st,
+                title = tostring(ch.title or ""),
+            }
+        end
+    end
+    table.sort(norm, function(a, b) return a.time < b.time end)
+    state.chapters = norm
+
     local dur = state.duration or mp.get_property_number("duration", 0) or 0
     local init_p = state.initial_pos
-    for i, ch in ipairs(chapters) do
+    for i, ch in ipairs(norm) do
         local title = tostring(ch.title or ""):lower()
-        local st = tonumber(ch.time)
-        local nxt = chapters[i + 1]
-        local en = nxt and tonumber(nxt.time) or (dur > 0 and dur or nil)
+        local st = ch.time
+        local nxt = norm[i + 1]
+        local en = nxt and nxt.time or (dur > 0 and dur or nil)
         if st and title ~= "" then
             local is_recap = title:find("recap", 1, true) or title:find("previously", 1, true)
             local is_intro = (not is_recap) and (
@@ -1361,14 +1793,14 @@ end
 --------------------------------------------------------------------------------
 -- HUD Visibility & Auto-Hide (2.5s mouse inactivity; always shown on pause)
 --------------------------------------------------------------------------------
-local function schedule_hide()
+schedule_hide = function()
     if hide_timer then
         hide_timer:kill()
         hide_timer = nil
     end
     hide_timer = mp.add_timeout(HIDE_DELAY, function()
         hide_timer = nil
-        if not state.paused and not state.dragging_seek and not state.dragging_vol then
+        if not state.paused and not state.dragging_seek and not state.dragging_vol and not state.tune_open then
             state.hud_visible = false
             render()
         end
@@ -1439,6 +1871,34 @@ local function draw_pause_icon(cx, cy, size, color)
     end)
 end
 
+local function draw_prev_chapter_icon(cx, cy, size, color)
+    local h = size * 0.44
+    local w = size * 0.42
+    local bw = math.max(2.2, size * 0.14)
+    return ass_shape(color, "&H00&", function(a)
+        -- Left vertical bar
+        a:rect_cw(cx - w, cy - h, cx - w + bw, cy + h)
+        -- Left-pointing triangle
+        a:move_to(cx + w, cy - h)
+        a:line_to(cx - w + bw + 1.5, cy)
+        a:line_to(cx + w, cy + h)
+    end)
+end
+
+local function draw_next_chapter_icon(cx, cy, size, color)
+    local h = size * 0.44
+    local w = size * 0.42
+    local bw = math.max(2.2, size * 0.14)
+    return ass_shape(color, "&H00&", function(a)
+        -- Right-pointing triangle
+        a:move_to(cx - w, cy - h)
+        a:line_to(cx + w - bw - 1.5, cy)
+        a:line_to(cx - w, cy + h)
+        -- Right vertical bar
+        a:rect_cw(cx + w - bw, cy - h, cx + w, cy + h)
+    end)
+end
+
 local function draw_speaker_icon(cx, cy, size, color, muted)
     local s = size * 0.5
     local lines = {}
@@ -1483,8 +1943,9 @@ render = function()
         state.toast_text = nil
     end
 
-    local show_hud = state.hud_visible or state.paused or state.dragging_seek or state.dragging_vol
-    local anything_visible = show_hud or state.intro_visible or state.up_next_visible or toast_active
+    local show_hud = state.hud_visible or state.paused or state.dragging_seek or state.dragging_vol or state.tune_open
+    local show_live_rec_chip = (opts.is_live and state.dvr_recording and not show_hud)
+    local anything_visible = show_hud or state.intro_visible or state.up_next_visible or toast_active or show_live_rec_chip
 
     state.hitboxes = {}
     state.seek_box = nil
@@ -1543,7 +2004,19 @@ render = function()
             push(ass_rect(title_x, by0, title_x + badge_w, by1, C.red, "&H00&", 6))
             push(ass_circle(title_x + 18, (by0 + by1) * 0.5, 4.5, C.white, "&H00&"))
             push(ass_text(title_x + 30, (by0 + by1) * 0.5, 4, 18, C.white, "LIVE", true))
-            title_x = title_x + badge_w + 16
+            title_x = title_x + badge_w + 12
+
+            if state.dvr_recording then
+                local rec_str = "REC " .. fmt_time(dvr_elapsed_secs())
+                local rec_w = estimate_text_w(rec_str, 17) + 34
+                push(ass_rect(title_x, by0, title_x + rec_w, by1, C.red_dim, "&H00&", 6, 1.3, C.red))
+                push(ass_circle(title_x + 15, (by0 + by1) * 0.5, 4.5, C.red, "&H00&"))
+                push(ass_text(title_x + 26, (by0 + by1) * 0.5, 4, 17, C.white, rec_str, true))
+                register_hit("top_rec_badge", title_x, by0, title_x + rec_w, by1, toggle_dvr_recording)
+                title_x = title_x + rec_w + 12
+            else
+                title_x = title_x + 4
+            end
         end
 
         local max_title_chars = math.max(24, math.floor((W - title_x - 360) / 18))
@@ -1631,6 +2104,16 @@ render = function()
                 end
             end
 
+            -- Recap range highlight (Violet #A855F7)
+            if opts.recap_s >= 0 and opts.recap_e > opts.recap_s then
+                local rx0 = bar_x0 + bar_w * clamp(opts.recap_s / dur, 0, 1)
+                local rx1 = bar_x0 + bar_w * clamp(opts.recap_e / dur, 0, 1)
+                if rx1 - rx0 < 4 then rx1 = math.min(bar_x1, rx0 + 4) end
+                push(ass_rect(rx0, ty0 - 1, rx1, ty1 + 1, C.violet, "&H30&", 2))
+                push(ass_rect(rx0 - 1, ty0 - 4, rx0 + 2, ty1 + 4, C.violet, "&H00&", 1))
+                push(ass_rect(rx1 - 1, ty0 - 4, rx1 + 2, ty1 + 4, C.violet, "&H00&", 1))
+            end
+
             -- Intro range highlight (Cyan #00D4FF)
             if opts.intro_s >= 0 and opts.intro_e > opts.intro_s then
                 local ix0 = bar_x0 + bar_w * clamp(opts.intro_s / dur, 0, 1)
@@ -1665,43 +2148,115 @@ render = function()
                 push(ass_rect(bar_x0, ty0, px, ty1, C.red, "&H00&", tr))
             end
 
+            -- Chapter boundary tick marks
+            if #state.chapters > 1 then
+                for _, ch in ipairs(state.chapters) do
+                    if ch.time > 1 and ch.time < dur - 1 then
+                        local chx = bar_x0 + bar_w * clamp(ch.time / dur, 0, 1)
+                        push(ass_rect(chx - 1.2, ty0, chx + 1.2, ty1, C.black, "&H10&"))
+                        push(ass_rect(chx - 0.8, ty0 - 3, chx + 0.8, ty0, C.white, "&H55&"))
+                        push(ass_rect(chx - 0.8, ty1, chx + 0.8, ty1 + 3, C.white, "&H55&"))
+                    end
+                end
+            end
+
+            -- Shared Scene Bookmark amber pins
+            local hovered_bm = nil
+            if #state.bookmarks > 0 then
+                for idx, bm in ipairs(state.bookmarks) do
+                    if bm.t >= 0 and bm.t <= dur then
+                        local bx = bar_x0 + bar_w * clamp(bm.t / dur, 0, 1)
+                        local pin_cy = ty0 - 9
+                        local pin_hov = is_hovered(bx - 9, pin_cy - 8, bx + 9, ty1 + 6)
+                        if pin_hov and not hovered_bm then
+                            hovered_bm = bm
+                        end
+                        push(ass_rect(bx - 1, pin_cy + 2, bx + 1, ty1 + 2, C.amber, "&H00&"))
+                        push(ass_circle(bx, pin_cy, pin_hov and 5.5 or 4.0, C.amber, "&H00&", 1.2, pin_hov and C.white or C.black))
+                        register_hit("bm_pin_" .. tostring(idx), bx - 9, pin_cy - 8, bx + 9, pin_cy + 6, function()
+                            jump_to_bookmark(bm)
+                        end)
+                    end
+                end
+            end
+
             -- Playhead knob
             local knob_r = seek_hovered and 11 or 7.5
             push(ass_circle(px, bar_cy, knob_r, C.red, "&H00&", 1.5, C.white))
 
-            -- Hover timestamp tooltip + hairline
-            if seek_hovered then
-                local hx = clamp(mx, bar_x0, bar_x1)
+            -- Hover timestamp tooltip + hairline (shows Recap/Intro/Ending/Credits, Bookmarks & Chapters)
+            if seek_hovered or hovered_bm then
+                local hx = hovered_bm and (bar_x0 + bar_w * clamp(hovered_bm.t / dur, 0, 1)) or clamp(mx, bar_x0, bar_x1)
                 local h_frac = clamp((hx - bar_x0) / bar_w, 0, 1)
-                local h_time = h_frac * dur
+                local h_time = hovered_bm and hovered_bm.t or (h_frac * dur)
                 local tip_str = fmt_time(h_time)
                 local tip_color = C.white
-                if opts.intro_s >= 0 and opts.intro_e > opts.intro_s and h_time >= opts.intro_s and h_time <= opts.intro_e then
+                local seg_tag = nil
+
+                if hovered_bm then
+                    tip_str = fmt_time(hovered_bm.t) .. " · ★ " .. truncate_text(hovered_bm.label or "Bookmark", 30)
+                    tip_color = C.amber
+                    seg_tag = "bookmark"
+                elseif opts.recap_s >= 0 and opts.recap_e > opts.recap_s and h_time >= opts.recap_s and h_time <= opts.recap_e then
+                    tip_str = tip_str .. " · Recap"
+                    tip_color = C.violet
+                    seg_tag = "recap"
+                elseif opts.intro_s >= 0 and opts.intro_e > opts.intro_s and h_time >= opts.intro_s and h_time <= opts.intro_e then
                     tip_str = tip_str .. (opts.is_anime and " · Opening" or " · Intro")
                     tip_color = C.cyan
+                    seg_tag = "intro"
                 elseif opts.ed_s >= 0 and opts.ed_e > opts.ed_s and h_time >= opts.ed_s and h_time <= opts.ed_e then
                     tip_str = tip_str .. " · Ending"
                     tip_color = C.amber
+                    seg_tag = "ending"
                 elseif opts.credits >= 0 and h_time >= opts.credits then
                     tip_str = tip_str .. " · Credits"
                     tip_color = C.amber
+                    seg_tag = "credits"
                 elseif opts.ed_e > 0 and h_time > opts.ed_e then
                     tip_str = tip_str .. " · Post-Credits"
                     tip_color = C.white
+                    seg_tag = "post"
                 end
 
-                push(ass_rect(hx - 1, ty0 - 5, hx + 1, ty1 + 5, C.white, "&H30&"))
-                local tip_w = estimate_text_w(tip_str, 19) + 26
+                -- Append hovered chapter title when available and distinct from segment tag
+                if seg_tag ~= "bookmark" and #state.chapters > 0 then
+                    local h_ch, h_ch_idx = find_chapter_at(h_time)
+                    if h_ch then
+                        local ch_lbl = chapter_display_title(h_ch, h_ch_idx)
+                        local ch_low = ch_lbl:lower()
+                        local redundant = (seg_tag == "recap" and ch_low:find("recap", 1, true))
+                            or (seg_tag == "intro" and (ch_low:find("intro", 1, true) or ch_low:find("opening", 1, true)))
+                            or (seg_tag == "ending" and ch_low:find("ending", 1, true))
+                            or (seg_tag == "credits" and ch_low:find("credit", 1, true))
+                        if not redundant then
+                            tip_str = tip_str .. " · " .. truncate_text(ch_lbl, 28)
+                        end
+                    end
+                end
+
+                push(ass_rect(hx - 1, ty0 - 5, hx + 1, ty1 + 5, hovered_bm and C.amber or C.white, "&H30&"))
+                local tip_w = estimate_text_w(tip_str, 19) + 28
                 local tip_h = 34
                 local tip_cx = clamp(hx, bar_x0 + tip_w * 0.5, bar_x1 - tip_w * 0.5)
-                local tip_y1 = bar_cy - 18
+                local tip_y1 = bar_cy - 22
                 local tip_y0 = tip_y1 - tip_h
-                push(ass_rect(tip_cx - tip_w * 0.5, tip_y0, tip_cx + tip_w * 0.5, tip_y1, C.black, "&H08&", 7, 1.5, C.border_hi))
+                push(ass_rect(tip_cx - tip_w * 0.5, tip_y0, tip_cx + tip_w * 0.5, tip_y1, C.black, "&H08&", 7, 1.5, hovered_bm and C.amber or C.border_hi))
                 push(ass_text(tip_cx, (tip_y0 + tip_y1) * 0.5, 5, 19, tip_color, tip_str, true))
             end
 
-            -- Elapsed / Duration labels
-            push(ass_text(bar_x0, bar_cy + 14, 7, 18, C.text, fmt_time(pos), false))
+            -- Elapsed / Current Chapter / Duration labels
+            local elapsed_str = fmt_time(pos)
+            push(ass_text(bar_x0, bar_cy + 14, 7, 18, C.text, elapsed_str, false))
+            if #state.chapters > 0 then
+                local cur_ch, cur_ch_idx = find_chapter_at(pos)
+                if cur_ch then
+                    local ch_x = bar_x0 + estimate_text_w(elapsed_str, 18) + 14
+                    local max_ch_chars = math.max(16, math.floor((bar_w - 220) / 11))
+                    local ch_txt = string.format("·  Ch %d/%d: %s", cur_ch_idx, #state.chapters, truncate_text(chapter_display_title(cur_ch, cur_ch_idx), max_ch_chars))
+                    push(ass_text(ch_x, bar_cy + 14, 7, 17, C.muted, ch_txt, false))
+                end
+            end
             push(ass_text(bar_x1, bar_cy + 14, 9, 18, C.muted, fmt_time(dur), false))
         end
 
@@ -1728,39 +2283,55 @@ render = function()
         end)
         lx = lx + pp_w + 10
 
+        -- 1b) Prev / Next Chapter buttons (VOD when multiple chapters exist)
+        if not opts.is_live and #state.chapters > 1 then
+            local ch_w = 38
+            local prev_hov = is_hovered(lx, by0, lx + ch_w, by1)
+            push(ass_rect(lx, by0, lx + ch_w, by1, prev_hov and C.pill_hover or C.pill, "&H00&", 10, 1.2, prev_hov and C.border_hi or C.border))
+            push(draw_prev_chapter_icon(lx + ch_w * 0.5, ctrl_cy, 15, prev_hov and C.white or C.text))
+            register_hit("prev_chapter", lx, by0, lx + ch_w, by1, prev_chapter)
+            lx = lx + ch_w + 6
+
+            local next_hov = is_hovered(lx, by0, lx + ch_w, by1)
+            push(ass_rect(lx, by0, lx + ch_w, by1, next_hov and C.pill_hover or C.pill, "&H00&", 10, 1.2, next_hov and C.border_hi or C.border))
+            push(draw_next_chapter_icon(lx + ch_w * 0.5, ctrl_cy, 15, next_hov and C.white or C.text))
+            register_hit("next_chapter", lx, by0, lx + ch_w, by1, next_chapter)
+            lx = lx + ch_w + 10
+        end
+
         -- 2) -10s
         if not opts.is_live then
-            local sk_w = 58
+            local sk_w = 54
             local back_hov = is_hovered(lx, by0, lx + sk_w, by1)
             push(ass_rect(lx, by0, lx + sk_w, by1, back_hov and C.pill_hover or C.pill, "&H00&", 10, 1.2, back_hov and C.border_hi or C.border))
-            push(ass_text(lx + sk_w * 0.5, ctrl_cy, 5, 18, C.text, "-10s", true))
+            push(ass_text(lx + sk_w * 0.5, ctrl_cy, 5, 17, C.text, "-10s", true))
             register_hit("seek_back", lx, by0, lx + sk_w, by1, function()
                 mp.commandv("seek", "-10", "relative")
             end)
-            lx = lx + sk_w + 8
+            lx = lx + sk_w + 6
 
             -- 3) +10s
             local fwd_hov = is_hovered(lx, by0, lx + sk_w, by1)
             push(ass_rect(lx, by0, lx + sk_w, by1, fwd_hov and C.pill_hover or C.pill, "&H00&", 10, 1.2, fwd_hov and C.border_hi or C.border))
-            push(ass_text(lx + sk_w * 0.5, ctrl_cy, 5, 18, C.text, "+10s", true))
+            push(ass_text(lx + sk_w * 0.5, ctrl_cy, 5, 17, C.text, "+10s", true))
             register_hit("seek_fwd", lx, by0, lx + sk_w, by1, function()
                 mp.commandv("seek", "10", "relative")
             end)
-            lx = lx + sk_w + 14
+            lx = lx + sk_w + 12
         end
 
         -- 4) Mute button
-        local mute_w = 42
+        local mute_w = 40
         local mute_hov = is_hovered(lx, by0, lx + mute_w, by1)
         push(ass_rect(lx, by0, lx + mute_w, by1, mute_hov and C.pill_hover or C.pill, "&H00&", 10, 1.2, mute_hov and C.border_hi or C.border))
         push(draw_speaker_icon(lx + mute_w * 0.5, ctrl_cy, 18, state.mute and C.muted or C.white, state.mute))
         register_hit("mute", lx, by0, lx + mute_w, by1, function()
             mp.commandv("cycle", "mute")
         end)
-        lx = lx + mute_w + 10
+        lx = lx + mute_w + 8
 
         -- 5) Volume slider + numeric %
-        local vol_w = 104
+        local vol_w = 96
         local vx0, vx1 = lx, lx + vol_w
         local vol_hit = { x0 = vx0 - 4, y0 = by0, x1 = vx1 + 4, y1 = by1 }
         state.vol_box = { x0 = vx0, x1 = vx1, y0 = by0, y1 = by1 }
@@ -1772,76 +2343,169 @@ render = function()
             push(ass_rect(vx0, ctrl_cy - 3, v_fill_x, ctrl_cy + 3, state.mute and C.dim or C.red, "&H00&", 3))
         end
         push(ass_circle(v_fill_x, ctrl_cy, vol_hov and 8 or 6, state.mute and C.muted or C.white, "&H00&"))
-        lx = vx1 + 12
+        lx = vx1 + 10
         local vol_label = state.mute and "Mute" or string.format("%d%%", math.floor((state.volume or 0) + 0.5))
         push(ass_text(lx, ctrl_cy, 4, 17, C.muted, vol_label, false))
+        local left_end_x = lx + estimate_text_w(vol_label, 17) + 18
 
         ------------------------------------------------------------------------
-        -- Row 2: Right Compact Feature Pills (right-to-left)
+        -- Row 2: Right Compact Feature Pills (right-to-left, responsive overflow)
         ------------------------------------------------------------------------
-        local compact = (W < 1520)
-        local pill_fs = compact and 16 or 18
-        local pill_pad = compact and 18 or 24
-        local pill_gap = compact and 7 or 10
+        local compact = (W < 1560)
+        local pill_fs = compact and 16 or 17
+        local pill_pad = compact and 16 or 22
+        local pill_gap = compact and 6 or 9
 
         local crop_label = (state.crop_mode == "active") and "Crop: ON"
             or (state.crop_mode == "detecting" and "Crop..." or "Crop")
         local voice_label = state.night_active and "Voice: ON" or "Voice"
         local replay_label = state.replay_active and "Replay: ON" or "Replay"
         local shader_label = SHADER_PRESETS[state.shader_preset].pill
+        local sub_lbl = get_sub_pill_label()
 
-        -- Ordered left-to-right visually: Audio | Sub | Voice | Shader | Crop | Replay
         local pills = {
             {
                 id = "audio",
                 label = get_audio_pill_label(),
                 active = false,
                 action = cycle_audio_track,
+                drop_prio = 0,
             },
             {
                 id = "sub",
-                label = get_sub_pill_label(),
-                active = (get_sub_pill_label() ~= "Sub: Off" and get_sub_pill_label() ~= "Sub: None"),
-                accent = C.border_hi,
+                label = sub_lbl,
+                active = (sub_lbl ~= "Sub: Off" and sub_lbl ~= "Sub: None"),
+                neutral_active = true,
                 action = cycle_sub_track,
+                drop_prio = 0,
             },
             {
                 id = "voice",
                 label = voice_label,
                 active = state.night_active,
                 action = toggle_night_mode,
+                drop_prio = 3,
             },
             {
                 id = "shader",
                 label = shader_label,
                 active = (state.shader_preset ~= "off"),
                 action = cycle_shader_preset,
+                drop_prio = 2,
             },
             {
                 id = "crop",
                 label = crop_label,
                 active = (state.crop_mode ~= "off"),
                 action = toggle_smart_crop,
+                drop_prio = 1,
             },
-            {
+        }
+
+        if opts.is_live then
+            local dvr_lbl
+            if state.dvr_busy then
+                dvr_lbl = "REC..."
+            elseif state.dvr_recording then
+                dvr_lbl = "■ STOP REC · " .. fmt_time(dvr_elapsed_secs())
+            else
+                dvr_lbl = "● REC"
+            end
+            pills[#pills + 1] = {
+                id = "dvr",
+                label = dvr_lbl,
+                active = state.dvr_recording,
+                style = "dvr",
+                action = toggle_dvr_recording,
+                drop_prio = 0,
+            }
+        else
+            pills[#pills + 1] = {
                 id = "replay",
                 label = replay_label,
                 active = state.replay_active,
                 action = trigger_replay,
-            },
+                drop_prio = 4,
+            }
+            local bm_n = #state.bookmarks
+            local bm_lbl = state.bookmark_saving and "★ ..."
+                or (bm_n > 0 and ("★ Mark (" .. tostring(bm_n) .. ")") or "★ Mark")
+            pills[#pills + 1] = {
+                id = "bookmark",
+                label = bm_lbl,
+                active = (bm_n > 0),
+                style = "amber",
+                action = add_scene_bookmark,
+                drop_prio = 0,
+            }
+        end
+
+        pills[#pills + 1] = {
+            id = "tune",
+            label = state.tune_open and "Tune ×" or "Tune",
+            active = state.tune_open,
+            action = toggle_tune_menu,
+            drop_prio = 0,
         }
+
+        -- Measure widths & drop secondary pills (accessible inside Tune) only if window is narrow
+        local function calc_pills_total(list)
+            local total = 0
+            for idx, p in ipairs(list) do
+                p._w = math.max(66, estimate_text_w(p.label, pill_fs) + pill_pad)
+                total = total + p._w + (idx > 1 and pill_gap or 0)
+            end
+            return total
+        end
+        local avail_w = (W - pad) - left_end_x
+        while calc_pills_total(pills) > avail_w do
+            local drop_idx = nil
+            local best_prio = 999
+            for idx, p in ipairs(pills) do
+                if p.drop_prio and p.drop_prio > 0 and p.drop_prio < best_prio then
+                    best_prio = p.drop_prio
+                    drop_idx = idx
+                end
+            end
+            if not drop_idx then break end
+            table.remove(pills, drop_idx)
+        end
 
         -- Layout right-to-left from W - pad
         local rx = W - pad
         for i = #pills, 1, -1 do
             local p = pills[i]
-            local pw = math.max(74, estimate_text_w(p.label, pill_fs) + pill_pad)
+            local pw = p._w or math.max(66, estimate_text_w(p.label, pill_fs) + pill_pad)
             local px1 = rx
             local px0 = rx - pw
             local hov = is_hovered(px0, by0, px1, by1)
 
             local fill, bord_c, txt_c
-            if p.active and p.id ~= "sub" then
+            if p.style == "dvr" then
+                if p.active then
+                    fill = hov and C.red_hover or C.red
+                    bord_c = C.red_hover
+                    txt_c = C.white
+                else
+                    fill = hov and C.red_dim or C.pill
+                    bord_c = hov and C.red or C.red_dim
+                    txt_c = hov and C.white or C.red
+                end
+            elseif p.style == "amber" then
+                if p.active then
+                    fill = hov and C.pill_hover or C.amber_dim
+                    bord_c = C.amber
+                    txt_c = C.amber
+                elseif hov then
+                    fill = C.pill_hover
+                    bord_c = C.amber
+                    txt_c = C.amber
+                else
+                    fill = C.pill
+                    bord_c = C.border
+                    txt_c = C.text
+                end
+            elseif p.active and not p.neutral_active then
                 fill = hov and C.red_hover or C.red_dim
                 bord_c = C.red
                 txt_c = C.white
@@ -1856,11 +2520,21 @@ render = function()
             end
 
             push(ass_rect(px0, by0, px1, by1, fill, "&H00&", 10, 1.3, bord_c))
-            push(ass_text((px0 + px1) * 0.5, ctrl_cy, 5, pill_fs, txt_c, p.label, p.active or hov))
+            push(ass_text((px0 + px1) * 0.5, ctrl_cy, 5, pill_fs, txt_c, p.label, p.active or hov or p.style == "dvr"))
             register_hit("pill_" .. p.id, px0, by0, px1, by1, p.action)
 
             rx = px0 - pill_gap
         end
+    elseif show_live_rec_chip then
+        -- Compact top-left REC indicator while Live DVR is actively recording and HUD is hidden
+        local rec_str = "REC " .. fmt_time(dvr_elapsed_secs())
+        local rw = estimate_text_w(rec_str, 17) + 38
+        local rx0, ry0, rx1, ry1 = pad, 24, pad + rw, 58
+        local rhov = is_hovered(rx0, ry0, rx1, ry1)
+        push(ass_rect(rx0, ry0, rx1, ry1, rhov and C.red_dim or C.black, "&H10&", 8, 1.4, C.red))
+        push(ass_circle(rx0 + 16, (ry0 + ry1) * 0.5, 4.5, C.red, "&H00&"))
+        push(ass_text(rx0 + 28, (ry0 + ry1) * 0.5, 4, 17, C.white, rec_str, true))
+        register_hit("mini_rec_badge", rx0, ry0, rx1, ry1, toggle_dvr_recording)
     end
 
     ----------------------------------------------------------------------------
@@ -1978,6 +2652,121 @@ render = function()
     end
 
     ----------------------------------------------------------------------------
+    -- 3b. Floating Tune & Auto-Skip Settings Popover (Bottom-Right above deck)
+    ----------------------------------------------------------------------------
+    if state.tune_open then
+        local mw = 446
+        local mh = opts.is_live and 214 or 316
+        local mx1 = W - pad
+        local mx0 = mx1 - mw
+        local my1 = H - 178
+        local my0 = my1 - mh
+
+        -- Card container & click catcher (registered before buttons so buttons win in reverse z-order)
+        push(ass_rect(mx0, my0, mx1, my1, C.black, "&H06&", 12, 1.5, C.border_hi))
+        register_hit("tune_card", mx0, my0, mx1, my1, function() end)
+
+        -- Header
+        local inner_x0 = mx0 + 20
+        local inner_x1 = mx1 - 20
+        local inner_w = inner_x1 - inner_x0
+        push(ass_text(inner_x0, my0 + 20, 7, 15, C.red, opts.is_live and "LIVE TUNE & DVR" or "TUNE & AUTO-SKIP", true))
+        local cls_x0, cls_y0, cls_x1, cls_y1 = inner_x1 - 30, my0 + 12, inner_x1, my0 + 40
+        local cls_hov = is_hovered(cls_x0, cls_y0, cls_x1, cls_y1)
+        push(ass_rect(cls_x0, cls_y0, cls_x1, cls_y1, cls_hov and C.pill_hover or C.pill, "&H00&", 7, 1.0, cls_hov and C.border_hi or C.border))
+        push(ass_text((cls_x0 + cls_x1) * 0.5, (cls_y0 + cls_y1) * 0.5, 5, 17, cls_hov and C.white or C.muted, "×", true))
+        register_hit("tune_close", cls_x0, cls_y0, cls_x1, cls_y1, function()
+            set_tune_open(false)
+        end)
+
+        local function draw_tune_btn(id, bx0, by0, bx1, by1, lbl, active, accent_color, fn)
+            local hov = is_hovered(bx0, by0, bx1, by1)
+            local fill, bc, tc
+            if active then
+                if accent_color == "amber" then
+                    fill = hov and C.pill_hover or C.amber_dim
+                    bc = C.amber
+                    tc = C.amber
+                else
+                    fill = hov and C.red_hover or C.red_dim
+                    bc = C.red
+                    tc = C.white
+                end
+            elseif hov then
+                fill = C.pill_hover
+                bc = C.border_hi
+                tc = C.white
+            else
+                fill = C.pill
+                bc = C.border
+                tc = C.text
+            end
+            push(ass_rect(bx0, by0, bx1, by1, fill, "&H00&", 8, 1.2, bc))
+            push(ass_text((bx0 + bx1) * 0.5, (by0 + by1) * 0.5, 5, 16, tc, lbl, active or hov))
+            register_hit("tune_" .. id, bx0, by0, bx1, by1, fn)
+        end
+
+        local cur_y = my0 + 50
+        if not opts.is_live then
+            push(ass_text(inner_x0, cur_y, 7, 14, C.muted, "AUTO-SKIP  ·  PERSISTS TO PREFS", false))
+            cur_y = cur_y + 22
+            local gap3 = 8
+            local bw3 = (inner_w - gap3 * 2) / 3
+            local intro_lbl = (opts.is_anime and "Opening: " or "Intro: ") .. (opts.autoskip and "ON" or "OFF")
+            local recap_lbl = "Recap: " .. (opts.autoskip_recap and "ON" or "OFF")
+            local cred_lbl = (opts.is_anime and "Ending: " or "Credits: ") .. (opts.autoskip_credits and "ON" or "OFF")
+            draw_tune_btn("as_intro", inner_x0, cur_y, inner_x0 + bw3, cur_y + 36, intro_lbl, opts.autoskip, nil, function()
+                toggle_autoskip_pref("intro")
+            end)
+            draw_tune_btn("as_recap", inner_x0 + bw3 + gap3, cur_y, inner_x0 + bw3 * 2 + gap3, cur_y + 36, recap_lbl, opts.autoskip_recap, nil, function()
+                toggle_autoskip_pref("recap")
+            end)
+            draw_tune_btn("as_credits", inner_x0 + (bw3 + gap3) * 2, cur_y, inner_x1, cur_y + 36, cred_lbl, opts.autoskip_credits, nil, function()
+                toggle_autoskip_pref("credits")
+            end)
+            cur_y = cur_y + 44
+
+            local ap_lbl = "Up Next Autoplay: " .. (opts.autoplay and "ON" or "OFF")
+            draw_tune_btn("as_autoplay", inner_x0, cur_y, inner_x1, cur_y + 34, ap_lbl, opts.autoplay, nil, function()
+                toggle_autoskip_pref("autoplay")
+            end)
+            cur_y = cur_y + 44
+            push(ass_rect(inner_x0, cur_y, inner_x1, cur_y + 1, C.border, "&H60&"))
+            cur_y = cur_y + 10
+        end
+
+        -- Picture & Audio quick row
+        push(ass_text(inner_x0, cur_y, 7, 14, C.muted, "PICTURE & AUDIO", false))
+        cur_y = cur_y + 22
+        local gap3 = 8
+        local bw3 = (inner_w - gap3 * 2) / 3
+        local voice_lbl = state.night_active and "Voice: ON" or "Voice: OFF"
+        local sh_lbl = SHADER_PRESETS[state.shader_preset].pill:gsub("^Shader:%s*", "AI: ")
+        local cr_lbl = (state.crop_mode == "active") and "Crop: ON"
+            or (state.crop_mode == "detecting" and "Crop..." or "Crop: OFF")
+        draw_tune_btn("voice", inner_x0, cur_y, inner_x0 + bw3, cur_y + 36, voice_lbl, state.night_active, nil, toggle_night_mode)
+        draw_tune_btn("shader", inner_x0 + bw3 + gap3, cur_y, inner_x0 + bw3 * 2 + gap3, cur_y + 36, sh_lbl, state.shader_preset ~= "off", nil, cycle_shader_preset)
+        draw_tune_btn("crop", inner_x0 + (bw3 + gap3) * 2, cur_y, inner_x1, cur_y + 36, cr_lbl, state.crop_mode ~= "off", nil, toggle_smart_crop)
+        cur_y = cur_y + 46
+
+        -- Bottom utility row
+        if opts.is_live then
+            local rec_btn_lbl = state.dvr_busy and "Live DVR: Working..."
+                or (state.dvr_recording and ("■ Stop Live DVR (" .. fmt_time(dvr_elapsed_secs()) .. ")") or "● Start Live DVR (0 extra connections)")
+            draw_tune_btn("dvr", inner_x0, cur_y, inner_x1, cur_y + 38, rec_btn_lbl, state.dvr_recording, nil, toggle_dvr_recording)
+        else
+            local gap2 = 8
+            local bw2 = (inner_w - gap2) / 2
+            local bm_btn_lbl = (#state.bookmarks > 0)
+                and ("★ Bookmark (" .. tostring(#state.bookmarks) .. ") [K]")
+                or "★ Bookmark Scene [K]"
+            local sub_btn_lbl = state.sub_sync_running and "Syncing Subs..." or "Sync Ext Subs"
+            draw_tune_btn("bm_add", inner_x0, cur_y, inner_x0 + bw2, cur_y + 38, bm_btn_lbl, #state.bookmarks > 0, "amber", add_scene_bookmark)
+            draw_tune_btn("sub_sync", inner_x0 + bw2 + gap2, cur_y, inner_x1, cur_y + 38, sub_btn_lbl, state.sub_sync_running, nil, trigger_sub_sync)
+        end
+    end
+
+    ----------------------------------------------------------------------------
     -- 4. Pure-Black OLED Toast Banner (Top-Center)
     ----------------------------------------------------------------------------
     if toast_active and state.toast_text then
@@ -2005,17 +2794,47 @@ render = function()
 end
 
 --------------------------------------------------------------------------------
--- Mouse & Click Hit-Testing
+-- Mouse & Click Hit-Testing (with throttled drag-scrubbing)
 --------------------------------------------------------------------------------
+local function cancel_seek_drag_timer()
+    if seek_drag_timer then
+        seek_drag_timer:kill()
+        seek_drag_timer = nil
+    end
+    state.pending_drag_seek_target = nil
+end
+
 local function seek_from_canvas_x(cx, exact)
     if not state.seek_box or not state.duration or state.duration <= 0 then return end
     local frac = clamp((cx - state.seek_box.x0) / math.max(1, state.seek_box.x1 - state.seek_box.x0), 0, 1)
     local target = frac * state.duration
     state.seek_drag_time = target
     if exact then
+        cancel_seek_drag_timer()
+        state.last_drag_seek_at = 0
         mp.commandv("seek", string.format("%.3f", target), "absolute+exact")
     else
-        mp.commandv("seek", string.format("%.3f", target), "absolute+keyframes")
+        local now = mp.get_time()
+        local elapsed = now - (state.last_drag_seek_at or 0)
+        if elapsed >= SEEK_DRAG_THROTTLE_SECS then
+            cancel_seek_drag_timer()
+            state.last_drag_seek_at = now
+            mp.commandv("seek", string.format("%.3f", target), "absolute+keyframes")
+        else
+            state.pending_drag_seek_target = target
+            if not seek_drag_timer then
+                local wait = math.max(0.01, SEEK_DRAG_THROTTLE_SECS - elapsed)
+                seek_drag_timer = mp.add_timeout(wait, function()
+                    seek_drag_timer = nil
+                    local pending = state.pending_drag_seek_target
+                    state.pending_drag_seek_target = nil
+                    if state.dragging_seek and pending ~= nil then
+                        state.last_drag_seek_at = mp.get_time()
+                        mp.commandv("seek", string.format("%.3f", pending), "absolute+keyframes")
+                    end
+                end)
+            end
+        end
     end
 end
 
@@ -2099,9 +2918,15 @@ local function on_mbtn_left(tbl)
                 click_pause_timer = nil
             end
             hb.action()
-            if state.hud_visible then schedule_hide() end
+            if state.hud_visible and not state.tune_open then schedule_hide() end
             return
         end
+    end
+
+    -- Clicking outside the Tune popover closes it without pausing playback
+    if state.tune_open then
+        set_tune_open(false)
+        return
     end
 
     -- 2) Check seek bar & volume bar when HUD is visible
@@ -2243,6 +3068,7 @@ end)
 
 mp.observe_property("chapter-list", "native", function(_, val)
     adopt_chapters(val)
+    if state.hud_visible or state.paused then render() end
 end)
 
 mp.observe_property("demuxer-cache-time", "number", function(_, val)
@@ -2346,15 +3172,32 @@ mp.register_event("file-loaded", function()
     state.up_next_last_tick = nil
     state.quitting_for_next = false
     cancel_replay_timer(false)
+    cancel_seek_drag_timer()
     stop_cropdetect()
+    set_tune_open(false)
     mp.set_property("video-crop", "")
     state.crop_mode = "off"
     state.tracks = mp.get_property_native("track-list") or {}
+    state.chapters = {}
+    state.bookmarks = {}
+    state.bookmark_saving = false
+    state.dvr_recording = false
+    state.dvr_busy = false
+    state.dvr_started_at = nil
+    state.dvr_mb = 0
+    state.dvr_last_poll = 0
     state.vid_w = mp.get_property_number("width", 0) or 0
     state.vid_h = mp.get_property_number("height", 0) or 0
 
-    -- Adopt native MKV chapter markers for Recap / Intro / In-Episode Ending / Credits
+    -- Adopt native MKV chapter markers for Recap / Intro / In-Episode Ending / Credits & seekbar ticks
     adopt_chapters(mp.get_property_native("chapter-list"))
+
+    -- Sync shared scene bookmarks (VOD) or Live DVR status (Live TV) asynchronously
+    if opts.is_live then
+        poll_dvr_status()
+    else
+        fetch_bookmarks()
+    end
 
     -- Deterministic external subtitle selection when requested
     select_preferred_ext_sub()
@@ -2397,13 +3240,18 @@ mp.register_event("shutdown", function()
     if crop_timer then crop_timer:kill() end
     if toast_timer then toast_timer:kill() end
     if click_pause_timer then click_pause_timer:kill() end
+    cancel_seek_drag_timer()
+    if state.tune_esc_bound then
+        mp.remove_key_binding("tv_osd_tune_esc")
+        state.tune_esc_bound = false
+    end
     if overlay_shown then
         overlay:remove()
         overlay_shown = false
     end
 end)
 
--- Periodic refresh tick (0.25s) for smooth progress, wall clock, pause-aware Replay restore, intro/credits & Up Next countdown
+-- Periodic refresh tick (0.25s) for smooth progress, wall clock, pause-aware Replay restore, intro/credits, Up Next & Live DVR
 mp.add_periodic_timer(0.25, function()
     local now = mp.get_time()
     -- Pause Replay 8s sub-restore countdown while playback is paused
@@ -2421,12 +3269,20 @@ mp.add_periodic_timer(0.25, function()
         end
     end
 
+    -- Lightly poll Live DVR status while watching Live TV
+    if opts.is_live and (state.hud_visible or state.dvr_recording or state.tune_open) then
+        if now - (state.dvr_last_poll or 0) >= DVR_POLL_INTERVAL_SECS then
+            poll_dvr_status()
+        end
+    end
+
     local was_intro = state.intro_visible
     local was_up_next = state.up_next_visible
     local was_cd = state.up_next_remaining
     update_intro_and_up_next()
 
-    if state.hud_visible or state.paused or state.intro_visible or state.up_next_visible
+    if state.hud_visible or state.paused or state.tune_open or state.intro_visible or state.up_next_visible
+        or (opts.is_live and state.dvr_recording)
         or was_intro ~= state.intro_visible or was_up_next ~= state.up_next_visible
         or was_cd ~= state.up_next_remaining or state.toast_text ~= nil then
         render()
@@ -2455,8 +3311,25 @@ mp.add_forced_key_binding("R", "tv_osd_replay_upper", trigger_replay)
 mp.add_forced_key_binding("u", "tv_osd_undo_lower", undo_last_autoskip)
 mp.add_forced_key_binding("U", "tv_osd_undo_upper", undo_last_autoskip)
 
+mp.add_forced_key_binding("[", "tv_osd_prev_chapter", prev_chapter)
+mp.add_forced_key_binding("]", "tv_osd_next_chapter", next_chapter)
+
+mp.add_forced_key_binding("k", "tv_osd_bookmark_lower", add_scene_bookmark)
+mp.add_forced_key_binding("K", "tv_osd_bookmark_upper", add_scene_bookmark)
+
+mp.add_forced_key_binding("t", "tv_osd_tune_lower", toggle_tune_menu)
+mp.add_forced_key_binding("T", "tv_osd_tune_upper", toggle_tune_menu)
+
+mp.add_forced_key_binding("Ctrl+r", "tv_osd_dvr_lower", toggle_dvr_recording)
+mp.add_forced_key_binding("Ctrl+R", "tv_osd_dvr_upper", toggle_dvr_recording)
+
 mp.register_script_message("tv-undo-skip", undo_last_autoskip)
 mp.register_script_message("tv-sub-sync", trigger_sub_sync)
 mp.register_script_message("tv-play-next", trigger_play_next)
+mp.register_script_message("tv-prev-chapter", prev_chapter)
+mp.register_script_message("tv-next-chapter", next_chapter)
+mp.register_script_message("tv-add-bookmark", add_scene_bookmark)
+mp.register_script_message("tv-dvr-toggle", toggle_dvr_recording)
+mp.register_script_message("tv-toggle-tune", toggle_tune_menu)
 
 msg.info("tv_osd loaded (preset=" .. opts.shader_preset .. ", night=" .. tostring(opts.night) .. ", live=" .. tostring(opts.is_live) .. ")")

@@ -422,8 +422,6 @@ select.sel { height: 36px; border-radius: 8px; background: var(--bg-3); color: v
 .ph-col > div:not(.ph-sec) span { margin-left: auto; color: var(--muted); text-align: right; }
 @media (max-width: 660px) { .ph-grid { grid-template-columns: 1fr; } }
 
-.player.sub-sm video::cue { font-size: clamp(14px, 1.8vw, 26px); }
-.player.sub-lg video::cue { font-size: clamp(22px, 3.1vw, 44px); }
 .p-msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; max-width: 460px; padding: 22px 26px; background: rgba(18,21,26,.95); border-radius: 12px; border: 1px solid var(--line); }
 .p-msg h4 { margin: 0 0 6px; font-size: 17px; }
 .p-msg p { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
@@ -524,7 +522,18 @@ select.sel { height: 36px; border-radius: 8px; background: var(--bg-3); color: v
 .sub-pill { height: 30px; padding: 0 12px; border-radius: 999px; font-size: 12.5px; font-weight: 700; background: rgba(255,77,94,.15); color: #ff8a95; border: 1px solid rgba(255,77,94,.35); }
 .banner.warn { background: rgba(255,77,94,.08); border-color: rgba(255,77,94,.3); color: #f3d0d4; }
 .banner.warn > svg { color: var(--live); }
-.player video::cue { font: 600 clamp(18px, 2.4vw, 34px)/1.3 Inter, system-ui, sans-serif; background: rgba(0,0,0,.55); color: #fff; }
+.player video::cue { font: 600 clamp(18px, 2.4vw, 34px)/1.3 Inter, system-ui, sans-serif; background: transparent; color: #c8c8c8; text-shadow: 0 2px 4px #000, 0 0 2px #000, 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000; }
+.player.sub-sm video::cue { font-size: clamp(14px, 1.8vw, 26px); }
+.player.sub-lg video::cue { font-size: clamp(22px, 3.1vw, 44px); }
+.player.sub-lum-bright video::cue { color: #ffffff; }
+.player.sub-lum-comfort video::cue { color: #c8c8c8; }
+.player.sub-lum-dim video::cue { color: #9a9a9a; }
+.player.sub-bg-shadow video::cue { background: transparent; text-shadow: 0 2px 4px #000, 0 0 2px #000, 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000; }
+.player.sub-bg-soft video::cue { background: rgba(0, 0, 0, .55); text-shadow: 0 1px 3px rgba(0, 0, 0, .9); }
+.player.sub-bg-opaque video::cue { background: rgba(0, 0, 0, .92); text-shadow: none; }
+.player:not(.dock-open):not(.mini-float) video::-webkit-media-text-track-container { transform: translateY(calc(-1 * var(--sub-offset, 0px))); }
+.player.dock-open video::-webkit-media-text-track-container,
+.player.mini-float video::-webkit-media-text-track-container { transform: none; }
 
 /* ---------- v3: browse, search, people, franchises, peek, scores */
 .filters { padding: 0 var(--gutter); margin-bottom: 18px; display: flex; flex-direction: column; gap: 12px; }
@@ -1072,10 +1081,12 @@ body.playing #view, body.playing .modal { visibility: hidden; }
 }
 
 .cmdk {
-  position: fixed; inset: 0; z-index: 95; background: rgba(0, 0, 0, .78);
+  position: fixed; inset: 0; z-index: 120; background: rgba(0, 0, 0, .78);
   backdrop-filter: blur(8px); display: flex; justify-content: center; align-items: flex-start;
   padding: min(12vh, 96px) 16px 24px;
 }
+.cmdk.in-player { background: rgba(0, 0, 0, .62); backdrop-filter: blur(10px); }
+.cmdk.in-player .cmdk-box { background: rgba(9, 11, 15, .94); border-color: rgba(255, 181, 71, .32); }
 .cmdk[hidden] { display: none; }
 .cmdk-box {
   width: min(640px, 100%); background: #090b0f; border: 1px solid rgba(255, 255, 255, .15);
@@ -1503,4 +1514,145 @@ body.playing #view, body.playing .modal { visibility: hidden; }
 @media (max-width: 960px) {
   .pd-two-col, .pd-spot-in, .pd-preview { grid-template-columns: 1fr; }
   .player.dock-open:not(.mini-hidden) .p-video-shell { width: min(280px, 46vw); right: 14px; bottom: 14px; }
+}
+
+/* ---------- v26 (Wave 4): OLED Subtitle Studio, Live Channel Filter, Floating Mini-Player, Status Pills */
+.sub-off-range {
+  -webkit-appearance: none; appearance: none; width: 140px; height: 4px; border-radius: 999px;
+  background: rgba(255, 255, 255, .2); outline: none; cursor: pointer; accent-color: var(--accent);
+}
+.sub-off-range::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 1px 4px rgba(0, 0, 0, .65);
+}
+.p-menu .sub-off-range { width: 100%; }
+.pd-sub-off-row { gap: 10px; font-size: 12.5px; }
+.pd-slang-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 11px; margin-bottom: 10px; border-radius: 9px;
+  background: rgba(255, 181, 71, .09); border: 1px solid rgba(255, 181, 71, .28);
+  font-size: 12.5px; color: #e2e6ee;
+}
+.pd-slang-bar b { color: var(--accent); }
+.sub-set-box {
+  padding: 12px 14px; border-radius: 12px; background: rgba(255, 255, 255, .03);
+  border: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px;
+}
+.sub-preview-box { margin-top: 10px; }
+.sub-prev-stage {
+  height: 76px; border-radius: 10px; background: #000; border: 1px solid rgba(255, 255, 255, .1);
+  display: flex; align-items: flex-end; justify-content: center; padding: 10px 14px; overflow: hidden;
+}
+.sub-prev-cue {
+  display: inline-block; padding: 2px 8px; border-radius: 4px; font-weight: 600; font-size: 15px; line-height: 1.3;
+  transition: transform .12s ease, color .12s ease, background .12s ease;
+}
+.sub-prev-stage.sub-sm .sub-prev-cue { font-size: 12.5px; }
+.sub-prev-stage.sub-lg .sub-prev-cue { font-size: 18px; }
+.sub-prev-stage.sub-lum-bright .sub-prev-cue { color: #ffffff; }
+.sub-prev-stage.sub-lum-comfort .sub-prev-cue { color: #c8c8c8; }
+.sub-prev-stage.sub-lum-dim .sub-prev-cue { color: #9a9a9a; }
+.sub-prev-stage.sub-bg-shadow .sub-prev-cue {
+  background: transparent;
+  text-shadow: 0 2px 4px #000, 0 0 2px #000, 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000;
+}
+.sub-prev-stage.sub-bg-soft .sub-prev-cue { background: rgba(0, 0, 0, .55); text-shadow: 0 1px 3px rgba(0, 0, 0, .9); }
+.sub-prev-stage.sub-bg-opaque .sub-prev-cue { background: rgba(0, 0, 0, .92); border: 1px solid rgba(255, 255, 255, .08); text-shadow: none; }
+
+/* Inline channel filter on #/live & inside Live Mini-Guide drawer */
+.ch-filter-bar {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 12px;
+  position: sticky; top: 76px; z-index: 8; padding: 6px 0;
+  background: linear-gradient(180deg, var(--bg) 75%, rgba(0, 0, 0, 0));
+}
+.live-ch-filter {
+  flex: 1; max-width: 420px; height: 36px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--bg-2); color: var(--text);
+  padding: 0 14px; font: inherit; font-size: 13.5px; outline: none;
+  transition: border-color .15s, background .15s;
+}
+.live-ch-filter:focus { border-color: var(--accent); background: #000; }
+.ch-filter-cnt { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ld-search-wrap { position: sticky; top: 0; z-index: 4; padding: 2px 0 8px; background: rgba(0, 0, 0, .96); }
+.ld-search {
+  width: 100%; height: 34px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .14);
+  background: rgba(255, 255, 255, .07); color: var(--text); padding: 0 12px; font: inherit; font-size: 13px; outline: none;
+}
+.ld-search:focus { border-color: var(--accent); background: rgba(0, 0, 0, .9); }
+
+/* Active A-B Loop & Sleep Timer status pills on .pc-bottom */
+.pc-pill {
+  flex: none; height: 26px; padding: 0 10px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+  transition: background .14s, border-color .14s, color .14s;
+}
+.pc-pill.ab {
+  background: rgba(61, 220, 151, .16); color: #7af2be; border: 1px solid rgba(61, 220, 151, .45);
+}
+.pc-pill.ab:hover { background: rgba(61, 220, 151, .28); color: #fff; }
+.pc-pill.sleep {
+  background: rgba(255, 181, 71, .16); color: var(--accent); border: 1px solid rgba(255, 181, 71, .45);
+}
+.pc-pill.sleep:hover { background: rgba(255, 181, 71, .28); color: #fff; }
+.p-sleep-pop { left: 28px; right: auto; bottom: 96px; width: 220px; }
+.p-sleep-pop button.on { background: rgba(255, 181, 71, .2); color: var(--accent); font-weight: 700; }
+
+/* Cross-App Floating Mini-Player (browse Home/Guide/Sports/Search while watching!) */
+.pmini-title { display: none; }
+.player.mini-float {
+  pointer-events: none; background: transparent; overflow: visible; z-index: 85;
+}
+.player.mini-float .p-stage {
+  pointer-events: none; background: transparent; width: 0; height: 0; overflow: visible;
+}
+.player.mini-float .pc,
+.player.mini-float .p-dock,
+.player.mini-float .p-br-stack,
+.player.mini-float .live-banner,
+.player.mini-float .live-drawer,
+.player.mini-float .stats,
+.player.mini-float .p-osd-center,
+.player.mini-float .p-osd-seek,
+.player.mini-float .p-osd-vol,
+.player.mini-float .p-msg,
+.player.mini-float .spin-wrap { display: none !important; }
+.player.mini-float .p-video-shell {
+  pointer-events: auto; position: fixed; right: 20px; bottom: 20px; z-index: 85;
+  width: min(384px, calc(100vw - 32px)); height: auto; aspect-ratio: 16 / 9;
+  border-radius: 14px; overflow: hidden; background: #000; cursor: pointer;
+  box-shadow: 0 24px 68px rgba(0, 0, 0, .92), 0 0 0 1.5px rgba(255, 255, 255, .24);
+  animation: pdMiniIn .2s ease;
+}
+.player.mini-float .p-video-shell:hover,
+.player.mini-float .p-video-shell:focus-within {
+  box-shadow: 0 28px 76px rgba(0, 0, 0, .96), 0 0 0 2px var(--accent);
+}
+.player.mini-float .p-mini-ctl {
+  position: absolute; inset: 0; display: flex; align-items: flex-start; gap: 6px; padding: 10px;
+  background: linear-gradient(180deg, rgba(0, 0, 0, .86) 0%, rgba(0, 0, 0, 0) 52%, rgba(0, 0, 0, .62) 100%);
+  opacity: 0; transition: opacity .18s; pointer-events: none;
+}
+.player.mini-float .p-video-shell:hover .p-mini-ctl,
+.player.mini-float .p-video-shell:focus-within .p-mini-ctl,
+.player.mini-float.is-paused .p-mini-ctl { opacity: 1; }
+@media (hover: none) {
+  .player.mini-float .p-mini-ctl,
+  .player.dock-open:not(.mini-hidden) .p-mini-ctl { opacity: 1; }
+}
+.player.mini-float .pmini-title {
+  display: inline-flex; align-items: center; gap: 6px; align-self: center;
+  min-width: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; font-weight: 700; color: #f3f5f8; text-shadow: 0 1px 4px #000;
+  pointer-events: none;
+}
+.player.mini-float .pmini-prog {
+  display: block; position: absolute; left: 0; right: 0; bottom: 0; height: 3px;
+  background: rgba(255, 255, 255, .22); pointer-events: none; z-index: 3;
+}
+.player.mini-float .pmini-prog i { display: block; height: 100%; width: 0; background: var(--accent); }
+.player.mini-float video::cue { font-size: 12px !important; }
+body.mini-playing main { padding-bottom: 160px; }
+@media (max-width: 640px) {
+  .player.mini-float .p-video-shell { width: min(296px, calc(100vw - 24px)); right: 12px; bottom: 12px; }
 }

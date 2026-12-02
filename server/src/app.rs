@@ -12,6 +12,28 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
+pub type TrigramIndex = Vec<(bool, usize, HashSet<[u8; 3]>)>;
+type XinfoInflight = tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<Arc<Value>>>>>>;
+
+const XINFO_MAX_ENTRIES: usize = 3000;
+const XINFO_EVICT_TARGET: usize = 2400;
+
+fn prune_xinfo(map: &mut HashMap<String, (i64, Arc<Value>)>, cap: usize, target: usize) {
+    if map.len() <= cap {
+        return;
+    }
+    let keep = target.min(cap);
+    let drop_n = map.len().saturating_sub(keep);
+    if drop_n == 0 {
+        return;
+    }
+    let mut by_age: Vec<(i64, String)> = map.iter().map(|(k, (t, _))| (*t, k.clone())).collect();
+    by_age.sort_unstable_by_key(|x| x.0);
+    for (_, k) in by_age.into_iter().take(drop_n) {
+        map.remove(&k);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Prog { pub s: i64, pub e: i64, pub title: String, pub desc: String }
 
@@ -28,6 +50,8 @@ pub struct App {
     pub meta_running: AtomicBool,
     pub meta_progress: Mutex<(usize, usize)>,
     pub memo: Memo,
+    pub prewarm_running: AtomicBool,
+    pub prewarm_pending: AtomicBool,
     pub epg: RwLock<Arc<HashMap<String, Vec<Prog>>>>,
     pub syncing: AtomicBool,
     pub sync_error: Mutex<Option<String>>,
@@ -39,7 +63,8 @@ pub struct App {
     pub events_raw: Mutex<Option<(i64, Arc<Vec<crate::sports::Event>>)>>,
     pub net_idx: Mutex<HashMap<String, Vec<i64>>>,
     pub xinfo: Mutex<HashMap<String, (i64, Arc<Value>)>>,
-    pub tri: RwLock<Option<Arc<Vec<(String, bool, usize, HashSet<[u8; 3]>)>>>>,
+    pub xinfo_inflight: XinfoInflight,
+    pub tri: RwLock<Option<Arc<TrigramIndex>>>,
     pub skips: crate::intro::Skips,
     pub skipdb: crate::skipdb::SkipDb,
     pub remote: crate::remote::Remote,
@@ -106,7 +131,7 @@ impl App {
         let tm = m.as_ref().map(|m| json!({ "backdrop_path": m.bd, "poster_path": m.pp, "overview": m.ov, "vote_average": m.va, "release_date": m.d }));
         let mut c = self.card(it, tm.as_ref());
         let fallback_genres = || -> Vec<String> {
-            it.genre.split(|ch| ch == ',' || ch == '/' || ch == '|')
+            it.genre.split([',', '/', '|'])
                 .map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty())
                 .take(6)
@@ -147,15 +172,52 @@ impl App {
         c
     }
 
-    /// Provider title info (get_vod_info / get_series_info), cached: it's the slowest call we make.
+    /// Provider title info (get_vod_info / get_series_info), cached with single-flight in-flight
+    /// deduplication and partial oldest eviction: it's the slowest call we make.
     pub async fn xc_info(&self, action: &str, param: &str, id: i64, ttl_ms: i64) -> Value {
         let key = format!("{action}:{id}");
         let hit = self.xinfo.lock().unwrap().get(&key).cloned();
-        if let Some((t, v)) = &hit { if now_ms() - t < ttl_ms { return (**v).clone(); } }
-        match self.xc.api(action, format!("&{param}={id}"), 30000).await {
-            Ok(v) => { let v = Arc::new(v); let mut m = self.xinfo.lock().unwrap(); if m.len() > 3000 { m.clear(); } m.insert(key, (now_ms(), v.clone())); (*v).clone() }
-            Err(_) => hit.map(|h| (*h.1).clone()).unwrap_or(Value::Null),
+        if let Some((t, v)) = &hit {
+            if now_ms() - t < ttl_ms {
+                return (**v).clone();
+            }
         }
+        let cell = {
+            let mut m = self.xinfo_inflight.lock().await;
+            m.entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+        let res = cell
+            .get_or_init(|| async {
+                if let Some((t, v)) = self.xinfo.lock().unwrap().get(&key).cloned() {
+                    if now_ms() - t < ttl_ms {
+                        return Some(v);
+                    }
+                }
+                match self.xc.api(action, format!("&{param}={id}"), 30000).await {
+                    Ok(v) => {
+                        let v = Arc::new(v);
+                        let mut m = self.xinfo.lock().unwrap();
+                        m.insert(key.clone(), (now_ms(), v.clone()));
+                        prune_xinfo(&mut m, XINFO_MAX_ENTRIES, XINFO_EVICT_TARGET);
+                        Some(v)
+                    }
+                    Err(_) => None,
+                }
+            })
+            .await
+            .clone();
+        // Race-free cleanup: only remove `key` if it still points to our exact `OnceCell`.
+        {
+            let mut m = self.xinfo_inflight.lock().await;
+            if m.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &cell)) {
+                m.remove(&key);
+            }
+        }
+        res.map(|v| (*v).clone())
+            .or_else(|| hit.map(|h| (*h.1).clone()))
+            .unwrap_or(Value::Null)
     }
     pub async fn account(&self, fresh: bool) -> Result<Account, String> {
         if !fresh { if let Some((t, a)) = self.acct.lock().unwrap().clone() { if now_ms() - t < 60_000 { return Ok(a); } } }
@@ -166,42 +228,166 @@ impl App {
     }
 }
 
+#[derive(Default)]
+struct MemoState {
+    map: HashMap<String, (i64, Arc<Value>)>,
+    refreshing: HashSet<String>,
+    gen: u64,
+    prefix_gens: HashMap<String, u64>,
+}
+
+impl MemoState {
+    fn version(&self, key: &str) -> u64 {
+        let mut v = self.gen;
+        for (p, &g) in &self.prefix_gens {
+            if key.starts_with(p.as_str()) {
+                v = v.wrapping_add(g);
+            }
+        }
+        v
+    }
+}
+
 /// Stale-while-revalidate cache: fresh -> return; stale -> return now + refresh in background; missing -> compute.
+/// Protected by generation counters so `clear()` / `remove_prefix()` cannot be overwritten by stale in-flight refreshes.
 #[derive(Default)]
 pub struct Memo {
-    map: Mutex<HashMap<String, (i64, Arc<Value>)>>,
-    refreshing: Mutex<HashSet<String>>,
+    state: Mutex<MemoState>,
     lock: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 impl Memo {
-    pub fn clear(&self) { self.map.lock().unwrap().clear(); }
-    pub fn expire(&self) { for v in self.map.lock().unwrap().values_mut() { v.0 = 0; } }
-    pub fn remove_prefix(&self, p: &str) { self.map.lock().unwrap().retain(|k, _| !k.starts_with(p)); }
+    pub fn clear(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.gen = st.gen.wrapping_add(1);
+        st.map.clear();
+    }
+    pub fn expire(&self) {
+        let mut st = self.state.lock().unwrap();
+        for v in st.map.values_mut() {
+            v.0 = 0;
+        }
+    }
+    pub fn remove_prefix(&self, p: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.map.retain(|k, _| !k.starts_with(p));
+        let entry = st.prefix_gens.entry(p.to_string()).or_default();
+        *entry = entry.wrapping_add(1);
+    }
+    pub fn get_fresh(&self, key: &str, ttl_ms: i64) -> Option<Arc<Value>> {
+        let st = self.state.lock().unwrap();
+        st.map.get(key).and_then(|(t, v)| (now_ms() - t < ttl_ms).then(|| v.clone()))
+    }
+    #[cfg(test)]
+    fn insert_if_version(&self, key: &str, ver0: u64, v: Arc<Value>) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.version(key) == ver0 {
+            st.map.insert(key.to_string(), (now_ms(), v));
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(test)]
+    fn version_of(&self, key: &str) -> u64 {
+        self.state.lock().unwrap().version(key)
+    }
 }
 
 impl App {
     pub async fn memo<F, Fut>(self: &Arc<Self>, key: &str, ttl_ms: i64, f: F) -> Arc<Value>
     where F: Fn(Arc<App>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Value> + Send + 'static {
-        let hit = self.memo.map.lock().unwrap().get(key).cloned();
-        if let Some((t, v)) = &hit {
-            if now_ms() - t < ttl_ms { return v.clone(); }
-            // stale: serve now, refresh once in the background
-            if self.memo.refreshing.lock().unwrap().insert(key.to_string()) {
+        let (hit, start_bg, ver0) = {
+            let mut st = self.memo.state.lock().unwrap();
+            let hit = st.map.get(key).cloned();
+            if let Some((t, v)) = hit {
+                if now_ms() - t < ttl_ms {
+                    return v;
+                }
+                let ver = st.version(key);
+                let bg = st.refreshing.insert(key.to_string());
+                (Some(v), bg, ver)
+            } else {
+                (None, false, 0)
+            }
+        };
+        if let Some(v) = hit {
+            // stale: serve now, refresh once in the background (guarded by generation counter)
+            if start_bg {
                 let (app, key) = (self.clone(), key.to_string());
                 tokio::spawn(async move {
-                    let v = f(app.clone()).await;
-                    app.memo.map.lock().unwrap().insert(key.clone(), (now_ms(), Arc::new(v)));
-                    app.memo.refreshing.lock().unwrap().remove(&key);
+                    let fresh = f(app.clone()).await;
+                    let mut st = app.memo.state.lock().unwrap();
+                    if st.version(&key) == ver0 {
+                        st.map.insert(key.clone(), (now_ms(), Arc::new(fresh)));
+                    }
+                    st.refreshing.remove(&key);
                 });
             }
-            return v.clone();
+            return v;
         }
         // missing: compute (one at a time per key)
         let l = { let mut m = self.memo.lock.lock().await; m.entry(key.to_string()).or_default().clone() };
         let _g = l.lock().await;
-        if let Some((_, v)) = self.memo.map.lock().unwrap().get(key).cloned() { return v; }
+        let ver0 = {
+            let st = self.memo.state.lock().unwrap();
+            if let Some((_, v)) = st.map.get(key) {
+                return v.clone();
+            }
+            st.version(key)
+        };
         let v = Arc::new(f(self.clone()).await);
-        self.memo.map.lock().unwrap().insert(key.to_string(), (now_ms(), v.clone()));
+        {
+            let mut st = self.memo.state.lock().unwrap();
+            if st.version(key) == ver0 {
+                st.map.insert(key.to_string(), (now_ms(), v.clone()));
+            }
+        }
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memo_clear_and_remove_prefix_reject_stale_inflight_writes() {
+        let memo = Memo::default();
+        let ver_movies = memo.version_of("movies");
+        let ver_sports = memo.version_of("sports");
+
+        // Removing "sports" prefix invalidates in-flight sports write but NOT movies
+        memo.remove_prefix("sports");
+        assert!(!memo.insert_if_version("sports", ver_sports, Arc::new(json!("stale-sports"))));
+        assert!(memo.insert_if_version("movies", ver_movies, Arc::new(json!("fresh-movies"))));
+        assert!(memo.get_fresh("sports", 60_000).is_none());
+        assert_eq!(memo.get_fresh("movies", 60_000).as_deref(), Some(&json!("fresh-movies")));
+
+        // Full clear() invalidates any prior in-flight write
+        let ver_before_clear = memo.version_of("hero");
+        memo.clear();
+        assert!(!memo.insert_if_version("hero", ver_before_clear, Arc::new(json!("stale-hero"))));
+        assert!(memo.get_fresh("hero", 60_000).is_none());
+
+        // New version after clear succeeds
+        let ver_after_clear = memo.version_of("hero");
+        assert!(memo.insert_if_version("hero", ver_after_clear, Arc::new(json!("new-hero"))));
+        assert_eq!(memo.get_fresh("hero", 60_000).as_deref(), Some(&json!("new-hero")));
+    }
+
+    #[test]
+    fn prune_xinfo_evicts_only_oldest_entries_preserving_recent() {
+        let mut map: HashMap<String, (i64, Arc<Value>)> = HashMap::new();
+        for i in 1..=10i64 {
+            map.insert(format!("k:{i}"), (i * 100, Arc::new(json!(i))));
+        }
+        prune_xinfo(&mut map, 8, 6);
+        assert_eq!(map.len(), 6);
+        for old in 1..=4 {
+            assert!(!map.contains_key(&format!("k:{old}")), "old k:{old} should be evicted");
+        }
+        for recent in 5..=10 {
+            assert!(map.contains_key(&format!("k:{recent}")), "recent k:{recent} should stay");
+        }
     }
 }

@@ -41,12 +41,46 @@ pub(crate) fn standup_kw(app: &App) -> HashSet<i64> {
     set
 }
 pub fn hide_cams_enabled(app: &App) -> bool { app.state.read(|st| st["prefs"]["hideCams"].as_bool().unwrap_or(true)) }
-pub fn hidden_item(app: &App, it: &Item) -> bool {
-    if hide_cams_enabled(app) && crate::showcase::is_cam_only(app, it) { return true; }
-    let hide = hide_prefs(app); if hide.is_empty() { return false; }
-    let m = app.meta_of(it).unwrap_or_default();
-    let cat = app.catalog().cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat);
-    hidden_by(&hide, &m.g, &m.l, &cat, &m.kw, &standup_kw(app))
+
+/// Hoisted per-request hiding context so catalog loops never re-lock `state`, `kw_cache`, or clone `Meta`.
+pub struct HideCtx {
+    pub hide_cams: bool,
+    pub hide: Vec<String>,
+    pub standup: HashSet<i64>,
+}
+
+impl HideCtx {
+    pub fn load(app: &App) -> Self {
+        let (hide_cams, hide) = app.state.read(|st| {
+            let hc = st["prefs"]["hideCams"].as_bool().unwrap_or(true);
+            let h: Vec<String> = st["prefs"]["hide"]
+                .as_array()
+                .map(|a| a.iter().map(s).collect())
+                .unwrap_or_default();
+            (hc, h)
+        });
+        let standup = if hide.iter().any(|x| x == "standup") {
+            standup_kw(app)
+        } else {
+            HashSet::new()
+        };
+        Self { hide_cams, hide, standup }
+    }
+
+    #[inline]
+    pub fn is_hidden(&self, app: &App, cat: &Catalog, db: &HashMap<String, Meta>, it: &Item) -> bool {
+        if self.hide_cams && crate::showcase::is_cam_only(app, it) {
+            return true;
+        }
+        if self.hide.is_empty() {
+            return false;
+        }
+        let cname = cat.cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat);
+        match db_meta(db, it) {
+            Some(m) => hidden_by(&self.hide, &m.g, &m.l, &cname, &m.kw, &self.standup),
+            None => hidden_by(&self.hide, &[], "", &cname, &[], &self.standup),
+        }
+    }
 }
 
 pub fn watched_set(app: &App) -> HashSet<String> {
@@ -63,18 +97,54 @@ pub fn watched_set(app: &App) -> HashSet<String> {
 }
 
 pub async fn keyword_ids(app: &Arc<App>, names: &[&str]) -> Vec<i64> {
-    let mut out = vec![];
-    for n in names {
-        let cached = app.kw_cache.lock().unwrap().get(*n).cloned();
-        let id = match cached {
-            Some(v) => v,
-            None => {
-                let r = app.tmdb.get("/search/keyword", [sp("query", n)], 30 * TTL_D).await;
-                let id = r.as_ref().and_then(|r| r["results"].as_array()).and_then(|a| a.iter().find(|k| s(&k["name"]).eq_ignore_ascii_case(n))).and_then(|k| k["id"].as_i64());
-                app.kw_cache.lock().unwrap().insert(n.to_string(), id); id
+    if names.is_empty() {
+        return vec![];
+    }
+    let mut cached_map: HashMap<String, Option<i64>> = HashMap::with_capacity(names.len());
+    let mut missing: Vec<String> = Vec::new();
+    {
+        let g = app.kw_cache.lock().unwrap();
+        let mut seen_missing: HashSet<&str> = HashSet::new();
+        for &n in names {
+            if let Some(&v) = g.get(n) {
+                cached_map.insert(n.to_string(), v);
+            } else if seen_missing.insert(n) {
+                missing.push(n.to_string());
             }
-        };
-        if let Some(i) = id { out.push(i); }
+        }
+    }
+
+    if !missing.is_empty() && app.tmdb.enabled() {
+        // Resolve all uncached TMDB keywords concurrently; `app.tmdb.get` persists responses
+        // into `tmdb-cache.json` for 30 days so restarts pay 0 TMDB HTTP calls.
+        let futs = missing.iter().map(|n| {
+            let app = app.clone();
+            let q = n.clone();
+            async move {
+                let r = app.tmdb.get("/search/keyword", [sp("query", &q)], 30 * TTL_D).await;
+                let id = r
+                    .as_ref()
+                    .and_then(|r| r["results"].as_array())
+                    .and_then(|a| a.iter().find(|k| s(&k["name"]).eq_ignore_ascii_case(&q)))
+                    .and_then(|k| k["id"].as_i64());
+                (q, r.is_some(), id)
+            }
+        });
+        let resolved = futures_util::future::join_all(futs).await;
+        let mut g = app.kw_cache.lock().unwrap();
+        for (q, ok, id) in resolved {
+            if ok {
+                g.insert(q.clone(), id);
+            }
+            cached_map.insert(q, id);
+        }
+    }
+
+    let mut out = Vec::with_capacity(names.len());
+    for &n in names {
+        if let Some(Some(i)) = cached_map.get(n) {
+            out.push(*i);
+        }
     }
     out
 }
@@ -117,7 +187,7 @@ fn contains_ci(hay: &str, needle_lc: &str, whole_word: bool) -> bool {
             let r = i + nl;
             let right_ok = r == hb.len()
                 || !hb[r].is_ascii_alphanumeric()
-                || (hb[r].to_ascii_lowercase() == b's'
+                || (hb[r].eq_ignore_ascii_case(&b's')
                     && (r + 1 == hb.len() || !hb[r + 1].is_ascii_alphanumeric()));
             if left_ok && right_ok { return true; }
         }
@@ -198,64 +268,61 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
     let cat = app.catalog();
     let db = app.meta.read().unwrap();
     let mut list: Vec<(&Item, &Meta)> = vec![];
-    let pools: Vec<&[Item]> = match kind {
-        "tv" => vec![cat.series.as_slice()],
-        "all" => vec![cat.movies.as_slice(), cat.series.as_slice()],
-        _ => vec![cat.movies.as_slice()],
+    let iter: Box<dyn Iterator<Item = &Item> + '_> = match kind {
+        "tv" => Box::new(cat.en_series_items()),
+        "all" => Box::new(cat.en_movie_items().chain(cat.en_series_items())),
+        _ => Box::new(cat.en_movie_items()),
     };
-    for pool in pools {
-        for it in pool.iter().filter(|x| x.tmdb.is_some() && x.en) {
-            if hide_cams && crate::showcase::is_cam_only(app, it) { continue; }
-            let is_tv = it.k == "s";
-            let mt = if is_tv { "tv" } else { "movie" };
-            let tmdb_id = it.tmdb.as_ref().unwrap();
-            let tkey = format!("{mt}:{tmdb_id}");
-            if disliked.contains(&tkey) { continue; }
-            let Some(m) = db.get(&tkey) else { continue };
-            if m.missing { continue; }
-            let yr = if m.year() > 0 { m.year() } else { it.year.unwrap_or(0) };
-            if y1 > 0 && yr < y1 { continue; }
-            if y2 < 9999 && (yr == 0 || yr > y2) { continue; }
-            if !genres.is_empty() {
-                let ok = if gmode == "all" {
-                    genres.iter().all(|&g| genre_matches(&m.g, g))
-                } else {
-                    genres.iter().any(|&g| genre_matches(&m.g, g))
-                };
-                if !ok { continue; }
-            }
-            if let Some(vmin) = vmin_opt { if m.vc < vmin { continue; } }
-            if vmax > 0 && m.vc > vmax { continue; }
-            if rmin > 0.0 {
-                let floor = vmin_opt.unwrap_or(if is_tv || m.g.contains(&99) { 25 } else { 50 });
-                if m.va < rmin || m.vc < floor { continue; }
-            }
-            if rtmax > 0 && (m.rt == 0 || m.rt > rtmax) { continue; }
-            if rtmin > 0 && m.rt < rtmin { continue; }
-            match lang.as_str() {
-                "" => {},
-                "en" => if m.l != "en" { continue },
-                "nonen" => if m.l == "en" { continue },
-                _ => if !langs.contains(&m.l.as_str()) { continue },
-            }
-            if !country.is_empty() && !m.oc.iter().any(|c| c.eq_ignore_ascii_case(&country)) { continue; }
-            if !platform.is_empty() && !cat.item_has_platform(it, &platform) { continue; }
-            if !status.is_empty() {
-                match status.as_str() {
-                    "ended" => if !is_tv || !m.st.eq_ignore_ascii_case("Ended") { continue; },
-                    "returning" => if !is_tv || !m.st.eq_ignore_ascii_case("Returning Series") { continue; },
-                    "miniseries" => if !is_tv || m.ns != 1 || !m.st.eq_ignore_ascii_case("Ended") { continue; },
-                    _ => {}
-                }
-            }
-            let has_uhd = (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd);
-            if uhd_only && !has_uhd { continue; }
-            if !kws.is_empty() && !kws.iter().any(|k| m.kw.contains(k)) { continue; }
-            if let Some(seen) = &seen { if seen.contains(&tkey) { continue; } }
-            if !hide.is_empty() && hidden_by(&hide, &m.g, &m.l, &cat.cat_name(if is_tv { "series" } else { "movie" }, &it.cat), &m.kw, &su) { continue; }
-            if !terms.is_empty() && !item_matches_text(&cat, it, Some(m), &terms, false) { continue; }
-            list.push((it, m));
+    for it in iter {
+        if it.tmdb.is_none() { continue; }
+        if hide_cams && crate::showcase::is_cam_only(app, it) { continue; }
+        let is_tv = it.k == "s";
+        let mt = if is_tv { "tv" } else { "movie" };
+        let tmdb_id = it.tmdb.as_ref().unwrap();
+        let tkey = format!("{mt}:{tmdb_id}");
+        if disliked.contains(&tkey) { continue; }
+        let Some(m) = db.get(&tkey) else { continue };
+        if m.missing { continue; }
+        let yr = if m.year() > 0 { m.year() } else { it.year.unwrap_or(0) };
+        if y1 > 0 && yr < y1 { continue; }
+        if y2 < 9999 && (yr == 0 || yr > y2) { continue; }
+        if !genres.is_empty() {
+            let ok = if gmode == "all" {
+                genres.iter().all(|&g| genre_matches(&m.g, g))
+            } else {
+                genres.iter().any(|&g| genre_matches(&m.g, g))
+            };
+            if !ok { continue; }
         }
+        if let Some(vmin) = vmin_opt { if m.vc < vmin { continue; } }
+        if vmax > 0 && m.vc > vmax { continue; }
+        if rmin > 0.0 {
+            let floor = vmin_opt.unwrap_or(if is_tv || m.g.contains(&99) { 25 } else { 50 });
+            if m.va < rmin || m.vc < floor { continue; }
+        }
+        if rtmax > 0 && (m.rt == 0 || m.rt > rtmax) { continue; }
+        if rtmin > 0 && m.rt < rtmin { continue; }
+        match lang.as_str() {
+            "" => {},
+            "en" => if m.l != "en" { continue },
+            "nonen" => if m.l == "en" { continue },
+            _ => if !langs.contains(&m.l.as_str()) { continue },
+        }
+        if !country.is_empty() && !m.oc.iter().any(|c| c.eq_ignore_ascii_case(&country)) { continue; }
+        if !platform.is_empty() && !cat.item_has_platform(it, &platform) { continue; }
+        match status.as_str() {
+            "ended" if !is_tv || !m.st.eq_ignore_ascii_case("Ended") => continue,
+            "returning" if !is_tv || !m.st.eq_ignore_ascii_case("Returning Series") => continue,
+            "miniseries" if !is_tv || m.ns != 1 || !m.st.eq_ignore_ascii_case("Ended") => continue,
+            _ => {}
+        }
+        let has_uhd = (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd);
+        if uhd_only && !has_uhd { continue; }
+        if !kws.is_empty() && !kws.iter().any(|k| m.kw.contains(k)) { continue; }
+        if let Some(seen) = &seen { if seen.contains(&tkey) { continue; } }
+        if !hide.is_empty() && hidden_by(&hide, &m.g, &m.l, &cat.cat_name(if is_tv { "series" } else { "movie" }, &it.cat), &m.kw, &su) { continue; }
+        if !terms.is_empty() && !item_matches_text(&cat, it, Some(m), &terms, false) { continue; }
+        list.push((it, m));
     }
 
     // Dynamic facets across all matched items (before pagination)
@@ -300,8 +367,8 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
             let rb = if b.1.rt > 0 { b.1.rt } else { i64::MAX };
             ra.cmp(&rb)
         }),
-        "runtime_desc" => list.sort_by(|a, b| b.1.rt.cmp(&a.1.rt)),
-        "added" => list.sort_by(|a, b| b.0.added.cmp(&a.0.added)),
+        "runtime_desc" => list.sort_by_key(|b| std::cmp::Reverse(b.1.rt)),
+        "added" => list.sort_by_key(|b| std::cmp::Reverse(b.0.added)),
         "az" => list.sort_by(|a, b| cmp_ci(&a.0.title, &b.0.title)),
         _ => list.sort_by(|a, b| b.1.p.total_cmp(&a.1.p)),
     }
@@ -326,59 +393,211 @@ const MOODS: &[Mood] = &[
     Mood { id: "epic", title: "Big & Epic", kws: &["epic", "space opera", "sword and sorcery", "kaiju", "dystopia", "post-apocalyptic future"], genres: &[] },
 ];
 
-fn seeded_shuffle<T>(v: &mut Vec<T>, mut seed: u64) {
+fn seeded_shuffle<T>(v: &mut [T], mut seed: u64) {
     for i in (1..v.len()).rev() { seed = (seed * 9301 + 49297) % 233280; let j = ((seed as f64 / 233280.0) * (i + 1) as f64) as usize; v.swap(i, j); }
 }
+
+struct RankPool<'cat, 'db> {
+    items: Vec<(&'cat Item, &'db Meta)>,
+}
+
+impl<'cat, 'db> RankPool<'cat, 'db> {
+    fn build(
+        app: &App,
+        cat: &'cat Catalog,
+        db: &'db HashMap<String, Meta>,
+        tv: bool,
+        seen: &HashSet<String>,
+        disliked: &HashSet<String>,
+        hide_ctx: &HideCtx,
+    ) -> Self {
+        let mt = if tv { "tv" } else { "movie" };
+        let iter: Box<dyn Iterator<Item = &'cat Item> + 'cat> = if tv {
+            Box::new(cat.en_series_items())
+        } else {
+            Box::new(cat.en_movie_items())
+        };
+        let mut items = Vec::new();
+        for it in iter {
+            let Some(t) = it.tmdb.as_deref() else { continue };
+            if hide_ctx.hide_cams && crate::showcase::is_cam_only(app, it) { continue; }
+            let tkey = format!("{mt}:{t}");
+            if disliked.contains(&tkey) || seen.contains(&tkey) { continue; }
+            let Some(m) = db.get(&tkey) else { continue };
+            if m.missing { continue; }
+            if !hide_ctx.hide.is_empty()
+                && hidden_by(
+                    &hide_ctx.hide,
+                    &m.g,
+                    &m.l,
+                    &cat.cat_name(if tv { "series" } else { "movie" }, &it.cat),
+                    &m.kw,
+                    &hide_ctx.standup,
+                )
+            {
+                continue;
+            }
+            items.push((it, m));
+        }
+        Self { items }
+    }
+
+    fn pick(&self, filter: impl Fn(&Meta) -> bool, score: impl Fn(&Meta) -> f64, n: usize, rotate: bool) -> Vec<&'cat Item> {
+        let mut list: Vec<(&'cat Item, f64)> = self
+            .items
+            .iter()
+            .filter(|(_, m)| filter(m))
+            .map(|&(it, m)| (it, score(m)))
+            .collect();
+        list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if rotate {
+            list.truncate(n * 3);
+            seeded_shuffle(&mut list, (now_ms() / 86_400_000) as u64);
+        }
+        list.into_iter().take(n).map(|x| x.0).collect()
+    }
+}
+
 fn rank(app: &App, tv: bool, filter: impl Fn(&Meta) -> bool, score: impl Fn(&Meta) -> f64, n: usize, rotate: bool) -> Vec<Value> {
-    let mt = if tv { "tv" } else { "movie" };
-    let cat = app.catalog(); let seen = watched_set(app); let hide = hide_prefs(app); let su = standup_kw(app);
-    let hide_cams = hide_cams_enabled(app);
+    let cat = app.catalog();
+    let seen = watched_set(app);
+    let hide_ctx = HideCtx::load(app);
     let disliked = crate::rec::hidden_ratings(app);
-    let db = app.meta.read().unwrap();
-    let pool = if tv { &cat.series } else { &cat.movies };
-    let mut list: Vec<(&Item, f64)> = pool.iter().filter(|x| x.en && x.tmdb.is_some()).filter_map(|it| {
-        if hide_cams && crate::showcase::is_cam_only(app, it) { return None; }
-        let t = it.tmdb.as_ref().unwrap();
-        let tkey = format!("{mt}:{t}");
-        if disliked.contains(&tkey) || seen.contains(&tkey) { return None; }
-        let m = db.get(&tkey)?;
-        if m.missing || !filter(m) { return None; }
-        if !hide.is_empty() && hidden_by(&hide, &m.g, &m.l, &cat.cat_name(if tv { "series" } else { "movie" }, &it.cat), &m.kw, &su) { return None; }
-        Some((it, score(m)))
-    }).collect();
-    list.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if rotate { list.truncate(n * 3); seeded_shuffle(&mut list, (now_ms() / 86_400_000) as u64); }
-    let items: Vec<&Item> = list.into_iter().take(n).map(|x| x.0).collect();
-    drop(db);
+    let items: Vec<&Item> = {
+        let db = app.meta.read().unwrap();
+        let pool = RankPool::build(app, &cat, &db, tv, &seen, &disliked, &hide_ctx);
+        pool.pick(filter, score, n, rotate)
+    };
     items.into_iter().map(|it| app.card_meta(it)).collect()
 }
 
+const OSCAR_BP_KWS: &[&str] = &[
+    "oscar (best picture)",
+    "best picture winner",
+    "academy award for best picture",
+];
+
 pub async fn curated(app: Arc<App>, tv: bool) -> Value {
-    let y = year(); let mut rows = vec![]; let mt = if tv { "tv" } else { "movie" };
-    rows.push(json!({ "id": format!("{mt}-gems"), "title": "Hidden Gems", "sub": "Highly rated, under the radar", "items": rank(&app, tv, |m| m.va >= 7.2 && m.vc >= 150 && m.vc <= 2500, |m| m.bayes(), 40, true) }));
-    let min_votes = if tv { 300 } else { 800 };
-    rows.push(json!({ "id": format!("{mt}-critics"), "title": "Critics' Picks", "sub": format!("Best reviewed since {}", y - 5), "items": rank(&app, tv, |m| m.year() >= y - 5 && m.vc >= min_votes, |m| m.bayes(), 40, false) }));
-    if !tv { rows.push(json!({ "id": "short", "title": "Short on Time", "sub": "Great films under 100 minutes", "items": rank(&app, tv, |m| m.rt >= 70 && m.rt <= 100 && m.bayes() >= 6.7, |m| m.bayes() + (m.p + 1.0).log10(), 40, true) })); }
-    else { rows.push(json!({ "id": "binge", "title": "Bingeable Miniseries", "sub": "One season, done", "items": rank(&app, tv, |m| m.ns == 1 && m.st == "Ended" && m.bayes() >= 7.0, |m| m.bayes() + (m.p + 1.0).log10(), 40, true) })); }
+    // Parallelize ALL TMDB MOODS (+ Best Picture) keyword lookups in one single batch!
+    let mut all_kw_names: Vec<&str> = Vec::with_capacity(48);
     for mood in MOODS {
-        let ids = keyword_ids(&app, mood.kws).await;
-        let gs = mood.genres;
-        let items = rank(&app, tv, |m| m.kw.iter().any(|k| ids.contains(k)) && (gs.is_empty() || m.g.iter().any(|g| gs.contains(g))) && m.bayes() >= 6.6,
-            |m| m.bayes() * 1.4 + (m.p + 1.0).log10() + m.kw.iter().filter(|k| ids.contains(k)).count() as f64 * 0.4, 40, true);
-        rows.push(json!({ "id": format!("{mt}-mood-{}", mood.id), "title": mood.title, "items": items }));
+        all_kw_names.extend_from_slice(mood.kws);
     }
     if !tv {
-        let bp = keyword_ids(&app, &["oscar (best picture)", "best picture winner", "academy award for best picture"]).await;
-        if !bp.is_empty() { rows.push(json!({ "id": "oscars", "title": "Best Picture Winners", "items": rank(&app, tv, |m| m.kw.iter().any(|k| bp.contains(k)), |m| m.year() as f64, 40, false) })); }
+        all_kw_names.extend_from_slice(OSCAR_BP_KWS);
     }
-    Value::Array(rows.into_iter().filter(|r| r["items"].as_array().map_or(0, |a| a.len()) >= 6).collect())
+    let _ = keyword_ids(&app, &all_kw_names).await;
+
+    // Collect resolved keyword IDs per mood from the warm cache before entering spawn_blocking.
+    let (mood_ids, bp_ids): (Vec<Vec<i64>>, Vec<i64>) = {
+        let g = app.kw_cache.lock().unwrap();
+        let m_ids = MOODS
+            .iter()
+            .map(|mood| mood.kws.iter().filter_map(|k| g.get(*k).copied().flatten()).collect())
+            .collect();
+        let bp = if !tv {
+            OSCAR_BP_KWS.iter().filter_map(|k| g.get(*k).copied().flatten()).collect()
+        } else {
+            vec![]
+        };
+        (m_ids, bp)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let y = year();
+        let mt = if tv { "tv" } else { "movie" };
+        let cat = app.catalog();
+        let seen = watched_set(&app);
+        let hide_ctx = HideCtx::load(&app);
+        let disliked = crate::rec::hidden_ratings(&app);
+        let taste = crate::rec::taste_vector(&app);
+        let t_boost = |m: &Meta| -> f64 {
+            taste.as_ref().map_or(0.0, |t| t.affinity_bonus(tv, m, y))
+        };
+
+        // Hoist `meta.read()` and filtered EN candidate pool ONCE across all 9-10 curated rows!
+        let row_specs: Vec<(String, String, Option<String>, Vec<&Item>)> = {
+            let db = app.meta.read().unwrap();
+            let pool = RankPool::build(&app, &cat, &db, tv, &seen, &disliked, &hide_ctx);
+            let mut specs: Vec<(String, String, Option<String>, Vec<&Item>)> = Vec::with_capacity(10);
+
+            specs.push((
+                format!("{mt}-gems"),
+                "Hidden Gems".into(),
+                Some("Highly rated, under the radar".into()),
+                pool.pick(|m| m.va >= 7.2 && (150..=2500).contains(&m.vc), |m| m.bayes() + t_boost(m) * 0.55, 40, true),
+            ));
+            let min_votes = if tv { 300 } else { 800 };
+            specs.push((
+                format!("{mt}-critics"),
+                "Critics' Picks".into(),
+                Some(format!("Best reviewed since {}", y - 5)),
+                pool.pick(|m| m.year() >= y - 5 && m.vc >= min_votes, |m| m.bayes() + t_boost(m) * 0.35, 40, false),
+            ));
+            if !tv {
+                specs.push((
+                    "short".into(),
+                    "Short on Time".into(),
+                    Some("Great films under 100 minutes".into()),
+                    pool.pick(|m| (70..=100).contains(&m.rt) && m.bayes() >= 6.7, |m| m.bayes() + (m.p + 1.0).log10() + t_boost(m) * 0.65, 40, true),
+                ));
+            } else {
+                specs.push((
+                    "binge".into(),
+                    "Bingeable Miniseries".into(),
+                    Some("One season, done".into()),
+                    pool.pick(|m| m.ns == 1 && m.st == "Ended" && m.bayes() >= 7.0, |m| m.bayes() + (m.p + 1.0).log10() + t_boost(m) * 0.65, 40, true),
+                ));
+            }
+            for (mood, ids) in MOODS.iter().zip(mood_ids.iter()) {
+                if ids.is_empty() {
+                    continue;
+                }
+                let gs = mood.genres;
+                let items = pool.pick(
+                    |m| m.kw.iter().any(|k| ids.contains(k)) && (gs.is_empty() || m.g.iter().any(|g| gs.contains(g))) && m.bayes() >= 6.6,
+                    |m| {
+                        m.bayes() * 1.4
+                            + (m.p + 1.0).log10()
+                            + m.kw.iter().filter(|k| ids.contains(k)).count() as f64 * 0.4
+                            + t_boost(m)
+                    },
+                    40,
+                    true,
+                );
+                specs.push((format!("{mt}-mood-{}", mood.id), mood.title.into(), None, items));
+            }
+            if !tv && !bp_ids.is_empty() {
+                let items = pool.pick(|m| m.kw.iter().any(|k| bp_ids.contains(k)), |m| m.year() as f64, 40, false);
+                specs.push(("oscars".into(), "Best Picture Winners".into(), None, items));
+            }
+            specs
+        };
+
+        let mut rows: Vec<Value> = Vec::with_capacity(row_specs.len());
+        for (id, title, sub, items) in row_specs {
+            if items.len() < 6 {
+                continue;
+            }
+            let cards: Vec<Value> = items.into_iter().map(|it| app.card_meta(it)).collect();
+            let mut r = json!({ "id": id, "title": title, "items": cards });
+            if let Some(sub) = sub {
+                r["sub"] = json!(sub);
+            }
+            rows.push(r);
+        }
+        Value::Array(rows)
+    })
+    .await
+    .unwrap_or_else(|_| json!([]))
 }
 
 pub fn franchises(app: &App) -> Vec<Value> {
     let cat = app.catalog(); let db = app.meta.read().unwrap();
     let mut groups: HashMap<i64, (crate::meta::Col, usize, f64)> = HashMap::new();
-    for it in cat.movies.iter().filter(|x| x.en && x.tmdb.is_some()) {
-        let Some(m) = db.get(&format!("movie:{}", it.tmdb.as_ref().unwrap())) else { continue };
+    for it in cat.en_movie_items() {
+        let Some(tmdb) = it.tmdb.as_deref() else { continue };
+        let Some(m) = db.get(&format!("movie:{tmdb}")) else { continue };
         let Some(col) = &m.col else { continue };
         let g = groups.entry(col.id).or_insert((col.clone(), 0, 0.0)); g.1 += 1; g.2 += m.p;
     }
@@ -412,13 +631,13 @@ fn fuzzy_items<'a>(app: &App, cat: &'a Catalog, q: &str, limit: usize) -> Vec<&'
     let idx = { app.tri.read().unwrap().clone() };
     let idx = match idx { Some(i) => i, None => {
         let mut v = vec![];
-        for (ix, it) in cat.movies.iter().enumerate() { if it.en && it.tmdb.is_some() { v.push((it.title.clone(), false, ix, trigrams(&norm(&it.title)))); } }
-        for (ix, it) in cat.series.iter().enumerate() { if it.en && it.tmdb.is_some() { v.push((it.title.clone(), true, ix, trigrams(&norm(&it.title)))); } }
+        for (ix, it) in cat.en_movie_entries() { if it.tmdb.is_some() { v.push((false, ix, trigrams(&norm(&it.title)))); } }
+        for (ix, it) in cat.en_series_entries() { if it.tmdb.is_some() { v.push((true, ix, trigrams(&norm(&it.title)))); } }
         let a = Arc::new(v); *app.tri.write().unwrap() = Some(a.clone()); a
     } };
     let qg = trigrams(&norm(q)); if qg.len() < 3 { return vec![]; }
     let db = app.meta.read().unwrap();
-    let mut out: Vec<(f64, bool, usize)> = idx.iter().filter_map(|(_, tv, ix, g)| {
+    let mut out: Vec<(f64, bool, usize)> = idx.iter().filter_map(|(tv, ix, g)| {
         let inter = qg.iter().filter(|x| g.contains(*x)).count() as f64;
         let cover = inter / qg.len() as f64; let dice = 2.0 * inter / (qg.len() + g.len()) as f64;
         if cover < 0.55 { return None; }
@@ -429,11 +648,6 @@ fn fuzzy_items<'a>(app: &App, cat: &'a Catalog, q: &str, limit: usize) -> Vec<&'
     drop(db);
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.into_iter().take(limit).map(|(_, tv, ix)| if tv { &cat.series[ix] } else { &cat.movies[ix] }).collect()
-}
-
-pub fn fuzzy(app: &App, q: &str, limit: usize) -> Vec<Value> {
-    let cat = app.catalog();
-    fuzzy_items(app, &cat, q, limit).into_iter().map(|it| app.card_meta(it)).collect()
 }
 
 pub async fn people(app: &Arc<App>, q: &str) -> Vec<Value> {
@@ -534,7 +748,7 @@ fn exact_title_cards(app: &App, cat: &Catalog, q0: &str) -> Vec<Value> {
     if qn.is_empty() { return vec![]; }
     let mut hits: Vec<(&Item, f64)> = vec![];
     let db = app.meta.read().unwrap();
-    for it in cat.movies.iter().chain(cat.series.iter()).filter(|x| x.en) {
+    for it in cat.en_movie_items().chain(cat.en_series_items()) {
         let tn = norm(&it.title);
         let exact = tn == qn || (qn.contains(' ') && tn.starts_with(&format!("{qn} ")));
         if !exact { continue; }
@@ -718,7 +932,7 @@ pub async fn smart(app: &Arc<App>, q0: &str) -> Option<Value> {
     if let Some(c) = crate::re!(r"\b(?:like|similar to)\s+(.+)$").captures(&q) {
         let name = crate::re!(r"\b(but|and|with)\b.*$").replace(&c[1], "").trim().to_string();
         let cat = app.catalog(); let (mv, sr, _) = cat.search(&name, false, 3);
-        let src = if sr.first().is_some() && (mv.first().is_none() || kind == Some("tv")) { sr.first().copied() } else { mv.first().copied() };
+        let src = if !sr.is_empty() && (mv.is_empty() || kind == Some("tv")) { sr.first().copied() } else { mv.first().copied() };
         if let Some(src) = src.filter(|x| x.tmdb.is_some()) {
             let mt = if src.k == "s" { "tv" } else { "movie" }; let t = src.tmdb.clone().unwrap();
             let (a, b) = tokio::join!(app.tmdb.get(format!("/{mt}/{t}/recommendations"), crate::tmdb::NO, TTL_D), app.tmdb.get(format!("/{mt}/{t}/similar"), crate::tmdb::NO, TTL_D));
@@ -726,7 +940,7 @@ pub async fn smart(app: &Arc<App>, q0: &str) -> Option<Value> {
             all.extend(b.as_ref().and_then(|x| x["results"].as_array()).cloned().unwrap_or_default());
             let mut items = match_results(app, &all, Some(mt), 40);
             let want: HashSet<i64> = (if mt == "tv" { &gt } else { &gm }).iter().copied().collect();
-            if !want.is_empty() { items.retain(|x| app.meta_get(mt, &s(&x["tmdb"])).map_or(false, |m| m.g.iter().any(|g| want.contains(g)))); }
+            if !want.is_empty() { items.retain(|x| app.meta_get(mt, &s(&x["tmdb"])).is_some_and(|m| m.g.iter().any(|g| want.contains(g)))); }
             let extra = if labels.is_empty() { String::new() } else { format!(" · {}", labels.join(" · ")) };
             return Some(json!({ "label": format!("Like {}{extra}", src.title), "items": items, "chips": chips }));
         }
@@ -775,51 +989,49 @@ pub async fn smart(app: &Arc<App>, q0: &str) -> Option<Value> {
         let langs: Vec<&str> = if lang_req == "nordic" { vec!["sv", "da", "no", "nb", "fi", "is"] } else { vec![lang_req.as_str()] };
         let hide_cams = hide_cams_enabled(app);
         let disliked = crate::rec::hidden_ratings(app);
+        let db = app.meta.read().unwrap();
         let mut scored: Vec<(&Item, f64)> = vec![];
-        for it in cat.movies.iter().filter(|_| want_mv).chain(cat.series.iter().filter(|_| want_tv)) {
+        for it in cat.en_movie_items().filter(|_| want_mv).chain(cat.en_series_items().filter(|_| want_tv)) {
             if hide_cams && crate::showcase::is_cam_only(app, it) { continue; }
+            let mt = if it.k == "s" { "tv" } else { "movie" };
+            let m = it.tmdb.as_ref().and_then(|t| {
+                let tkey = format!("{mt}:{t}");
+                if disliked.contains(&tkey) { return None; }
+                db.get(&tkey).filter(|m| !m.missing)
+            });
             if let Some(t) = &it.tmdb {
-                let mt = if it.k == "s" { "tv" } else { "movie" };
                 if disliked.contains(&format!("{mt}:{t}")) { continue; }
             }
-            if !crate::docs::is_doc_item(app, it) { continue; }
-            if !crate::docs::doc_topics(app, it).contains(&topic) { continue; }
+            if !crate::docs::is_doc_item_with(&cat, &db, it) { continue; }
+            if !crate::docs::doc_topics_with(&cat, it, m).contains(&topic) { continue; }
             if uhd_req && !((!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd)) { continue; }
             if !plat_req.is_empty() && !cat.item_has_platform(it, &plat_req) { continue; }
-            let m = app.meta_of(it);
-            let yr = m.as_ref().map(|m| m.year()).filter(|&y| y > 0).or(it.year).unwrap_or(0);
+            let yr = m.map(|m| m.year()).filter(|&y| y > 0).or(it.year).unwrap_or(0);
             if y1 > 0 && yr < y1 { continue; }
             if y2 < 9999 && (yr == 0 || yr > y2) { continue; }
-            if rmin > 0.0 && m.as_ref().map_or(it.rating < rmin, |m| m.va < rmin || m.vc < 25) { continue; }
-            if rtmax > 0 && it.k == "m" && m.as_ref().map_or(true, |m| m.rt == 0 || m.rt > rtmax) { continue; }
+            if rmin > 0.0 && m.map_or(it.rating < rmin, |m| m.va < rmin || m.vc < 25) { continue; }
+            if rtmax > 0 && it.k == "m" && m.is_none_or(|m| m.rt == 0 || m.rt > rtmax) { continue; }
             if !lang_req.is_empty() {
-                let ml = m.as_ref().map(|m| m.l.as_str()).unwrap_or("");
+                let ml = m.map(|m| m.l.as_str()).unwrap_or("");
                 match lang_req.as_str() {
                     "en" => if ml != "en" { continue; },
                     "nonen" => if ml == "en" { continue; },
                     _ => if !langs.contains(&ml) { continue; },
                 }
             }
-            if !country_req.is_empty() && !m.as_ref().map_or(false, |m| m.oc.iter().any(|c| c.eq_ignore_ascii_case(&country_req))) { continue; }
-            if status_req == "miniseries" && !(it.k == "s" && m.as_ref().map_or(false, |m| m.ns == 1 && m.st.eq_ignore_ascii_case("Ended"))) { continue; }
-            let mut sc = m.as_ref().map(|m| m.bayes() + (m.p.max(0.0) + 1.0).log10() * 0.4).unwrap_or(it.rating);
+            if !country_req.is_empty() && !m.is_some_and(|m| m.oc.iter().any(|c| c.eq_ignore_ascii_case(&country_req))) { continue; }
+            if status_req == "miniseries" && !(it.k == "s" && m.is_some_and(|m| m.ns == 1 && m.st.eq_ignore_ascii_case("Ended"))) { continue; }
+            let mut sc = m.map(|m| m.bayes() + (m.p.max(0.0) + 1.0).log10() * 0.4).unwrap_or(it.rating);
             if space_hint {
-                let ov = m.as_ref().map(|m| m.ov.as_str()).unwrap_or(it.plot.as_str());
+                let ov = m.map(|m| m.ov.as_str()).unwrap_or(it.plot.as_str());
                 let sp_re = crate::re!(r"(?i)\b(space|cosmos|universe|nasa|planet|astronaut|mars|moon|galaxy|star|apollo|rocket|orbit|solar)\b");
                 if sp_re.is_match(&it.title) || sp_re.is_match(ov) { sc += 3.0; }
             }
             scored.push((it, sc));
         }
+        drop(db);
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored.into_iter().take(40).map(|(it, _)| {
-            let mut c = app.card_meta(it);
-            c["isDoc"] = json!(true);
-            let slugs = crate::docs::doc_topics(app, it);
-            let dt = crate::docs::doc_topic_labels(app, it);
-            if !dt.is_empty() { c["docTopics"] = json!(dt); }
-            if !slugs.is_empty() { c["docTopicSlugs"] = json!(slugs); }
-            c
-        }).collect()
+        scored.into_iter().take(40).map(|(it, _)| crate::docs::doc_card(app, it, None)).collect()
     } else if let Some(k) = kind {
         let mut p = f.clone();
         p.insert("kind".into(), k.into());
@@ -973,7 +1185,7 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
         let mut fuzzy = !mv_items.is_empty() || !sr_items.is_empty();
         if fuzzy && !terms.is_empty() {
             // Only mark `fuzzy = true` if the top hit wasn't a plain folded substring match
-            let top_exact = mv_items.first().or(sr_items.first()).map_or(false, |it| {
+            let top_exact = mv_items.first().or(sr_items.first()).is_some_and(|it| {
                 let tn = norm(&it.title);
                 terms.iter().all(|w| tn.contains(w.as_str()))
             });
@@ -1005,7 +1217,12 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
             let mut doc_extra: Vec<&Item> = vec![];
             {
                 let db = app.meta.read().unwrap();
-                for it in cat.movies.iter().chain(cat.series.iter()).filter(|it| all || it.en) {
+                let iter: Box<dyn Iterator<Item = &Item> + '_> = if all {
+                    Box::new(cat.movies.iter().chain(cat.series.iter()))
+                } else {
+                    Box::new(cat.en_movie_items().chain(cat.en_series_items()))
+                };
+                for it in iter {
                     if title_keys.contains(&(it.k, it.id)) { continue; }
                     let mt = if it.k == "s" { "tv" } else { "movie" };
                     let m = it.tmdb.as_ref().and_then(|t| db.get(&format!("{mt}:{t}"))).filter(|m| !m.missing);
@@ -1021,7 +1238,7 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
                         }).unwrap_or(0.0);
                         let sc = m.map(|m| m.bayes() * 1.3 + (m.p.max(0.0) + 1.0).log10() * 0.9).unwrap_or(it.rating) + phrase_bonus + credit_bonus;
                         topic_cands.push((it, sc));
-                    } else if m.map_or(false, |m| m.g.contains(&99)) || doc_hint_cats.contains(&(it.k, it.cat.as_str())) {
+                    } else if m.is_some_and(|m| m.g.contains(&99)) || doc_hint_cats.contains(&(it.k, it.cat.as_str())) {
                         doc_extra.push(it);
                     }
                 }
@@ -1092,15 +1309,7 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
 
         let movies: Vec<Value> = mv_items.into_iter().map(|x| app.card_meta(x)).collect();
         let series: Vec<Value> = sr_items.into_iter().map(|x| app.card_meta(x)).collect();
-        let docs: Vec<Value> = docs_items.into_iter().map(|it| {
-            let mut c = app.card_meta(it);
-            c["isDoc"] = json!(true);
-            let slugs = crate::docs::doc_topics(&app, it);
-            let dt = crate::docs::doc_topic_labels(&app, it);
-            if !dt.is_empty() { c["docTopics"] = json!(dt); }
-            if !slugs.is_empty() { c["docTopicSlugs"] = json!(slugs); }
-            c
-        }).collect();
+        let docs: Vec<Value> = docs_items.into_iter().map(|it| crate::docs::doc_card(&app, it, None)).collect();
         let anime: Vec<Value> = anime_items.into_iter().map(|(it, dub, dc)| {
             let mut c = app.card_meta(it);
             c["isAnime"] = json!(true);
@@ -1139,7 +1348,7 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
                     } else {
                         continue;
                     };
-                    let better = best_hit.as_ref().map_or(true, |(bp, bt, _)| prio > *bp || (prio == *bp && rank_t > *bt));
+                    let better = best_hit.as_ref().is_none_or(|(bp, bt, _)| prio > *bp || (prio == *bp && rank_t > *bt));
                     if better {
                         best_hit = Some((prio, rank_t, json!({ "title": p.title, "s": p.s, "e": p.e, "status": status })));
                     }
@@ -1292,7 +1501,7 @@ pub fn peek(app: &App, k: &str, id: i64) -> Value {
     let mut c = app.card_meta(it); let m = app.meta_of(it);
     c["overview"] = json!(m.as_ref().map(|m| m.ov.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| it.plot.clone()));
     c["seasons"] = json!(m.as_ref().map(|m| m.ns).unwrap_or(0));
-    c["watched"] = json!(it.tmdb.as_ref().map_or(false, |t| watched_set(app).contains(&format!("{}:{t}", if k == "s" { "tv" } else { "movie" }))));
+    c["watched"] = json!(it.tmdb.as_ref().is_some_and(|t| watched_set(app).contains(&format!("{}:{t}", if k == "s" { "tv" } else { "movie" }))));
     c
 }
 
@@ -1415,41 +1624,45 @@ pub async fn concierge(app: Arc<App>, b: Value) -> Value {
     if mood == "horror" { hide.retain(|h| h != "horror"); }
     let su = standup_kw(&app);
 
-    let pool: Vec<(&Item, bool, &'static str)> = match kind {
-        "movie" => cat.movies.iter().filter(|it| it.en && !it.sport).map(|it| (it, false, "")).collect(),
-        "tv" => cat.series.iter().filter(|it| it.en && !it.sport).map(|it| (it, false, "")).collect(),
-        "docs" => cat.movies.iter().chain(cat.series.iter()).filter(|it| crate::docs::is_doc_item(&app, it)).map(|it| (it, false, "")).collect(),
-        "anime" => {
-            let mut v = vec![];
-            for it in cat.series.iter().filter(|it| crate::anime::is_anime_item(&app, it)) {
-                let (dub, _, _) = crate::anime::series_dub_summary(&app, it.id);
-                if dub != "no" { v.push((it, true, dub)); }
-            }
-            for it in cat.movies.iter().filter(|it| crate::anime::is_anime_item(&app, it)) {
-                let dub = crate::anime::movie_dub_status(&app, it);
-                if dub != "no" { v.push((it, true, dub)); }
-            }
-            v
-        }
-        _ => cat.movies.iter().chain(cat.series.iter()).filter(|it| it.en && !it.sport).map(|it| (it, false, "")).collect(),
-    };
-
-    struct Cand<'a> {
-        it: &'a Item,
-        score: f64,
-        col_id: Option<i64>,
-        is_anime: bool,
-        dub: &'static str,
-    }
+    let taste = crate::rec::taste_vector(&app);
+    let cy = year();
 
     let (total_matches, chosen): (usize, Vec<(&Item, bool, &'static str)>) = {
+        let db = app.meta.read().unwrap();
+        let pool: Vec<(&Item, bool, &'static str)> = match kind {
+            "movie" => cat.en_movie_items().filter(|it| !it.sport).map(|it| (it, false, "")).collect(),
+            "tv" => cat.en_series_items().filter(|it| !it.sport).map(|it| (it, false, "")).collect(),
+            "docs" => cat.en_movie_items().chain(cat.en_series_items()).filter(|it| !it.sport && crate::docs::is_doc_item_with(&cat, &db, it)).map(|it| (it, false, "")).collect(),
+            "anime" => {
+                let mut v = vec![];
+                for it in cat.en_series_items().filter(|it| crate::anime::is_anime_item_with(&cat, &db, it)) {
+                    let (dub, _, _) = crate::anime::series_dub_summary(&app, it.id);
+                    if dub != "no" { v.push((it, true, dub)); }
+                }
+                for it in cat.en_movie_items().filter(|it| crate::anime::is_anime_item_with(&cat, &db, it)) {
+                    let dub = crate::anime::movie_dub_status(&app, it);
+                    if dub != "no" { v.push((it, true, dub)); }
+                }
+                v
+            }
+            _ => cat.en_movie_items().chain(cat.en_series_items()).filter(|it| !it.sport).map(|it| (it, false, "")).collect(),
+        };
+
+        struct Cand<'a> {
+            it: &'a Item,
+            score: f64,
+            col_id: Option<i64>,
+            is_anime: bool,
+            dub: &'static str,
+        }
+
         let mut rng = rand::thread_rng();
         let mut total = 0usize;
         let mut cands: Vec<Cand<'_>> = vec![];
 
         for (it, is_an, dub) in pool {
             if hide_cams && crate::showcase::is_cam_only(&app, it) { continue; }
-            let Some(m) = app.meta_of(it) else { continue };
+            let Some(m) = db_meta(&db, it) else { continue };
             let tv = it.k == "s";
             let mt = if tv { "tv" } else { "movie" };
             let tmdb_key = it.tmdb.as_ref().map(|t| format!("{mt}:{t}")).unwrap_or_default();
@@ -1504,7 +1717,7 @@ pub async fn concierge(app: Arc<App>, b: Value) -> Value {
                 }
                 "crime" => {
                     if kind == "docs" {
-                        if !m.g.contains(&80) && !crate::docs::doc_topics(&app, it).contains(&"crime") { continue; }
+                        if !m.g.contains(&80) && !crate::docs::doc_topics_with(&cat, it, Some(m)).contains(&"crime") { continue; }
                     } else if !m.g.contains(&80) {
                         continue;
                     }
@@ -1539,7 +1752,7 @@ pub async fn concierge(app: Arc<App>, b: Value) -> Value {
                     if kw_hits > 0 { 1.4 + ((kw_hits - 1).min(3) as f64) * 0.3 } else { 0.5 }
                 }
                 "nature" | "history" | "science" | "sports" | "music" | "bio" | "society" | "food" => {
-                    if !crate::docs::doc_topics(&app, it).contains(&mood) { continue; }
+                    if !crate::docs::doc_topics_with(&cat, it, Some(m)).contains(&mood) { continue; }
                     0.0
                 }
                 _ => 0.0,
@@ -1556,8 +1769,9 @@ pub async fn concierge(app: Arc<App>, b: Value) -> Value {
             let uhd_bonus = if is_uhd { 0.45 } else { 0.0 };
             let bd_bonus = if !m.bd.is_empty() || !it.backdrop.is_empty() { 0.3 } else { 0.0 };
             let dub_bonus = if is_an && dub == "yes" { 0.4 } else { 0.0 };
+            let taste_bonus = taste.as_ref().map_or(0.0, |t| t.affinity_bonus(tv, m, cy) * 0.5);
             let jitter: f64 = rng.gen_range(0.0..1.5);
-            let score = bayes * 1.35 + pop * 0.65 + uhd_bonus + bd_bonus + dub_bonus + mood_bonus + jitter;
+            let score = bayes * 1.35 + pop * 0.65 + uhd_bonus + bd_bonus + dub_bonus + mood_bonus + taste_bonus + jitter;
 
             cands.push(Cand {
                 it,
@@ -1604,8 +1818,8 @@ pub async fn concierge(app: Arc<App>, b: Value) -> Value {
         if s(&c["overview"]).is_empty() && !it.plot.is_empty() {
             c["overview"] = json!(it.plot);
         }
-        if c["genres"].as_array().map_or(true, |a| a.is_empty()) && !it.genre.is_empty() {
-            let gs: Vec<String> = it.genre.split(|ch| ch == ',' || ch == '/').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).take(3).collect();
+        if c["genres"].as_array().is_none_or(|a| a.is_empty()) && !it.genre.is_empty() {
+            let gs: Vec<String> = it.genre.split([',', '/']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).take(3).collect();
             c["genres"] = json!(gs);
         }
         c["uhd"] = json!((!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd));

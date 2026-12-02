@@ -4,6 +4,7 @@ use crate::sports::Event;
 use crate::util::{norm, now_ms, s};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -29,15 +30,30 @@ pub const LEAGUES: &[League] = &[
     League { id: "f1", path: "racing/f1", name: "F1", sport: None, solo: true },
 ];
 const BASE: &str = "https://site.api.espn.com/apis/site/v2/sports/";
-const MAX_ESPN_CONCURRENT: usize = 10;
+const MAX_ESPN_CONCURRENT: usize = 16;
+const FAST_DAY_OFFSETS: &[i64] = &[-1, 0, 1];
+const BG_DAY_OFFSETS: &[i64] = &[2, 3, 4, 5, 6];
 
 static ESPN_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 fn espn_sem() -> Arc<Semaphore> {
     ESPN_SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_ESPN_CONCURRENT))).clone()
 }
 
+type FixtureCache = Mutex<HashMap<String, (i64, Arc<Vec<Value>>)>>;
+
+struct BgWarmGuard<'a>(&'a AtomicBool);
+impl Drop for BgWarmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Default)]
-pub struct Fixtures { cache: Mutex<HashMap<String, (i64, Arc<Vec<Value>>)>>, teams: Mutex<HashMap<String, (i64, Arc<Vec<Value>>)>> }
+pub struct Fixtures {
+    cache: FixtureCache,
+    teams: FixtureCache,
+    bg_warming: AtomicBool,
+}
 
 fn et_date(ts: i64) -> String { chrono::DateTime::from_timestamp_millis(ts).unwrap().with_timezone(&chrono_tz::America::New_York).format("%Y%m%d").to_string() }
 
@@ -105,10 +121,10 @@ async fn fetch_day(app: &Arc<App>, lg: &'static League, date: &str, fresh: bool)
 pub(crate) fn mask_ufc_spoiler(f: &mut Value) {
     let is_ufc = f["league"]
         .as_str()
-        .map_or(false, |l| l.eq_ignore_ascii_case("ufc") || l.eq_ignore_ascii_case("mma"))
+        .is_some_and(|l| l.eq_ignore_ascii_case("ufc") || l.eq_ignore_ascii_case("mma"))
         || f["sport"]
             .as_str()
-            .map_or(false, |sp| sp.eq_ignore_ascii_case("ufc") || sp.eq_ignore_ascii_case("mma"));
+            .is_some_and(|sp| sp.eq_ignore_ascii_case("ufc") || sp.eq_ignore_ascii_case("mma"));
     if !is_ufc {
         return;
     }
@@ -140,20 +156,72 @@ pub(crate) fn mask_ufc_spoiler(f: &mut Value) {
 }
 
 pub async fn all(app: &Arc<App>) -> Vec<Value> {
-    let now = now_ms(); let today = et_date(now); let yday = et_date(now - 86_400_000);
-    let mut jobs: Vec<(usize, String)> = vec![];
-    for li in 0..LEAGUES.len() { for k in -1..=6i64 { jobs.push((li, et_date(now + k * 86_400_000))); } }
-    let futs: Vec<_> = jobs.into_iter().map(|(li, d)| {
-        let app = app.clone();
-        let fresh = d == today || d == yday;
-        tokio::spawn(async move { fetch_day(&app, &LEAGUES[li], &d, fresh).await })
-    }).collect();
-    let res: Vec<Arc<Vec<Value>>> = futures_util::future::join_all(futs).await.into_iter().map(|r| r.unwrap_or_default()).collect();
+    let now = now_ms();
+    let today = et_date(now);
+    let yday = et_date(now - 86_400_000);
+
+    // Fast-path: fetch yesterday / today / tomorrow ([-1, 0, 1]) eagerly so startup & /api/sports
+    // answer quickly, while days +2..=6 serve any cached values immediately and warm lazily in the background.
+    let mut fast_jobs: Vec<(usize, String)> = Vec::with_capacity(LEAGUES.len() * FAST_DAY_OFFSETS.len());
+    let mut bg_cached: Vec<Arc<Vec<Value>>> = Vec::new();
+    let mut bg_missing: Vec<(usize, String)> = Vec::new();
+    {
+        let cache = app.fixtures.cache.lock().unwrap();
+        for (li, lg) in LEAGUES.iter().enumerate() {
+            for &k in FAST_DAY_OFFSETS {
+                fast_jobs.push((li, et_date(now + k * 86_400_000)));
+            }
+            for &k in BG_DAY_OFFSETS {
+                let d = et_date(now + k * 86_400_000);
+                let key = format!("{}|{d}", lg.id);
+                if let Some((t, v)) = cache.get(&key) {
+                    bg_cached.push(v.clone());
+                    if now - *t >= 30 * 60_000 {
+                        bg_missing.push((li, d));
+                    }
+                } else {
+                    bg_missing.push((li, d));
+                }
+            }
+        }
+    }
+
+    if !bg_missing.is_empty() && !app.fixtures.bg_warming.swap(true, Ordering::SeqCst) {
+        let app_bg = app.clone();
+        tokio::spawn(async move {
+            let _guard = BgWarmGuard(&app_bg.fixtures.bg_warming);
+            let futs: Vec<_> = bg_missing
+                .into_iter()
+                .map(|(li, d)| {
+                    let app = app_bg.clone();
+                    tokio::spawn(async move { fetch_day(&app, &LEAGUES[li], &d, false).await })
+                })
+                .collect();
+            let _ = futures_util::future::join_all(futs).await;
+            app_bg.memo.remove_prefix("sports");
+        });
+    }
+
+    let futs: Vec<_> = fast_jobs
+        .into_iter()
+        .map(|(li, d)| {
+            let app = app.clone();
+            let fresh = d == today || d == yday;
+            tokio::spawn(async move { fetch_day(&app, &LEAGUES[li], &d, fresh).await })
+        })
+        .collect();
+    let mut res: Vec<Arc<Vec<Value>>> = futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .map(|r| r.unwrap_or_default())
+        .collect();
+    res.extend(bg_cached);
+
     let mut by_id: HashMap<String, Value> = HashMap::new();
     let state_rank = |s: &str| match s { "in" => 2, "post" => 1, _ => 0 };
     for f in res.into_iter().flat_map(|v| (*v).clone()).filter(|f| f["state"] != "post" || now - f["start"].as_i64().unwrap_or(0) < 12 * 3_600_000) {
         let id = s(&f["id"]);
-        let replace = by_id.get(&id).map_or(true, |prev| state_rank(f["state"].as_str().unwrap_or("")) > state_rank(prev["state"].as_str().unwrap_or("")));
+        let replace = by_id.get(&id).is_none_or(|prev| state_rank(f["state"].as_str().unwrap_or("")) > state_rank(prev["state"].as_str().unwrap_or("")));
         if replace { by_id.insert(id, f); }
     }
     let ufc_spoiler_free = app.state.read(|st| st["prefs"]["ufcSpoilerFree"].as_bool().unwrap_or(false));
@@ -213,7 +281,7 @@ fn feeds(app: &App, f: &Value, evs: &[Event], pref4k: bool, health_pens: &HashMa
         let lid = s(&f["league"]);
         for ev in evs {
             if !((lid == "ufc" && ev.league == "UFC") || (lid == "f1" && ev.league == "F1")) { continue; }
-            if ev.start.map_or(false, |s| (s - start).abs() > 8 * 3_600_000) || (ev.ended && !post) { continue; }
+            if ev.start.is_some_and(|s| (s - start).abs() > 8 * 3_600_000) || (ev.ended && !post) { continue; }
             let t = norm(&ev.title);
             if lid == "ufc" && !crate::re!(r"ufc|fight night").is_match(&t) { continue; }
             if lid == "f1" && !crate::re!(r"prix|gp|f1|formula|qualifying|race|practice").is_match(&t) { continue; }
@@ -222,7 +290,7 @@ fn feeds(app: &App, f: &Value, evs: &[Event], pref4k: bool, health_pens: &HashMa
     } else {
         let ht = team_tokens(&f["home"]); let at = team_tokens(&f["away"]);
         for ev in evs {
-            if ev.start.map_or(false, |s| (s - start).abs() > 6 * 3_600_000) || (ev.ended && !post) { continue; }
+            if ev.start.is_some_and(|s| (s - start).abs() > 6 * 3_600_000) || (ev.ended && !post) { continue; }
             let t = norm(&format!("{} {}", ev.title, ev.channel));
             if has_tok(&t, &ht) && has_tok(&t, &at) { list.push((ev.id, ev.channel.clone(), ev.en, false)); }
         }
@@ -265,9 +333,7 @@ pub fn is_fav_fixture(f: &Value, favs: &HashSet<String>, fav_teams: &[Value]) ->
     !f["home"].is_null() && (favs.contains(&format!("{lg}:{}", s(&f["home"]["id"]))) || favs.contains(&format!("{lg}:{}", s(&f["away"]["id"]))))
 }
 
-pub async fn with_feeds(app: &Arc<App>) -> Vec<Value> {
-    let list = all(app).await;
-    let evs = crate::sports::events(app, true);
+pub fn attach_feeds(app: &App, list: Vec<Value>, evs: &[Event]) -> Vec<Value> {
     let (fav_teams, pref4k, health_ids): (Vec<Value>, bool, Vec<i64>) = app.state.read(|st| {
         let teams = st["teams"].as_array().cloned().unwrap_or_default();
         let p4k = st["prefs"]["prefer4k"].as_bool().unwrap_or(true);
@@ -282,10 +348,21 @@ pub async fn with_feeds(app: &Arc<App>) -> Vec<Value> {
         .collect();
     let favs: HashSet<String> = fav_teams.iter().map(|t| format!("{}:{}", s(&t["league"]), s(&t["id"]))).collect();
     list.into_iter().map(|mut f| {
-        f["feeds"] = Value::Array(feeds(app, &f, &evs, pref4k, &health_pens));
+        f["feeds"] = Value::Array(feeds(app, &f, evs, pref4k, &health_pens));
         f["fav"] = json!(is_fav_fixture(&f, &favs, &fav_teams));
         f
     }).collect()
+}
+
+pub async fn with_feeds(app: &Arc<App>) -> Vec<Value> {
+    let list = all(app).await;
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let evs = crate::sports::events(&a, true);
+        attach_feeds(&a, list, &evs)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub async fn teams(app: &Arc<App>, league: &str) -> Arc<Vec<Value>> {
@@ -313,7 +390,7 @@ pub async fn teams(app: &Arc<App>, league: &str) -> Arc<Vec<Value>> {
 
 /// Kick-off alerts for favourite teams AND solo sports (UFC / F1), 10 minutes before start.
 pub async fn alerts(app: &Arc<App>) {
-    let has = app.state.read(|st| st["teams"].as_array().map_or(false, |a| !a.is_empty()));
+    let has = app.state.read(|st| st["teams"].as_array().is_some_and(|a| !a.is_empty()));
     if !has { return; }
     let list = with_feeds(app).await;
     let now = now_ms();

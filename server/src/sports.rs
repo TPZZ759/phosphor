@@ -2,7 +2,7 @@
 use crate::app::{App, Prog};
 use crate::re;
 use crate::util::now_ms;
-use chrono::{Datelike, NaiveDate, TimeZone, Timelike};
+use chrono::{Datelike, NaiveDate, TimeZone};
 use chrono_tz::Tz;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -47,7 +47,7 @@ pub(crate) fn zoned_nearest_year(mo: u32, d: u32, h: u32, mi: u32, tz: Tz, ref_m
     for cand_y in [y - 1, y, y + 1] {
         if let Some(ts) = zoned(cand_y, mo, d, h, mi, tz) {
             let diff = (ts - ref_ms).abs();
-            if best.map_or(true, |(bd, _)| diff < bd) {
+            if best.is_none_or(|(bd, _)| diff < bd) {
                 best = Some((diff, ts));
             }
         }
@@ -205,7 +205,7 @@ pub(crate) fn parse_event_at(name: &str, cat: &str, ref_ms: i64) -> Option<Parse
                 (a, b)
             };
             let (h, mi) = to24(c[3].parse().unwrap_or(0), c.get(4).map_or(0, |m| m.as_str().parse().unwrap_or(0)), c.get(5).map_or("", |m| m.as_str()));
-            if mo1 >= 1 && mo1 <= 12 {
+            if (1..=12).contains(&mo1) {
                 start = zoned_nearest_year(mo1 - 1, day, h, mi, zone, ref_ms);
             }
         }
@@ -267,37 +267,14 @@ pub fn clear_events_cache(app: &App) {
     *app.events_raw.lock().unwrap() = None;
 }
 
-/// Event channels (raw = before de-duplication; also keeps ended feeds for matching).
-pub fn events(app: &App, raw: bool) -> Arc<Vec<Event>> {
-    if raw {
-        if let Some((t, v)) = app.events_raw.lock().unwrap().clone() {
-            if now_ms() - t < 60_000 { return v; }
+/// De-duplicate parsed raw sport events across feeds, dropping ended feeds and preferring EN + highest quality.
+pub fn dedup_events(raw_events: &[Event]) -> Vec<Event> {
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut kept: Vec<Event> = vec![];
+    for e in raw_events {
+        if e.ended {
+            continue;
         }
-    }
-    let cat = app.catalog(); let now = now_ms(); let mut out = vec![];
-    for ch in cat.live.iter().filter(|c| c.sport) {
-        let cname = cat.cat_name("live", &ch.cat);
-        let Some(ev) = parse_event(&ch.title, &cname) else { continue };
-        // Generous overtime grace: 8h for Tennis/Cricket/Golf, 6h for Fight/Racing cards, 4.5h for team sports.
-        let dur = event_duration_ms(&ev.league);
-        let mut status = "listed";
-        if let Some(st) = ev.start {
-            if now >= st - 600_000 && now < st + dur { status = "live"; }
-            else if st > now { status = "upcoming"; }
-            else { continue; }
-            if st > now + 7 * 86_400_000 { continue; }
-        }
-        if ev.ended && !raw { continue; }
-        out.push(Event { k: "l", id: ch.id, title: ev.title, league: ev.league, start: ev.start, status: status.into(), channel: short_channel(&ch.title), logo: ch.poster.clone(), cat: cname, en: ch.en, ended: ev.ended, alts: vec![] });
-    }
-    if raw {
-        let v = Arc::new(out);
-        *app.events_raw.lock().unwrap() = Some((now_ms(), v.clone()));
-        return v;
-    }
-    // de-duplicate the same fixture across feeds
-    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new(); let mut kept: Vec<Event> = vec![];
-    for e in out {
         let key: String = re!(r"\bvs?\b\.?").replace_all(&e.title.to_lowercase(), "v").chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         let list = by_title.entry(key).or_default();
         if let Some(&pi) = list.iter().find(|&&i| kept[i].start.is_none() || e.start.is_none() || (kept[i].start.unwrap() - e.start.unwrap()).abs() < 4 * 3_600_000) {
@@ -316,11 +293,44 @@ pub fn events(app: &App, raw: bool) -> Arc<Vec<Event>> {
                 p.alts.push(json!({ "id": e.id, "channel": e.channel }));
             }
             if p.start.is_none() && e.start.is_some() { p.start = e.start; p.status = e.status.clone(); }
-        } else { list.push(kept.len()); kept.push(e); }
+        } else {
+            list.push(kept.len());
+            kept.push(e.clone());
+        }
     }
     let ord = |s: &str| match s { "live" => 0, "upcoming" => 1, _ => 2 };
     kept.sort_by(|a, b| ord(&a.status).cmp(&ord(&b.status)).then(a.start.unwrap_or(i64::MAX).cmp(&b.start.unwrap_or(i64::MAX))).then(b.en.cmp(&a.en)));
-    Arc::new(kept)
+    kept
+}
+
+/// Event channels (raw = before de-duplication; also keeps ended feeds for matching).
+/// Both `raw=true` and `raw=false` share the 60s `events_raw` cache so sport channels are never parsed twice.
+pub fn events(app: &App, raw: bool) -> Arc<Vec<Event>> {
+    if !raw {
+        let raw_evs = events(app, true);
+        return Arc::new(dedup_events(&raw_evs));
+    }
+    if let Some((t, v)) = app.events_raw.lock().unwrap().clone() {
+        if now_ms() - t < 60_000 { return v; }
+    }
+    let cat = app.catalog(); let now = now_ms(); let mut out = vec![];
+    for ch in cat.live.iter().filter(|c| c.sport) {
+        let cname = cat.cat_name("live", &ch.cat);
+        let Some(ev) = parse_event(&ch.title, &cname) else { continue };
+        // Generous overtime grace: 8h for Tennis/Cricket/Golf, 6h for Fight/Racing cards, 4.5h for team sports.
+        let dur = event_duration_ms(&ev.league);
+        let mut status = "listed";
+        if let Some(st) = ev.start {
+            if now >= st - 600_000 && now < st + dur { status = "live"; }
+            else if st > now { status = "upcoming"; }
+            else { continue; }
+            if st > now + 7 * 86_400_000 { continue; }
+        }
+        out.push(Event { k: "l", id: ch.id, title: ev.title, league: ev.league, start: ev.start, status: status.into(), channel: short_channel(&ch.title), logo: ch.poster.clone(), cat: cname, en: ch.en, ended: ev.ended, alts: vec![] });
+    }
+    let v = Arc::new(out);
+    *app.events_raw.lock().unwrap() = Some((now_ms(), v.clone()));
+    v
 }
 
 pub fn now_next(app: &App, epg: &str) -> Value {
@@ -481,7 +491,7 @@ fn parse_xmltv_ts(raw: &str) -> i64 {
 }
 
 /// Extract attributes (start, stop, channel) in ANY order from a `<programme ...>` opening tag.
-fn parse_programme_attrs<'a>(open_tag: &'a str) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>) {
+fn parse_programme_attrs(open_tag: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
     let bytes = open_tag.as_bytes();
     let mut i = 0;
     // skip tag name "<programme"
@@ -722,6 +732,7 @@ pub fn load_epg(app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Timelike;
 
     #[test]
     fn streaming_xmltv_parses_any_attr_order_entities_and_7day_catchup() {

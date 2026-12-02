@@ -600,6 +600,7 @@ fn item_has_dv(it: &Item, tier: QualityTier) -> bool {
         || it.variants.iter().any(|v| !v.cam && v.dv)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_curated_entry<FCard, FTier, FCam>(
     entry: &MarathonEntry,
     pos_idx: usize,
@@ -811,6 +812,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_marathon(
     slug: &str,
     title: &str,
@@ -1008,6 +1010,7 @@ fn sort_resolved_marathons(list: &mut [ResolvedMarathon]) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_curated_with<FCard, FTier, FCam>(
     def: &MarathonDef,
     curated_rank: usize,
@@ -1090,6 +1093,7 @@ fn curated_movie_tmdb_set() -> HashSet<&'static str> {
     set
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_dynamic_collection<FCard, FTier, FCam>(
     col: &Col,
     mut members: Vec<DynColEntry>,
@@ -1221,14 +1225,24 @@ where
 }
 
 fn dynamic_collections(app: &App, cat: &Catalog, ws: &WatchState) -> Vec<Value> {
+    struct DynColCand {
+        rank: usize,
+        col: Col,
+        member_idxs: Vec<(usize, String)>,
+        bucket: u8,
+        last_activity_ts: i64,
+        pct_complete: u64,
+        available_count: usize,
+        pop_score: f64,
+    }
+
+    type RawColGroup = (Col, Vec<(usize, String, f64)>);
+
     let curated_ids = curated_movie_tmdb_set();
-    let grouped: Vec<(Col, Vec<DynColEntry>)> = {
+    let top_cols: Vec<(usize, Col, Vec<DynColEntry>)> = {
         let db = app.meta.read().unwrap();
-        let mut groups: HashMap<i64, (Col, Vec<DynColEntry>)> = HashMap::new();
-        for (ix, it) in cat.movies.iter().enumerate() {
-            if !it.en {
-                continue;
-            }
+        let mut groups: HashMap<i64, RawColGroup> = HashMap::new();
+        for (ix, it) in cat.en_movie_entries() {
             let Some(tmdb) = it.tmdb.as_deref() else { continue };
             let Some(m) = db.get(&format!("movie:{tmdb}")) else { continue };
             if m.missing {
@@ -1241,13 +1255,11 @@ fn dynamic_collections(app: &App, cat: &Catalog, ws: &WatchState) -> Vec<Value> 
             let entry = groups
                 .entry(col.id)
                 .or_insert_with(|| (col.clone(), Vec::new()));
-            entry.1.push(DynColEntry {
-                movie_idx: ix,
-                tmdb: tmdb.to_string(),
-                meta: m.clone(),
-            });
+            entry.1.push((ix, tmdb.to_string(), m.p.max(0.0)));
         }
-        groups
+
+        // Pre-rank & truncate to 32 BEFORE cloning Meta or building heavy `card_meta` cards!
+        let mut cands: Vec<DynColCand> = groups
             .into_values()
             .filter(|(_, members)| {
                 if members.len() < 3 {
@@ -1255,9 +1267,110 @@ fn dynamic_collections(app: &App, cat: &Catalog, ws: &WatchState) -> Vec<Value> 
                 }
                 let overlap = members
                     .iter()
-                    .filter(|m| curated_ids.contains(m.tmdb.as_str()))
+                    .filter(|(_, tmdb, _)| curated_ids.contains(tmdb.as_str()))
                     .count();
                 overlap * 5 < members.len() * 3 // skip collections >=60% covered by curated marathons
+            })
+            .enumerate()
+            .map(|(rank, (col, members))| {
+                let available_count = members.len();
+                let mut watched_available_count = 0usize;
+                let mut has_active_resume = false;
+                let mut last_activity_ts = 0i64;
+                let mut pop_sum = 0.0f64;
+                let mut pop_cnt = 0usize;
+                let mut member_idxs = Vec::with_capacity(available_count);
+                for (ix, tmdb, pop) in members {
+                    let it = &cat.movies[ix];
+                    let tmdb_key = format!("movie:{tmdb}");
+                    let watched = ws.watched.contains(&tmdb_key);
+                    let mut last_ts = ws.watched_at.get(&tmdb_key).copied().unwrap_or(0);
+                    let prog = ws.progress_for(it);
+                    if prog.updated_at > last_ts {
+                        last_ts = prog.updated_at;
+                    }
+                    if last_ts > last_activity_ts {
+                        last_activity_ts = last_ts;
+                    }
+                    if watched {
+                        watched_available_count += 1;
+                    } else if prog.resume >= 30.0 && prog.progress >= 0.03 {
+                        has_active_resume = true;
+                    }
+                    if pop > 0.0 {
+                        pop_sum += pop;
+                        pop_cnt += 1;
+                    }
+                    member_idxs.push((ix, tmdb));
+                }
+                let has_next_up = watched_available_count < available_count;
+                let in_progress = (watched_available_count > 0 && has_next_up) || has_active_resume;
+                let completed = available_count > 0 && !has_next_up && watched_available_count > 0;
+                let bucket = if in_progress {
+                    0
+                } else if available_count > 0 && !completed {
+                    1
+                } else if completed {
+                    2
+                } else {
+                    3
+                };
+                let pct_complete = if available_count == 0 {
+                    0
+                } else {
+                    ((watched_available_count as f64 / available_count as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u64
+                };
+                let avg_pop = if pop_cnt > 0 { pop_sum / pop_cnt as f64 } else { 0.0 };
+                let pop_score = avg_pop + (available_count as f64) * 1.5;
+                DynColCand {
+                    rank,
+                    col,
+                    member_idxs,
+                    bucket,
+                    last_activity_ts,
+                    pct_complete,
+                    available_count,
+                    pop_score,
+                }
+            })
+            .collect();
+
+        cands.sort_by(|a, b| {
+            a.bucket.cmp(&b.bucket).then_with(|| match a.bucket {
+                0 => b
+                    .last_activity_ts
+                    .cmp(&a.last_activity_ts)
+                    .then_with(|| b.pct_complete.cmp(&a.pct_complete))
+                    .then_with(|| b.available_count.cmp(&a.available_count))
+                    .then(a.rank.cmp(&b.rank)),
+                2 => b
+                    .last_activity_ts
+                    .cmp(&a.last_activity_ts)
+                    .then_with(|| b.available_count.cmp(&a.available_count))
+                    .then(a.rank.cmp(&b.rank)),
+                _ => b
+                    .pop_score
+                    .total_cmp(&a.pop_score)
+                    .then_with(|| b.available_count.cmp(&a.available_count))
+                    .then(a.rank.cmp(&b.rank)),
+            })
+        });
+        cands.truncate(32);
+
+        cands
+            .into_iter()
+            .map(|cand| {
+                let entries: Vec<DynColEntry> = cand
+                    .member_idxs
+                    .into_iter()
+                    .filter_map(|(ix, tmdb)| {
+                        let m = db.get(&format!("movie:{tmdb}"))?.clone();
+                        Some(DynColEntry { movie_idx: ix, tmdb, meta: m })
+                    })
+                    .collect();
+                (cand.rank, cand.col, entries)
             })
             .collect()
     };
@@ -1266,10 +1379,9 @@ fn dynamic_collections(app: &App, cat: &Catalog, ws: &WatchState) -> Vec<Value> 
     let tier_of = |it: &Item| best_tier(app, it);
     let cam_only_of = |it: &Item| is_cam_only(app, it);
 
-    let mut list: Vec<ResolvedMarathon> = grouped
+    let mut list: Vec<ResolvedMarathon> = top_cols
         .into_iter()
-        .enumerate()
-        .map(|(rank, (col, members))| {
+        .map(|(rank, col, members)| {
             resolve_dynamic_collection(&col, members, cat, ws, rank, &make_card, &tier_of, &cam_only_of)
         })
         .collect();
@@ -1285,10 +1397,7 @@ fn dynamic_collection_detail(app: &App, col_id: i64) -> Option<Value> {
         let db = app.meta.read().unwrap();
         let mut col_info: Option<Col> = None;
         let mut members: Vec<DynColEntry> = Vec::new();
-        for (ix, it) in cat.movies.iter().enumerate() {
-            if !it.en {
-                continue;
-            }
+        for (ix, it) in cat.en_movie_entries() {
             let Some(tmdb) = it.tmdb.as_deref() else { continue };
             let Some(m) = db.get(&format!("movie:{tmdb}")) else { continue };
             if m.missing {

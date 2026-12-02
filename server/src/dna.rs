@@ -3,7 +3,7 @@
 // & Music Films, World Cinema, Apple TV+, HBO, IMDb Top 250 & Under-95m Tight Bangers).
 use crate::app::App;
 use crate::catalog::{Catalog, Item};
-use crate::discover::{hidden_item, watched_set};
+use crate::discover::{watched_set, HideCtx};
 use crate::meta::Meta;
 use crate::rec::{hidden_ratings, sp};
 use crate::tmdb::TTL_D;
@@ -87,7 +87,7 @@ fn item_votes(meta: Option<&Meta>) -> i64 {
 }
 
 fn has_poster(it: &Item, meta: Option<&Meta>) -> bool {
-    !it.poster.is_empty() || meta.map_or(false, |m| !m.pp.is_empty())
+    !it.poster.is_empty() || meta.is_some_and(|m| !m.pp.is_empty())
 }
 
 fn item_countries(it: &Item, meta: Option<&Meta>) -> Vec<String> {
@@ -1435,42 +1435,47 @@ async fn build_because_you_loved(
     // Helper: pick clean, unwatched, CAM-free cards from a TMDB results array
     let match_unwatched = |results: &[Value], default_mt: Option<&str>, used: &mut HashSet<String>| -> Vec<Value> {
         let cat = app.catalog();
-        let mut items = Vec::new();
-        for r in results {
-            let mt = r["media_type"].as_str().or(default_mt).unwrap_or("");
-            if mt != "movie" && mt != "tv" {
-                continue;
+        let hide_ctx = HideCtx::load(app);
+        let picked: Vec<&Item> = {
+            let db = app.meta.read().unwrap();
+            let mut out_items = Vec::new();
+            for r in results {
+                let mt = r["media_type"].as_str().or(default_mt).unwrap_or("");
+                if mt != "movie" && mt != "tv" {
+                    continue;
+                }
+                let tid = r["id"]
+                    .as_i64()
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| s(&r["id"]));
+                if tid.is_empty() {
+                    continue;
+                }
+                let tkey = format!("{mt}:{tid}");
+                if exclude.contains(&tkey) || used.contains(&tkey) {
+                    continue;
+                }
+                let Some(it) = cat.by_tmdb(mt, &tid) else {
+                    continue;
+                };
+                if !it.en || it.sport || crate::showcase::is_cam_only(app, it) || hide_ctx.is_hidden(app, &cat, &db, it) {
+                    continue;
+                }
+                used.insert(tkey);
+                out_items.push(it);
+                if out_items.len() >= 24 {
+                    break;
+                }
             }
-            let tid = r["id"]
-                .as_i64()
-                .map(|x| x.to_string())
-                .unwrap_or_else(|| s(&r["id"]));
-            if tid.is_empty() {
-                continue;
-            }
-            let tkey = format!("{mt}:{tid}");
-            if exclude.contains(&tkey) || used.contains(&tkey) {
-                continue;
-            }
-            let Some(it) = cat.by_tmdb(mt, &tid) else {
-                continue;
-            };
-            if !it.en || it.sport || crate::showcase::is_cam_only(app, it) || hidden_item(app, it) {
-                continue;
-            }
-            used.insert(tkey);
-            items.push(app.card_meta(it));
-            if items.len() >= 24 {
-                break;
-            }
-        }
-        items
+            out_items
+        };
+        picked.into_iter().map(|it| app.card_meta(it)).collect()
     };
 
     // 1. Top director filmography row (try top 2 directors until one yields >= 3 unwatched titles)
     if app.tmdb.enabled() {
         for dir in dirs.iter().take(2) {
-            if rows.len() >= 1 {
+            if !rows.is_empty() {
                 break;
             }
             let Some(p) = app
@@ -1632,24 +1637,24 @@ fn local_similar_row(
     let seed_kws: HashSet<i64> = seed_meta.kw.iter().copied().collect();
 
     let cat = app.catalog();
+    let hide_ctx = HideCtx::load(app);
     let db = app.meta.read().unwrap();
-    let pool = if mt == "tv" { &cat.series } else { &cat.movies };
     let mut scored: Vec<(Item, String, f64)> = Vec::new();
 
-    for it in pool {
-        if !it.en || it.sport || crate::showcase::is_cam_only(app, it) {
-            continue;
+    let mut eval = |it: &Item| {
+        if it.sport || crate::showcase::is_cam_only(app, it) || hide_ctx.is_hidden(app, &cat, &db, it) {
+            return;
         }
-        let Some(tid) = &it.tmdb else { continue };
+        let Some(tid) = &it.tmdb else { return };
         let tkey = format!("{mt}:{tid}");
         if exclude.contains(&tkey) || used.contains(&tkey) {
-            continue;
+            return;
         }
         let Some(m) = db.get(&tkey).filter(|m| !m.missing) else {
-            continue;
+            return;
         };
         if m.va < 6.8 || m.vc < 80 {
-            continue;
+            return;
         }
         let g_hits = m
             .g
@@ -1658,7 +1663,7 @@ fn local_similar_row(
             .filter(|g| seed_genres.contains(g))
             .count();
         if g_hits == 0 {
-            continue;
+            return;
         }
         let kw_hits = m.kw.iter().filter(|k| seed_kws.contains(k)).count();
         let sc = (g_hits as f64) * 1.6
@@ -1667,15 +1672,17 @@ fn local_similar_row(
             + (m.p.max(0.0) + 1.0).log10() * 0.35
             + if item_has_uhd(it) { 0.25 } else { 0.0 };
         scored.push((it.clone(), tkey, sc));
+    };
+    if mt == "tv" {
+        for it in cat.en_series_items() { eval(it); }
+    } else {
+        for it in cat.en_movie_items() { eval(it); }
     }
     drop(db);
 
     scored.sort_by(|a, b| b.2.total_cmp(&a.2));
     let mut out = Vec::new();
     for (it, tkey, _) in scored {
-        if hidden_item(app, &it) {
-            continue;
-        }
         used.insert(tkey);
         out.push(app.card_meta(&it));
         if out.len() >= limit {
@@ -1694,45 +1701,43 @@ fn local_genre_picks(
     limit: usize,
 ) -> Vec<Value> {
     let cat = app.catalog();
+    let hide_ctx = HideCtx::load(app);
     let db = app.meta.read().unwrap();
     let mut scored: Vec<(Item, String, f64)> = Vec::new();
 
-    for (mt, pool) in [("movie", &cat.movies), ("tv", &cat.series)] {
-        for it in pool {
-            if !it.en || it.sport || crate::showcase::is_cam_only(app, it) {
-                continue;
-            }
-            let Some(tid) = &it.tmdb else { continue };
-            let tkey = format!("{mt}:{tid}");
-            if exclude.contains(&tkey) || used.contains(&tkey) {
-                continue;
-            }
-            let Some(m) = db.get(&tkey).filter(|m| !m.missing) else {
-                continue;
-            };
-            if m.va < 7.0 || m.vc < 150 {
-                continue;
-            }
-            let has1 = m.g.iter().any(|&g| canonical_genre_id(g) == g1);
-            let has2 = g2.map_or(false, |x| m.g.iter().any(|&g| canonical_genre_id(g) == x));
-            if !has1 && !has2 {
-                continue;
-            }
-            let sc = m.bayes() * 1.15
-                + (m.p.max(0.0) + 1.0).log10() * 0.5
-                + if has1 && has2 { 1.4 } else if has1 { 0.4 } else { 0.0 }
-                + if item_has_uhd(it) { 0.3 } else { 0.0 };
-            scored.push((it.clone(), tkey, sc));
+    let mut eval = |mt: &str, it: &Item| {
+        if it.sport || crate::showcase::is_cam_only(app, it) || (g1 != 99 && hide_ctx.is_hidden(app, &cat, &db, it)) {
+            return;
         }
-    }
+        let Some(tid) = &it.tmdb else { return };
+        let tkey = format!("{mt}:{tid}");
+        if exclude.contains(&tkey) || used.contains(&tkey) {
+            return;
+        }
+        let Some(m) = db.get(&tkey).filter(|m| !m.missing) else {
+            return;
+        };
+        if m.va < 7.0 || m.vc < 150 {
+            return;
+        }
+        let has1 = m.g.iter().any(|&g| canonical_genre_id(g) == g1);
+        let has2 = g2.is_some_and(|x| m.g.iter().any(|&g| canonical_genre_id(g) == x));
+        if !has1 && !has2 {
+            return;
+        }
+        let sc = m.bayes() * 1.15
+            + (m.p.max(0.0) + 1.0).log10() * 0.5
+            + if has1 && has2 { 1.4 } else if has1 { 0.4 } else { 0.0 }
+            + if item_has_uhd(it) { 0.3 } else { 0.0 };
+        scored.push((it.clone(), tkey, sc));
+    };
+    for it in cat.en_movie_items() { eval("movie", it); }
+    for it in cat.en_series_items() { eval("tv", it); }
     drop(db);
 
     scored.sort_by(|a, b| b.2.total_cmp(&a.2));
     let mut out = Vec::new();
     for (it, tkey, _) in scored {
-        if g1 != 99 && hidden_item(app, &it) {
-            continue;
-        }
         used.insert(tkey);
         out.push(app.card_meta(&it));
         if out.len() >= limit {
@@ -1770,14 +1775,14 @@ fn is_standup_match(
             }
         }
     }
-    let is_comedy = meta.map_or(false, |m| m.g.contains(&35))
+    let is_comedy = meta.is_some_and(|m| m.g.contains(&35))
         || it.genre.to_lowercase().contains("comedy");
     if is_comedy {
         let re = crate::re!(
             r"(?i)\b(?:stand[- ]?up\s+(?:comedy|special|set|tour)|comedy\s+special|live\s+at\s+the\s+apollo)\b"
         );
         if re.is_match(&it.title)
-            || (it.k == "m" && (meta.map_or(false, |m| re.is_match(&m.ov)) || re.is_match(&it.plot)))
+            || (it.k == "m" && (meta.is_some_and(|m| re.is_match(&m.ov)) || re.is_match(&it.plot)))
         {
             return true;
         }
@@ -1874,7 +1879,7 @@ fn is_imdb_top_match(it: &Item, cat_uppers: &[String], meta: Option<&Meta>) -> b
     {
         return true;
     }
-    meta.map_or(false, |m| m.va >= 8.1 && m.vc >= 2500)
+    meta.is_some_and(|m| m.va >= 8.1 && m.vc >= 2500)
 }
 
 fn is_short_gem_match(
@@ -1968,7 +1973,7 @@ impl SpecialEntry {
         })
     }
     fn is_in_set(&self, set: &HashSet<String>) -> bool {
-        self.tmdb_key().map_or(false, |k| set.contains(&k))
+        self.tmdb_key().is_some_and(|k| set.contains(&k))
     }
 }
 
@@ -1979,57 +1984,61 @@ fn build_specials_pool(app: &App) -> Vec<SpecialEntry> {
     let db = app.meta.read().unwrap();
     let mut out: Vec<SpecialEntry> = Vec::new();
 
-    for (mt, list) in [("movie", &cat.movies), ("tv", &cat.series)] {
-        for it in list {
-            if !it.en || it.sport || crate::showcase::is_cam_only(app, it) {
-                continue;
-            }
-            let meta = it
-                .tmdb
-                .as_ref()
-                .and_then(|t| db.get(&format!("{mt}:{t}")))
-                .filter(|m| !m.missing);
-            let cat_uppers = item_cat_uppers(&cat, it);
-            let platforms = cat.item_platforms(it);
-
-            let standup = is_standup_match(it, &cat_uppers, meta, &su_kws);
-            let concerts = is_concert_match(it, &cat_uppers, meta);
-            let world = is_world_cinema_match(it, &cat_uppers, meta);
-            let apple = is_apple_prestige(it, &platforms);
-            let hbo = is_hbo_prestige(it, &platforms, &cat_uppers);
-            let imdb = is_imdb_top_match(it, &cat_uppers, meta);
-            let short = is_short_gem_match(it, meta, standup, concerts);
-
-            let flags = BucketFlags {
-                standup,
-                concerts,
-                world,
-                apple,
-                hbo,
-                imdb,
-                short,
-                in_imdb_cat: cat_uppers
-                    .iter()
-                    .any(|c| c.contains("IMDB TOP 250") || c.contains("IMDB TOP")),
-                in_concert_cat: cat_uppers
-                    .iter()
-                    .any(|c| c.contains("CONCERT") || c.contains("NETFLIX MUSIC")),
-            };
-            if !flags.any() {
-                continue;
-            }
-            let countries = item_countries(it, meta);
-            let is_uhd = item_has_uhd(it);
-            out.push(SpecialEntry {
-                item: it.clone(),
-                meta: meta.cloned(),
-                flags,
-                platforms,
-                cat_uppers,
-                countries,
-                is_uhd,
-            });
+    let mut ingest = |mt: &str, it: &Item| {
+        if it.sport || crate::showcase::is_cam_only(app, it) {
+            return;
         }
+        let meta = it
+            .tmdb
+            .as_deref()
+            .and_then(|t| db.get(&format!("{mt}:{t}")))
+            .filter(|m| !m.missing);
+        let cat_uppers = item_cat_uppers(&cat, it);
+        let platforms = cat.item_platforms(it);
+
+        let standup = is_standup_match(it, &cat_uppers, meta, &su_kws);
+        let concerts = is_concert_match(it, &cat_uppers, meta);
+        let world = is_world_cinema_match(it, &cat_uppers, meta);
+        let apple = is_apple_prestige(it, &platforms);
+        let hbo = is_hbo_prestige(it, &platforms, &cat_uppers);
+        let imdb = is_imdb_top_match(it, &cat_uppers, meta);
+        let short = is_short_gem_match(it, meta, standup, concerts);
+
+        let flags = BucketFlags {
+            standup,
+            concerts,
+            world,
+            apple,
+            hbo,
+            imdb,
+            short,
+            in_imdb_cat: cat_uppers
+                .iter()
+                .any(|c| c.contains("IMDB TOP 250") || c.contains("IMDB TOP")),
+            in_concert_cat: cat_uppers
+                .iter()
+                .any(|c| c.contains("CONCERT") || c.contains("NETFLIX MUSIC")),
+        };
+        if !flags.any() {
+            return;
+        }
+        let countries = item_countries(it, meta);
+        let is_uhd = item_has_uhd(it);
+        out.push(SpecialEntry {
+            item: it.clone(),
+            meta: meta.cloned(),
+            flags,
+            platforms,
+            cat_uppers,
+            countries,
+            is_uhd,
+        });
+    };
+    for it in cat.en_movie_items() {
+        ingest("movie", it);
+    }
+    for it in cat.en_series_items() {
+        ingest("tv", it);
     }
     drop(db);
     out
@@ -2145,7 +2154,7 @@ pub fn specials_hub(app: &App) -> Value {
         let score = |e: &SpecialEntry| {
             let live_bonus = if e.flags.in_concert_cat {
                 1.6
-            } else if e.meta.as_ref().map_or(false, |m| m.g.contains(&99)) {
+            } else if e.meta.as_ref().is_some_and(|m| m.g.contains(&99)) {
                 0.7
             } else {
                 0.0
@@ -2180,7 +2189,7 @@ pub fn specials_hub(app: &App) -> Value {
             e.flags.world
                 && e.meta
                     .as_ref()
-                    .map_or(true, |m| m.va >= 7.1 && m.vc >= 150)
+                    .is_none_or(|m| m.va >= 7.1 && m.vc >= 150)
         })
         .collect();
     if world_v.len() < 12 {
@@ -2217,7 +2226,7 @@ pub fn specials_hub(app: &App) -> Value {
         .collect();
     apple_v.sort_by(|a, b| {
         let score = |e: &SpecialEntry| {
-            let kids_pen = if e.meta.as_ref().map_or(false, |m| m.g.contains(&10762)) {
+            let kids_pen = if e.meta.as_ref().is_some_and(|m| m.g.contains(&10762)) {
                 -1.2
             } else {
                 0.0

@@ -11,7 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type FightsCacheKey = (usize, i64, usize, usize, Option<(usize, usize)>);
-static FIGHTS_CACHE: OnceLock<Mutex<Option<(FightsCacheKey, Arc<Vec<CanonicalFight>>)>>> = OnceLock::new();
+type FightsCacheEntry = (FightsCacheKey, Arc<Vec<CanonicalFight>>);
+static FIGHTS_CACHE: OnceLock<Mutex<Option<FightsCacheEntry>>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct FightEntry {
@@ -112,28 +113,37 @@ fn is_wwe_weekly(raw: &str) -> bool {
     weekly.is_match(raw) && !ple.is_match(raw)
 }
 
-pub(crate) fn classify_sport(clean_raw: &str, cat_name: &str) -> Option<&'static str> {
-    let cu = cat_name.trim().to_uppercase();
+#[inline]
+fn contains_ascii_ci(hay: &str, needle: &[u8]) -> bool {
+    let hb = hay.as_bytes();
+    let nl = needle.len();
+    if nl == 0 || hb.len() < nl {
+        return false;
+    }
+    hb.windows(nl).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn classify_sport_cat_upper(cu: &str) -> Option<&'static str> {
     if cu == "EN - UFC" || cu == "SOCCER UFC" || cu == "UFC ARABIA" {
         return Some("ufc");
     }
-    if (cu.starts_with("EN -") || cu.starts_with("SOCCER ")) && re!(r"\b(UFC|MMA)\b").is_match(&cu) {
+    if (cu.starts_with("EN -") || cu.starts_with("SOCCER ")) && re!(r"\b(UFC|MMA)\b").is_match(cu) {
         return Some("ufc");
     }
-    if cu == "EN - BOXING" || (cu.starts_with("SOCCER ") && re!(r"\bBOXING\b").is_match(&cu)) {
+    if cu == "EN - BOXING" || (cu.starts_with("SOCCER ") && re!(r"\bBOXING\b").is_match(cu)) {
         return Some("boxing");
     }
-    if cu == "EN - WWE" || (cu.starts_with("SOCCER ") && re!(r"\bWWE\b").is_match(&cu)) {
+    if cu == "EN - WWE" || (cu.starts_with("SOCCER ") && re!(r"\bWWE\b").is_match(cu)) {
         return Some("wwe");
     }
-    if cu.starts_with("SOCCER ") && (cu.contains("FORMULA") || re!(r"\bF1\b").is_match(&cu)) {
+    if cu.starts_with("SOCCER ") && (cu.contains("FORMULA") || re!(r"\bF1\b").is_match(cu)) {
         return Some("f1");
     }
     if cu == "SOCCER AFL" {
         return Some("afl");
     }
     if cu == "SOCCER RUGBY" {
-        return if is_afl_matchup(clean_raw) { Some("afl") } else { Some("rugby") };
+        return Some("rugby");
     }
     if cu == "SOCCER BASKETBALL" {
         return Some("nba");
@@ -149,6 +159,17 @@ pub(crate) fn classify_sport(clean_raw: &str, cat_name: &str) -> Option<&'static
     }
     if cu == "SOCCER BASEBALL" {
         return Some("baseball");
+    }
+    None
+}
+
+pub(crate) fn classify_sport(clean_raw: &str, cat_name: &str) -> Option<&'static str> {
+    let cu = cat_name.trim().to_uppercase();
+    if let Some(sk) = classify_sport_cat_upper(&cu) {
+        if sk == "rugby" && is_afl_matchup(clean_raw) {
+            return Some("afl");
+        }
+        return Some(sk);
     }
     if (cu.is_empty() || is_english_vod_cat(&cu)) && is_ufc_event_title(clean_raw) {
         return Some("ufc");
@@ -357,6 +378,7 @@ fn is_anz_ufc(fighters: &[String], title: &str) -> bool {
     fighters.iter().any(|f| r.is_match(&norm(f))) || r.is_match(&norm(title))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_sort_ts(
     sport_key: &str,
     event_kind: &str,
@@ -405,12 +427,30 @@ fn compute_sort_ts(
 
 /// Classify and parse a VOD sport/combat replay title into a structured `FightEntry`.
 /// Returns `None` for non-sport VOD items.
+/// Fast-rejects non-sport categories without UFC in title BEFORE running 7 regexes (`strip_prefix_and_noise`).
 pub fn parse_fight(title: &str, cat_name: &str, year: Option<i32>, added: i64) -> Option<FightEntry> {
+    let cu = cat_name.trim().to_uppercase();
+    let cat_sport = classify_sport_cat_upper(&cu);
+    if cat_sport.is_none()
+        && !((cu.is_empty() || is_english_vod_cat(&cu)) && contains_ascii_ci(title, b"ufc"))
+    {
+        return None;
+    }
     let raw_clean = strip_prefix_and_noise(title);
     if raw_clean.is_empty() {
         return None;
     }
-    let sport_key = classify_sport(&raw_clean, cat_name)?;
+    let sport_key = match cat_sport {
+        Some("rugby") if is_afl_matchup(&raw_clean) => "afl",
+        Some(sk) => sk,
+        None => {
+            if is_ufc_event_title(&raw_clean) {
+                "ufc"
+            } else {
+                return None;
+            }
+        }
+    };
     let sport_lbl = sport_label(sport_key);
     let wwe_weekly = sport_key == "wwe" && is_wwe_weekly(&raw_clean);
 
@@ -698,19 +738,39 @@ pub fn collect_fights_cached(cat: &Catalog, meta: Option<&HashMap<String, Meta>>
     computed
 }
 
+#[cfg(test)]
 pub fn collect_fights(cat: &Catalog, meta: Option<&HashMap<String, Meta>>) -> Vec<CanonicalFight> {
     (*collect_fights_cached(cat, meta)).clone()
 }
 
 fn collect_fights_uncached(cat: &Catalog, meta: Option<&HashMap<String, Meta>>) -> Vec<CanonicalFight> {
+    // Pre-classify movie categories once (~500 entries) so 99.5% of 179K movies skip regexes & allocs!
+    let cat_info: HashMap<&str, (&str, bool, bool)> = cat
+        .cats
+        .values()
+        .filter(|c| c.kind == "movie")
+        .map(|c| {
+            let cu = c.name.trim().to_uppercase();
+            let is_sport_cat = classify_sport_cat_upper(&cu).is_some();
+            let is_en_vod = cu.is_empty() || is_english_vod_cat(&cu);
+            (c.id.as_str(), (c.name.as_str(), is_sport_cat, is_en_vod))
+        })
+        .collect();
+
     let mut raw: Vec<(&Item, String, FightEntry)> = Vec::new();
     for it in cat.movie_raw.values() {
         if it.k != "m" {
             continue;
         }
-        let cat_name = cat.cat_name("movie", &it.cat);
-        if let Some(entry) = parse_fight(&it.title, &cat_name, it.year, it.added) {
-            raw.push((it, cat_name, entry));
+        let (cat_name, is_sport_cat, is_en_vod) = cat_info
+            .get(it.cat.as_str())
+            .copied()
+            .unwrap_or(("", false, true));
+        if !is_sport_cat && !(is_en_vod && contains_ascii_ci(&it.title, b"ufc")) {
+            continue;
+        }
+        if let Some(entry) = parse_fight(&it.title, cat_name, it.year, it.added) {
+            raw.push((it, cat_name.to_string(), entry));
         }
     }
 
@@ -771,8 +831,8 @@ fn collect_fights_uncached(cat: &Catalog, meta: Option<&HashMap<String, Meta>>) 
                     let probe = format!("ufc:fn:{}|{}:{adj_yr}{prelim}", pair[0], pair[1]);
                     if let Some(&idx) = key_map.get(&probe) {
                         let ex = &out[idx];
-                        let both_full = ex.entry.date_str.as_deref().map_or(false, |d| d.len() == 10)
-                            && entry.date_str.as_deref().map_or(false, |d| d.len() == 10);
+                        let both_full = ex.entry.date_str.as_deref().is_some_and(|d| d.len() == 10)
+                            && entry.date_str.as_deref().is_some_and(|d| d.len() == 10);
                         let close_enough = !both_full || (ex.entry.sort_ts - entry.sort_ts).abs() <= 60 * 86_400;
                         if close_enough {
                             existing_idx = Some(idx);
@@ -813,7 +873,7 @@ fn collect_fights_uncached(cat: &Catalog, meta: Option<&HashMap<String, Meta>>) 
 
             // Upgrade date_str if the alternate carries an exact YYYY-MM-DD calendar date.
             if let Some(alt_d) = &entry.date_str {
-                let primary_has_full = cf.entry.date_str.as_deref().map_or(false, |d| d.len() == 10);
+                let primary_has_full = cf.entry.date_str.as_deref().is_some_and(|d| d.len() == 10);
                 if alt_d.len() == 10 && !primary_has_full {
                     cf.entry.date_str = Some(alt_d.clone());
                     if cf.entry.year.is_none() {
@@ -881,7 +941,7 @@ fn collect_fights_uncached(cat: &Catalog, meta: Option<&HashMap<String, Meta>>) 
                 if cf.backdrop.is_empty() && !m.bd.is_empty() {
                     cf.backdrop = tmdb_img(&m.bd, "w1280");
                 }
-                let primary_has_full = cf.entry.date_str.as_deref().map_or(false, |d| d.len() == 10);
+                let primary_has_full = cf.entry.date_str.as_deref().is_some_and(|d| d.len() == 10);
                 if !primary_has_full && m.d.len() == 10 {
                     if let Some(ts) = parse_iso_date_ts(&m.d) {
                         cf.entry.date_str = Some(m.d.clone());
@@ -1213,7 +1273,7 @@ pub fn hub(app: &App) -> Value {
             }
         })
         .collect();
-    cont.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at));
+    cont.sort_by_key(|b| std::cmp::Reverse(b.1.updated_at));
     let cont_cards: Vec<Value> = cont
         .into_iter()
         .take(20)
@@ -1451,7 +1511,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
         }
     }
     let mut yc_vec: Vec<(i32, usize)> = yc_map.into_iter().collect();
-    yc_vec.sort_by(|a, b| b.0.cmp(&a.0));
+    yc_vec.sort_by_key(|a| std::cmp::Reverse(a.0));
     let year_counts: Vec<Value> = yc_vec
         .into_iter()
         .map(|(year, count)| json!({ "year": year, "count": count }))
