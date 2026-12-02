@@ -34,7 +34,11 @@
   .primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 700; }
   .primary:active { background: #ffc76f; }
   .pill-on { background: rgba(255, 181, 71, .16); color: var(--accent); border-color: rgba(255, 181, 71, .45); font-weight: 700; }
+  .rec-on { background: rgba(255, 77, 94, .22); color: #ff8a95; border-color: rgba(255, 77, 94, .62); font-weight: 800; }
   .danger-btn { background: rgba(255, 77, 94, .12); color: #ff8a95; border-color: rgba(255, 77, 94, .32); }
+  .sleep-bar { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 8px 0; padding: 8px; border-radius: 12px; background: var(--bg2); border: 1px solid var(--line); }
+  .sleep-bar button { padding: 9px 4px; font-size: 13px; border-radius: 9px; }
+  .toast-pill { position: fixed; left: 50%; bottom: calc(74px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 30; background: rgba(22, 25, 31, .96); color: var(--text); border: 1px solid rgba(255, 181, 71, .4); border-radius: 999px; padding: 8px 15px; font-size: 13px; font-weight: 600; pointer-events: none; box-shadow: 0 8px 24px rgba(0, 0, 0, .6); }
   .hidden { display: none !important; }
   .muted { color: var(--muted); font-size: 13px; }
 
@@ -174,16 +178,39 @@
   </div>
 
   <div class="row hidden" id="rowLive">
-    <button data-k="PageUp" id="chPrevBtn">Ch −</button>
+    <button data-c="zap" data-v="-1" id="chPrevBtn">Ch −</button>
     <button data-c="last" id="lastBtn">⇄ Last ch</button>
-    <button data-k="PageDown" id="chNextBtn">Ch +</button>
+    <button data-c="zap" data-v="1" id="chNextBtn">Ch +</button>
+  </div>
+
+  <div class="row hidden" id="rowDvr">
+    <button data-c="dvr_toggle" id="dvrBtn">● REC</button>
+    <button data-c="go_live" id="goLiveBtn">⚡ Go Live</button>
+  </div>
+
+  <div class="row hidden" id="rowVod">
+    <button data-c="chapter_prev" id="chapPrevBtn">⏮ Prev Ch.</button>
+    <button data-c="chapter_next" id="chapNextBtn">Next Ch. ⏭</button>
+    <button data-c="bookmark_add" id="bmBtn">🔖 Bookmark</button>
+    <button data-c="dock" id="dockBtn">▤ Dock</button>
+    <button data-c="lock4k" id="lock4kBtn">4K Lock</button>
+    <button type="button" id="sleepBtn">⏱ Sleep</button>
+  </div>
+
+  <div class="sleep-bar hidden" id="sleepBar" role="group" aria-label="Sleep timer">
+    <button type="button" data-sleep="off">Off</button>
+    <button type="button" data-sleep="15">15m</button>
+    <button type="button" data-sleep="30">30m</button>
+    <button type="button" data-sleep="45">45m</button>
+    <button type="button" data-sleep="60">60m</button>
   </div>
 
   <div class="row hidden" id="row2">
     <button data-c="subs" id="subsBtn">Subtitles</button>
+    <button data-c="sub_sync" id="subSyncBtn" class="hidden">Sub Sync</button>
     <button data-c="audio" id="audBtn" class="hidden">Audio</button>
-    <button data-k="v" id="nightBtn">Voice</button>
-    <button data-k="p" id="proBtn">Pro Player</button>
+    <button data-c="voice" id="nightBtn">Voice</button>
+    <button data-c="pro" id="proBtn">Pro Player</button>
     <button data-c="next" id="nextBtn" class="hidden">Next ep</button>
     <button data-c="mute" id="muteBtn">Mute</button>
     <button data-c="full">Fullscreen</button>
@@ -246,6 +273,7 @@
   <button data-tab="cont">Continue</button>
   <button data-tab="search">Search</button>
 </nav>
+<div id="toastPill" class="toast-pill hidden" role="status" aria-live="polite"></div>
 
 <script>
 (() => {
@@ -258,15 +286,28 @@
   let sse = null;
   let sseActive = false;
   let sseSupported = true;
+  let sseRetryDelay = 2000;
   let sseRetryT = null;
+  let sseConnGen = 0;
   let pollT = null;
   let failCount = 0;
   let searchCtrl = null;
   let unpairArmT = null;
   let unpairArmed = false;
+  let toastT = null;
+  let localSleepVal = 'off';
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmt = (t) => { t = Math.max(0, Math.floor(t || 0)); const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0'); };
+
+  function showToast(msg) {
+    const el = $('#toastPill');
+    if (!el || !msg) return;
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    clearTimeout(toastT);
+    toastT = setTimeout(() => el.classList.add('hidden'), 2200);
+  }
 
   function setBanner(mode, msg) {
     const b = $('#connBanner');
@@ -297,6 +338,7 @@
   };
 
   function stopLiveSync() {
+    sseConnGen++;
     clearTimeout(pollT); clearTimeout(sseRetryT);
     if (sse) { try { sse.close(); } catch {} sse = null; }
     sseActive = false;
@@ -337,7 +379,7 @@
   };
   $('#code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#pairBtn').click(); });
 
-  $('#unpairBtn').onclick = () => {
+  $('#unpairBtn').onclick = async () => {
     if (!unpairArmed) {
       unpairArmed = true;
       $('#unpairBtn').textContent = 'Tap again to forget this TV';
@@ -354,16 +396,52 @@
     unpairArmed = false;
     $('#unpairBtn').textContent = 'Unpair / Forget TV';
     $('#unpairBtn').classList.remove('danger-btn');
+    const prevTok = token;
     token = '';
     try { localStorage.removeItem('remoteToken'); } catch {}
     showPair();
+    if (prevTok) {
+      fetch('/r/unpair', { method: 'POST', headers: { 'x-remote': prevTok } }).catch(() => {});
+    }
   };
 
   document.querySelectorAll('[data-tab]').forEach((b) => (b.onclick = () => show(b.dataset.tab)));
-  document.querySelectorAll('[data-c]').forEach((b) => (b.onclick = () => cmd(b.dataset.c, b.dataset.v !== undefined ? +b.dataset.v : undefined).then(() => { if (!sseActive) pollOnce(); })));
+  document.querySelectorAll('[data-c]').forEach((b) => (b.onclick = () => {
+    const c = b.dataset.c;
+    const v = b.dataset.v !== undefined ? +b.dataset.v : undefined;
+    cmd(c, v).then(() => {
+      if (c === 'bookmark_add') showToast('🔖 Bookmark saved');
+      else if (c === 'sub_sync') showToast('Subtitle sync triggered');
+      if (!sseActive) pollOnce();
+    });
+  }));
   document.querySelectorAll('[data-k]').forEach((b) => (b.onclick = () => cmd('key', b.dataset.k).then(() => { if (!sseActive) setTimeout(pollOnce, 250); })));
   $('#skip').onclick = () => cmd('skip').then(() => { if (!sseActive) pollOnce(); });
-  $('#undoSkip').onclick = () => cmd('key', 'u').then(() => { if (!sseActive) pollOnce(); });
+  $('#undoSkip').onclick = () => cmd('undo_skip').then(() => { if (!sseActive) pollOnce(); });
+
+  $('#sleepBtn').onclick = () => {
+    $('#sleepBar').classList.toggle('hidden');
+  };
+  document.querySelectorAll('[data-sleep]').forEach((b) => (b.onclick = () => {
+    const raw = b.dataset.sleep;
+    const val = raw === 'off' ? 'off' : +raw;
+    localSleepVal = raw;
+    updateSleepUi(raw, null);
+    $('#sleepBar').classList.add('hidden');
+    cmd('sleep', val).then(() => {
+      showToast(raw === 'off' ? 'Sleep timer: Off' : `Sleep timer: ${raw} min`);
+      if (!sseActive) pollOnce();
+    });
+  }));
+
+  function updateSleepUi(val, label) {
+    const active = val && String(val) !== 'off' && String(val) !== '0';
+    $('#sleepBtn').classList.toggle('pill-on', !!active);
+    $('#sleepBtn').textContent = active ? `⏱ ${label || (String(val) + 'm')}` : '⏱ Sleep';
+    document.querySelectorAll('[data-sleep]').forEach((b) => {
+      b.classList.toggle('pill-on', active ? b.dataset.sleep === String(val) : b.dataset.sleep === 'off');
+    });
+  }
 
   // Seek bar with pointercancel safety
   const seek = $('#seek');
@@ -409,7 +487,9 @@
 
   function render(r) {
     failCount = 0;
-    const p = r.s?.player || (r.s && (r.s.open || r.s.playing) ? r.s : null);
+    const rawP = r.s?.player || (r.s && (r.s.open || r.s.playing) ? r.s : null);
+    // Treat stale browser snapshots (!r.fresh && !p?.pro) as idle so crashed tabs never freeze stale controls.
+    const p = rawP && (r.fresh !== false || !!rawP.pro) ? rawP : null;
     st = p;
     const tvOpen = r.tv !== false || !!p?.pro;
     if (!tvOpen) {
@@ -426,11 +506,14 @@
     $('#np').classList.toggle('hidden', !playing);
     ['ctl', 'row2', 'volRow'].forEach((id) => $('#' + id).classList.toggle('hidden', !playing));
     $('#rowLive').classList.toggle('hidden', !playing || !p.live);
+    $('#rowDvr').classList.toggle('hidden', !playing || !p.live);
+    $('#rowVod').classList.toggle('hidden', !playing || !!p.live);
 
     if (!playing) {
       $('#skipWrap').classList.add('hidden');
       $('#skip').classList.add('hidden');
       $('#undoSkip').classList.add('hidden');
+      $('#sleepBar').classList.add('hidden');
       $('#srcBox').classList.add('hidden');
       $('#audBox').classList.add('hidden');
       return;
@@ -457,11 +540,34 @@
     if (hasSkip) $('#skip').textContent = p.skip;
     $('#undoSkip').classList.toggle('hidden', !hasUndo);
 
+    // Live DVR & Go Live state
+    const isRec = !!(p.dvr || p.dvrRecording);
+    $('#dvrBtn').textContent = isRec ? '■ Stop REC' : '● REC';
+    $('#dvrBtn').classList.toggle('rec-on', isRec);
+
+    // VOD parity pills: Dock, 4K Lock, Sleep Timer
+    $('#dockBtn').classList.toggle('pill-on', !!p.dock);
+    $('#lock4kBtn').classList.toggle('pill-on', !!p.lock4k);
+    if (p.sleepUntil && p.sleepUntil > Date.now()) {
+      const remMin = Math.max(1, Math.ceil((p.sleepUntil - Date.now()) / 60000));
+      localSleepVal = String(remMin);
+      updateSleepUi(localSleepVal, `${remMin}m`);
+    } else if (p.sleep !== undefined) {
+      localSleepVal = p.sleep ? String(p.sleep) : 'off';
+      updateSleepUi(localSleepVal, p.sleepLabel || null);
+    } else if (p.sleepUntil === null) {
+      localSleepVal = 'off';
+      updateSleepUi('off', null);
+    } else {
+      updateSleepUi(localSleepVal, null);
+    }
+
     $('#nextBtn').classList.toggle('hidden', !p.next);
     const hasSubs = p.hasSubs !== undefined ? !!p.hasSubs : !!p.pro;
     $('#subsBtn').classList.toggle('hidden', !hasSubs || !!p.live);
     $('#subsBtn').textContent = p.subs ? 'Subs: ON' : 'Subs: off';
     $('#subsBtn').classList.toggle('pill-on', !!p.subs);
+    $('#subSyncBtn').classList.toggle('hidden', !!p.live || (!hasSubs && !p.subs && !p.pro));
     $('#nightBtn').classList.toggle('pill-on', !!p.night);
     $('#proBtn').classList.toggle('pill-on', !!p.pro);
     $('#proBtn').textContent = p.pro ? 'Pro: ON' : 'Pro Player';
@@ -511,57 +617,111 @@
     }, 2000);
   }
 
-  function connectSse() {
+  function scheduleSseRetry() {
+    clearTimeout(sseRetryT);
+    if (!sseSupported || !token) return;
+    const delay = sseRetryDelay;
+    sseRetryDelay = Math.min(Math.round(sseRetryDelay * 1.8), 30000);
+    sseRetryT = setTimeout(() => {
+      if (!document.hidden && !sseActive && token && sseSupported) connectSse();
+    }, delay);
+  }
+
+  async function connectSse() {
     if (!token || !sseSupported || typeof EventSource === 'undefined') {
       pollOnce();
       schedulePoll();
       return;
     }
+    const gen = ++sseConnGen;
     if (sse) { try { sse.close(); } catch {} sse = null; }
+    sseActive = false;
+
+    // Request a 30s single-use SSE ticket so the long-lived token never appears in URLs.
+    let sseUrl = '';
+    try {
+      const tr = await fetch('/r/ticket', { method: 'POST', headers: { 'x-remote': token } });
+      if (gen !== sseConnGen || !token) return;
+      if (tr.status === 401) { showPair(); return; }
+      if (tr.ok) {
+        const tj = await tr.json().catch(() => ({}));
+        if (tj && tj.ticket) sseUrl = '/r/events?ticket=' + encodeURIComponent(tj.ticket);
+      } else if (tr.status === 404 || tr.status === 501) {
+        // Older server without /r/ticket: fall back temporarily to ?token=
+        sseUrl = '/r/events?token=' + encodeURIComponent(token);
+      } else {
+        setBanner('offline', 'Reconnecting to TV…');
+        pollOnce(); schedulePoll(); scheduleSseRetry();
+        return;
+      }
+    } catch {
+      if (gen !== sseConnGen || !token) return;
+      setBanner('offline', 'Reconnecting to TV…');
+      pollOnce(); schedulePoll(); scheduleSseRetry();
+      return;
+    }
+
+    if (!sseUrl || gen !== sseConnGen) {
+      pollOnce(); schedulePoll(); scheduleSseRetry();
+      return;
+    }
+
     let opened = false;
     try {
-      sse = new EventSource('/r/events?token=' + encodeURIComponent(token));
+      sse = new EventSource(sseUrl);
     } catch {
-      sseSupported = false;
-      pollOnce(); schedulePoll();
+      pollOnce(); schedulePoll(); scheduleSseRetry();
       return;
     }
     sse.onopen = () => {
+      if (gen !== sseConnGen) { try { sse.close(); } catch {} return; }
       opened = true;
       sseActive = true;
+      sseRetryDelay = 2000;
       failCount = 0;
       clearTimeout(pollT);
+      clearTimeout(sseRetryT);
       setBanner(null);
     };
     sse.onmessage = (ev) => {
+      if (gen !== sseConnGen) return;
       try { render(JSON.parse(ev.data)); } catch {}
     };
     sse.onerror = async () => {
+      if (gen !== sseConnGen) return;
       const wasOpen = opened;
       if (sse) { try { sse.close(); } catch {} sse = null; }
       sseActive = false;
       if (!wasOpen) {
-        // Check if /r/events is 404 (not yet supported) or 401 (unpaired) vs network down
+        // Only disable SSE permanently on explicit HTTP 404/501 from /r/events; NEVER on transient disconnects!
+        const ac = new AbortController();
+        const pt = setTimeout(() => ac.abort(), 3000);
         try {
-          const probe = await fetch('/r/state', { headers: { 'x-remote': token } });
-          if (probe.status === 401) { showPair(); return; }
-          if (probe.ok) {
-            sseSupported = false; // Server is online but /r/events isn't available yet -> 2s polling
-            render(await probe.json());
+          const probe = await fetch('/r/events', { headers: { 'x-remote': token }, signal: ac.signal });
+          clearTimeout(pt);
+          const status = probe.status;
+          ac.abort();
+          if (gen !== sseConnGen) return;
+          if (status === 401) { showPair(); return; }
+          if (status === 404 || status === 501) {
+            sseSupported = false;
+            pollOnce();
             schedulePoll();
             return;
           }
-        } catch {}
+        } catch {
+          clearTimeout(pt);
+        }
       }
       setBanner('offline', 'Reconnecting to TV…');
       pollOnce();
       schedulePoll();
-      clearTimeout(sseRetryT);
-      if (sseSupported && token) sseRetryT = setTimeout(() => { if (!document.hidden && !sseActive) connectSse(); }, 8000);
+      scheduleSseRetry();
     };
   }
 
   function startSync() {
+    sseRetryDelay = 2000;
     stopLiveSync();
     pollOnce();
     connectSse();
@@ -569,11 +729,12 @@
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && token) {
+      sseRetryDelay = 2000;
       if (!sseActive) startSync();
       else pollOnce();
     }
   });
-  window.addEventListener('online', () => { if (token) startSync(); });
+  window.addEventListener('online', () => { if (token) { sseRetryDelay = 2000; startSync(); } });
   window.addEventListener('offline', () => { if (token) setBanner('offline', 'Phone is offline — waiting for Wi-Fi…'); });
 
   // Episode picker modal for Series

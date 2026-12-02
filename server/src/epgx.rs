@@ -3,7 +3,8 @@
 // and match them to channels missing EPG data. Matched channels get the extra guide's id ("x:<id>"),
 // so the guide, now/next, Tonight and sports pages all pick it up automatically.
 use crate::app::App;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SOURCES: &[&str] = &["https://epgshare01.online/epgshare01/epg_ripper_AU1.xml.gz"];
@@ -85,6 +86,172 @@ fn channel_country(title: &str, cat_name: &str) -> String {
     crate::guide::country_tag(title)
 }
 
+#[derive(Default)]
+struct ChannelIndex {
+    names_any: HashMap<String, String>,
+    compact_any: HashMap<String, String>,
+    names_by_cc: HashMap<(String, String), String>,
+    compact_by_cc: HashMap<(String, String), String>,
+    known_ccs: HashSet<String>,
+}
+
+impl ChannelIndex {
+    fn insert(&mut self, cid: &str, cc: &str, dn: String) {
+        if dn.is_empty() {
+            return;
+        }
+        let compact = dn.replace(' ', "");
+        self.names_any.entry(dn.clone()).or_insert_with(|| cid.to_string());
+        if !compact.is_empty() {
+            self.compact_any.entry(compact.clone()).or_insert_with(|| cid.to_string());
+        }
+        if !cc.is_empty() {
+            self.known_ccs.insert(cc.to_string());
+            self.names_by_cc.entry((cc.to_string(), dn)).or_insert_with(|| cid.to_string());
+            if !compact.is_empty() {
+                self.compact_by_cc.entry((cc.to_string(), compact)).or_insert_with(|| cid.to_string());
+            }
+        }
+    }
+
+    fn lookup<'a>(&'a self, ch_cc: &str, is_anz: bool, national: bool, n: &str, tries: &[String]) -> Option<&'a String> {
+        let compact = if national { String::new() } else { n.replace(' ', "") };
+        if !ch_cc.is_empty() {
+            if let Some(hit) = tries.iter().find_map(|t| self.names_by_cc.get(&(ch_cc.to_string(), t.clone()))) {
+                return Some(hit);
+            }
+            if !national && !compact.is_empty() {
+                if let Some(hit) = self.compact_by_cc.get(&(ch_cc.to_string(), compact.clone())) {
+                    return Some(hit);
+                }
+            }
+        }
+        if is_anz || ch_cc.is_empty() || !self.known_ccs.contains(ch_cc) {
+            if let Some(hit) = tries.iter().find_map(|t| self.names_any.get(t)) {
+                return Some(hit);
+            }
+            if !national && !compact.is_empty() {
+                return self.compact_any.get(&compact);
+            }
+        }
+        None
+    }
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    let end = hay.len() - needle.len();
+    while i <= end {
+        if hay[i] == first && &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_channel_id(open_tag: &str) -> Option<String> {
+    let c = crate::re!(r#"(?i)\bid\s*=\s*(?:"([^"]+)"|'([^']+)')"#).captures(open_tag)?;
+    let raw = c.get(1).or_else(|| c.get(2))?.as_str();
+    let cid = crate::sports::decode_xml_entities(raw);
+    (!cid.is_empty()).then_some(cid)
+}
+
+/// Stream-parse `<channel id="...">...</channel>` blocks from an XMLTV reader without loading
+/// the full 100+ MB file into RAM.
+fn parse_channels_reader<R: Read>(mut reader: R, src_hint: &str, index: &mut ChannelIndex) {
+    const OPEN: &[u8] = b"<channel";
+    const CLOSE: &[u8] = b"</channel>";
+    const MAX_BLOCK: usize = 64 * 1024;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 64 * 1024];
+    let mut eof = false;
+
+    loop {
+        if !eof {
+            match reader.read(&mut chunk) {
+                Ok(0) => eof = true,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+
+        let mut cursor = 0usize;
+        while cursor < buf.len() {
+            let Some(rel_open) = find_bytes(&buf[cursor..], OPEN) else {
+                let keep = if eof { 0 } else { (OPEN.len() - 1).min(buf.len() - cursor) };
+                cursor = buf.len() - keep;
+                break;
+            };
+            let open_pos = cursor + rel_open;
+            let after_open = open_pos + OPEN.len();
+            if after_open >= buf.len() {
+                cursor = if eof { buf.len() } else { open_pos };
+                break;
+            }
+            let delim = buf[after_open];
+            if !matches!(delim, b' ' | b'\t' | b'\r' | b'\n' | b'>') {
+                cursor = after_open;
+                continue;
+            }
+
+            let mut tag_end = None;
+            let mut in_quote: u8 = 0;
+            let mut j = after_open;
+            while j < buf.len() {
+                let b = buf[j];
+                if in_quote != 0 {
+                    if b == in_quote { in_quote = 0; }
+                } else if b == b'"' || b == b'\'' {
+                    in_quote = b;
+                } else if b == b'>' {
+                    tag_end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            let Some(gt_pos) = tag_end else {
+                cursor = if eof || buf.len() - open_pos > MAX_BLOCK { buf.len() } else { open_pos };
+                break;
+            };
+
+            if gt_pos > open_pos && buf[gt_pos - 1] == b'/' {
+                cursor = gt_pos + 1;
+                continue;
+            }
+
+            let Some(rel_close) = find_bytes(&buf[gt_pos + 1..], CLOSE) else {
+                cursor = if eof || buf.len() - open_pos > MAX_BLOCK { buf.len() } else { open_pos };
+                break;
+            };
+            let close_pos = gt_pos + 1 + rel_close;
+
+            let open_str = String::from_utf8_lossy(&buf[open_pos..=gt_pos]);
+            if let Some(cid) = extract_channel_id(&open_str) {
+                let cc = infer_epg_country(&cid, src_hint);
+                let body = String::from_utf8_lossy(&buf[gt_pos + 1..close_pos]);
+                for d in crate::re!(r"(?is)<display-name[^>]*>([\s\S]*?)</display-name>").captures_iter(&body) {
+                    let dn = norm(&crate::sports::decode_xml_entities(&d[1]));
+                    index.insert(&cid, &cc, dn);
+                }
+            }
+
+            cursor = close_pos + CLOSE.len();
+        }
+
+        if cursor > 0 {
+            buf.drain(..cursor);
+        }
+        if eof {
+            break;
+        }
+    }
+}
+
 /// Map provider stream id -> "x:<extra guide channel id>" for channels missing EPG.
 /// When only the default AU feed is active, matches AU/NZ channels; when custom `extraEpg` URLs
 /// are configured, generalizes to ALL English/sports channels missing EPG (matching country first).
@@ -92,26 +259,14 @@ pub fn compute(app: &App) -> HashMap<i64, String> {
     let custom = has_custom_sources(app);
     let src_urls = sources(app);
     let city = { let c = app.cfg.str("city"); if c.is_empty() { "sydney".to_string() } else { c.to_lowercase() } };
-    let mut names_any: HashMap<String, String> = HashMap::new();
-    let mut names_by_cc: HashMap<(String, String), String> = HashMap::new(); // (CC, norm_name) -> id
+    let mut index = ChannelIndex::default();
 
     for (idx, f) in files(&app.data).iter().enumerate() {
         let src_hint = src_urls.get(idx).map(String::as_str).unwrap_or("");
-        let Ok(x) = std::fs::read_to_string(f) else { continue };
-        for c in crate::re!(r#"<channel\s+id="([^"]+)"[^>]*>([\s\S]*?)</channel>"#).captures_iter(&x) {
-            let cid = crate::sports::decode_xml_entities(&c[1]);
-            let cc = infer_epg_country(&cid, src_hint);
-            for d in crate::re!(r"<display-name[^>]*>([\s\S]*?)</display-name>").captures_iter(&c[2]) {
-                let dn = norm(&crate::sports::decode_xml_entities(&d[1]));
-                if dn.is_empty() { continue; }
-                names_any.entry(dn.clone()).or_insert_with(|| cid.clone());
-                if !cc.is_empty() {
-                    names_by_cc.entry((cc.clone(), dn)).or_insert_with(|| cid.clone());
-                }
-            }
-        }
+        let Ok(file) = std::fs::File::open(f) else { continue };
+        parse_channels_reader(BufReader::with_capacity(64 * 1024, file), src_hint, &mut index);
     }
-    if names_any.is_empty() { return HashMap::new(); }
+    if index.names_any.is_empty() { return HashMap::new(); }
 
     let cat = app.catalog();
     let have = app.epg.read().unwrap().clone();
@@ -146,28 +301,7 @@ pub fn compute(app: &App) -> HashMap<i64, String> {
             vec![n.clone(), base.clone(), base.replace(' ', "")]
         };
 
-        // Country-specific extra EPG match first, then global fallback (when untagged or country-compatible)
-        let mut hit: Option<&String> = None;
-        if !ch_cc.is_empty() {
-            hit = tries.iter().find_map(|t| names_by_cc.get(&(ch_cc.clone(), t.clone())));
-            if hit.is_none() && !national {
-                let compact = n.replace(' ', "");
-                hit = names_by_cc.iter()
-                    .find(|((cc, k), _)| cc == &ch_cc && k.replace(' ', "") == compact)
-                    .map(|(_, v)| v);
-            }
-        }
-        if hit.is_none() && (is_anz || ch_cc.is_empty() || !names_by_cc.keys().any(|(cc, _)| cc == &ch_cc)) {
-            hit = tries.iter().find_map(|t| names_any.get(t)).or_else(|| {
-                if national {
-                    None
-                } else {
-                    let compact = n.replace(' ', "");
-                    names_any.iter().find(|(k, _)| k.replace(' ', "") == compact).map(|(_, v)| v)
-                }
-            });
-        }
-        if let Some(id) = hit {
+        if let Some(id) = index.lookup(&ch_cc, is_anz, national, &n, &tries) {
             out.insert(ch.id, format!("x:{id}"));
         }
     }
@@ -187,4 +321,47 @@ pub fn save_aliases(data: &Path, m: &HashMap<i64, String>) -> bool {
         let _ = crate::store::atomic_write(&alias_path(data), &bytes);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_channel_parser_and_o1_index_handle_small_chunks_and_compact_lookup() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <channel id="fox.footy.au">
+    <display-name lang="en">Fox Footy HD</display-name>
+    <display-name>FOX SPORTS 504</display-name>
+  </channel>
+  <channel id='sky.sports.uk'>
+    <display-name>Sky Sports &amp; Main Event</display-name>
+  </channel>
+  <channel id="empty.ch" />
+  <programme start="20261120120000 +0000" stop="20261120130000 +0000" channel="fox.footy.au">
+    <title>AFL Replay</title>
+  </programme>
+</tv>"#;
+        let mut idx = ChannelIndex::default();
+        // Tiny 19-byte BufReader forces tags to split across reads!
+        let reader = BufReader::with_capacity(19, std::io::Cursor::new(xml.as_bytes()));
+        parse_channels_reader(reader, "https://example.com/epg_ripper_AU1.xml.gz", &mut idx);
+
+        // Exact AU lookup
+        let hit_au = idx.lookup("AU", true, false, "fox footy", &["fox footy".into()]);
+        assert_eq!(hit_au.map(String::as_str), Some("fox.footy.au"));
+
+        // Compact (spaceless) O(1) country lookup ("foxfooty" -> "fox footy")
+        let hit_compact = idx.lookup("AU", true, false, "foxfooty", &["foxfooty".into()]);
+        assert_eq!(hit_compact.map(String::as_str), Some("fox.footy.au"));
+
+        // Single-quoted channel id & XML entity decoding
+        let hit_uk = idx.lookup("UK", false, false, "sky sports main event", &["sky sports main event".into()]);
+        assert_eq!(hit_uk.map(String::as_str), Some("sky.sports.uk"));
+
+        // National flag blocks compact fallback
+        let miss_nat = idx.lookup("AU", true, true, "foxfooty", &["nonexistent".into()]);
+        assert_eq!(miss_nat, None);
+    }
 }

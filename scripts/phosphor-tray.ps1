@@ -1,6 +1,7 @@
 # Phosphor system tray companion (lightweight WinForms NotifyIcon).
-# Zero UI-thread blocking (all HTTP checks/POSTs run on ThreadPool), leak-free GDI icon handling,
-# consistent Edge --app launch, graceful shutdown, state backup, and dynamic Windows media keys while mpv plays.
+# Zero UI-thread blocking (all HTTP checks/POSTs, backups, restarts, and shutdowns run on ThreadPool),
+# path-scoped process tree management, config.json port support, leak-free GDI icon handling,
+# consistent Edge --app launch, 14-day store.rs-compatible offline backups, and dynamic Windows media keys while mpv plays.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -14,6 +15,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -21,8 +23,76 @@ using System.Threading;
 using System.Windows.Forms;
 
 public static class TvTrayNative {
+    public const int WM_TRAY_NOTIFY = 0x8001; // WM_APP + 1
+    public const int WM_TRAY_EXIT   = 0x8002; // WM_APP + 2
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr hProcess, int flags, StringBuilder exeName, ref int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static string TryGetProcessPath(int pid) {
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return null;
+        try {
+            int size = 1024;
+            var sb = new StringBuilder(size);
+            if (QueryFullProcessImageName(h, 0, sb, ref size)) {
+                return sb.ToString();
+            }
+            return null;
+        } finally {
+            CloseHandle(h);
+        }
+    }
+
+    public static List<int> GetScopedServerPids(string tvDir) {
+        var pids = new List<int>();
+        string target = Path.GetFullPath(Path.Combine(tvDir, "phosphor-server.exe"));
+        foreach (var p in Process.GetProcessesByName("phosphor-server")) {
+            try {
+                string path = TryGetProcessPath(p.Id);
+                if (!string.IsNullOrEmpty(path) &&
+                    string.Equals(Path.GetFullPath(path), target, StringComparison.OrdinalIgnoreCase)) {
+                    pids.Add(p.Id);
+                }
+            } catch {
+            } finally {
+                try { p.Dispose(); } catch { }
+            }
+        }
+        return pids;
+    }
+
+    public static void KillProcessTree(int pid) {
+        try {
+            using (var tk = Process.Start(new ProcessStartInfo {
+                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "taskkill.exe"),
+                Arguments = "/PID " + pid + " /T /F",
+                CreateNoWindow = true,
+                UseShellExecute = false
+            })) {
+                if (tk != null) tk.WaitForExit(3000);
+            }
+        } catch {
+            try {
+                using (var p = Process.GetProcessById(pid)) {
+                    p.Kill();
+                }
+            } catch { }
+        }
+    }
 }
 
 public class TvStatusSnapshot {
@@ -32,9 +102,15 @@ public class TvStatusSnapshot {
     public string MpvJson;
 }
 
+public class TvNoticeItem {
+    public string Message;
+    public bool IsWarning;
+}
+
 public class TvAsyncClient {
     private readonly string _baseUrl;
     private readonly object _lock = new object();
+    private readonly Queue<TvNoticeItem> _notices = new Queue<TvNoticeItem>();
     private int _inflight = 0;
     private int _seq = 0;
     private bool _online = false;
@@ -43,6 +119,21 @@ public class TvAsyncClient {
 
     public TvAsyncClient(string baseUrl) {
         _baseUrl = baseUrl;
+    }
+
+    public void QueueNotice(string message, bool isWarning, IntPtr notifyHwnd) {
+        lock (_lock) {
+            _notices.Enqueue(new TvNoticeItem { Message = message, IsWarning = isWarning });
+        }
+        if (notifyHwnd != IntPtr.Zero) {
+            TvTrayNative.PostMessage(notifyHwnd, (uint)TvTrayNative.WM_TRAY_NOTIFY, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
+    public TvNoticeItem DequeueNotice() {
+        lock (_lock) {
+            return _notices.Count > 0 ? _notices.Dequeue() : null;
+        }
     }
 
     public void RequestPoll() {
@@ -90,17 +181,21 @@ public class TvAsyncClient {
         });
     }
 
+    public void StopServerGracefullySync(string tvDir) {
+        PostSync("/api/shutdown", "{}", 3000);
+        for (int i = 0; i < 12; i++) {
+            if (TvTrayNative.GetScopedServerPids(tvDir).Count == 0) return;
+            Thread.Sleep(400);
+        }
+        foreach (int pid in TvTrayNative.GetScopedServerPids(tvDir)) {
+            TvTrayNative.KillProcessTree(pid);
+        }
+    }
+
     public void RestartServerAsync(string tvDir, string watchdogPath) {
         ThreadPool.QueueUserWorkItem(_ => {
             try {
-                PostSync("/api/shutdown", "{}", 3000);
-                for (int i = 0; i < 12; i++) {
-                    if (Process.GetProcessesByName("phosphor-server").Length == 0) break;
-                    Thread.Sleep(400);
-                }
-                foreach (var p in Process.GetProcessesByName("phosphor-server")) {
-                    try { p.Kill(); } catch { }
-                }
+                StopServerGracefullySync(tvDir);
                 Thread.Sleep(400);
                 if (File.Exists(watchdogPath)) {
                     Process.Start(new ProcessStartInfo {
@@ -124,6 +219,56 @@ public class TvAsyncClient {
             } catch { }
             Thread.Sleep(1200);
             RequestPoll();
+        });
+    }
+
+    public void BackupAsync(string tvDir, string statePath, IntPtr notifyHwnd) {
+        ThreadPool.QueueUserWorkItem(_ => {
+            try {
+                bool apiOk = PostSync("/api/backup", "{}", 2500);
+                if (apiOk) {
+                    QueueNotice("State backup saved.", false, notifyHwnd);
+                    return;
+                }
+                if (File.Exists(statePath)) {
+                    string bakDir = Path.Combine(tvDir, "data", "backups");
+                    Directory.CreateDirectory(bakDir);
+                    string dayStamp = DateTime.Now.ToString("yyyy-MM-dd");
+                    string dest = Path.Combine(bakDir, "state-" + dayStamp + ".json");
+                    string tmp = Path.Combine(bakDir, ".state-" + dayStamp + "." + Process.GetCurrentProcess().Id + ".tmp");
+                    File.Copy(statePath, tmp, true);
+                    if (File.Exists(dest)) {
+                        File.Replace(tmp, dest, null);
+                    } else {
+                        File.Move(tmp, dest);
+                    }
+                    // Keep newest 14 daily backups (matching store.rs BACKUP_KEEP_DAYS)
+                    var files = new DirectoryInfo(bakDir)
+                        .GetFiles("state-????-??-??.json")
+                        .OrderByDescending(f => f.Name, StringComparer.OrdinalIgnoreCase)
+                        .Skip(14)
+                        .ToList();
+                    foreach (var old in files) {
+                        try { old.Delete(); } catch { }
+                    }
+                    QueueNotice("Saved data\\backups\\state-" + dayStamp + ".json", false, notifyHwnd);
+                } else {
+                    QueueNotice("data\\state.json not found.", true, notifyHwnd);
+                }
+            } catch {
+                QueueNotice("Could not back up state.", true, notifyHwnd);
+            }
+        });
+    }
+
+    public void QuitAllAsync(string tvDir, IntPtr notifyHwnd) {
+        ThreadPool.QueueUserWorkItem(_ => {
+            try {
+                StopServerGracefullySync(tvDir);
+            } catch { }
+            if (notifyHwnd != IntPtr.Zero) {
+                TvTrayNative.PostMessage(notifyHwnd, (uint)TvTrayNative.WM_TRAY_EXIT, IntPtr.Zero, IntPtr.Zero);
+            }
         });
     }
 
@@ -205,6 +350,8 @@ public class TvMediaHotkeyWindow : NativeWindow, IDisposable {
     private bool _disposed = false;
 
     public event EventHandler<TvHotkeyEventArgs> HotkeyPressed;
+    public event EventHandler TrayNoticeAvailable;
+    public event EventHandler TrayExitRequested;
 
     public bool IsActive { get { return _active; } }
 
@@ -254,6 +401,12 @@ public class TvMediaHotkeyWindow : NativeWindow, IDisposable {
             if (handler != null) {
                 handler(this, new TvHotkeyEventArgs(m.WParam.ToInt32()));
             }
+        } else if (m.Msg == TvTrayNative.WM_TRAY_NOTIFY) {
+            EventHandler handler = TrayNoticeAvailable;
+            if (handler != null) handler(this, EventArgs.Empty);
+        } else if (m.Msg == TvTrayNative.WM_TRAY_EXIT) {
+            EventHandler handler = TrayExitRequested;
+            if (handler != null) handler(this, EventArgs.Empty);
         }
         base.WndProc(ref m);
     }
@@ -271,7 +424,17 @@ public class TvMediaHotkeyWindow : NativeWindow, IDisposable {
 }
 
 $tvDir = if (Test-Path (Join-Path $PSScriptRoot "phosphor-server.exe")) { $PSScriptRoot } else { Split-Path -Parent $PSScriptRoot }
-$base = "http://127.0.0.1:7878"
+$port = 7878
+$cfgPath = Join-Path $tvDir "config.json"
+if (Test-Path -LiteralPath $cfgPath) {
+  try {
+    $cfgObj = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($cfgObj.port -and ([int]$cfgObj.port -ge 1) -and ([int]$cfgObj.port -le 65535)) {
+      $port = [int]$cfgObj.port
+    }
+  } catch {}
+}
+$base = "http://127.0.0.1:$port"
 $startupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
 $startupLnk = Join-Path $startupDir "Phosphor Tray.lnk"
 $vbsTrayPath = Join-Path $tvDir "Start Phosphor Tray.vbs"
@@ -318,6 +481,7 @@ $script:lastSeq = -1
 $script:isOnline = $false
 $script:isMpv = $false
 $script:isStreaming = $false
+$script:quitting = $false
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = $icon
@@ -371,15 +535,6 @@ function Launch-TvApp {
   }
 }
 
-function Stop-TvServerGracefully {
-  $http.PostSync("/api/shutdown", "{}", 3000) | Out-Null
-  for ($i = 0; $i -lt 10; $i++) {
-    if (-not (Get-Process -Name "phosphor-server" -ErrorAction SilentlyContinue)) { return }
-    Start-Sleep -Milliseconds 400
-  }
-  Get-Process -Name "phosphor-server" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-}
-
 $openApp = { Launch-TvApp }
 $tray.Add_DoubleClick($openApp)
 $miOpen.Add_Click($openApp)
@@ -421,26 +576,7 @@ $miLog.Add_Click({
 })
 
 $miBackup.Add_Click({
-  try {
-    $apiOk = $http.PostSync("/api/backup", "{}", 2500)
-    $msg = "State backup saved."
-    if (-not $apiOk) {
-      if (Test-Path -LiteralPath $statePath) {
-        $bakDir = Join-Path $tvDir "data\backups"
-        if (-not (Test-Path -LiteralPath $bakDir)) { New-Item -ItemType Directory -Path $bakDir -Force | Out-Null }
-        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-        $dest = Join-Path $bakDir "state-$stamp.json"
-        Copy-Item -LiteralPath $statePath -Destination $dest -Force
-        Get-ChildItem -LiteralPath $bakDir -Filter "state-*.json" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 10 | Remove-Item -Force -ErrorAction SilentlyContinue
-        $msg = "Saved data\backups\state-$stamp.json"
-      } else {
-        $msg = "data\state.json not found."
-      }
-    }
-    $tray.ShowBalloonTip(2500, "Phosphor", $msg, [System.Windows.Forms.ToolTipIcon]::Info)
-  } catch {
-    $tray.ShowBalloonTip(2500, "Phosphor", "Could not back up state.", [System.Windows.Forms.ToolTipIcon]::Warning)
-  }
+  $http.BackupAsync($tvDir, $statePath, $hk.Handle)
 })
 
 $menu.Add_Opening({
@@ -486,10 +622,28 @@ $miQuitTray.Add_Click({
 })
 
 $miQuitAll.Add_Click({
+  if ($script:quitting) { return }
+  $script:quitting = $true
   $timer.Stop()
   $hk.SetActive($false)
+  $miQuitAll.Enabled = $false
+  $miRestart.Enabled = $false
   $tray.Text = "Phosphor: Shutting down..."
-  Stop-TvServerGracefully
+  $http.QuitAllAsync($tvDir, $hk.Handle)
+})
+
+$hk.Add_TrayNoticeAvailable({
+  while ($true) {
+    $n = $http.DequeueNotice()
+    if ($null -eq $n) { break }
+    $iconKind = if ($n.IsWarning) { [System.Windows.Forms.ToolTipIcon]::Warning } else { [System.Windows.Forms.ToolTipIcon]::Info }
+    $tray.ShowBalloonTip(2500, "Phosphor", $n.Message, $iconKind)
+  }
+})
+
+$hk.Add_TrayExitRequested({
+  $timer.Stop()
+  $hk.SetActive($false)
   $tray.Visible = $false
   [System.Windows.Forms.Application]::Exit()
 })
@@ -508,6 +662,7 @@ $hk.Add_HotkeyPressed({
 })
 
 $applySnapshot = {
+  if ($script:quitting) { return }
   $snap = $http.GetSnapshot()
   if ($snap.Seq -ne $script:lastSeq) {
     $script:lastSeq = $snap.Seq

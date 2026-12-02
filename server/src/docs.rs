@@ -279,13 +279,21 @@ impl DocEntry {
     }
 }
 
+fn item_has_clean_uhd(it: &Item) -> bool {
+    (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd)
+}
+
 fn doc_pool(app: &App) -> Vec<DocEntry> {
     let cat = app.catalog();
+    let hide_cams = crate::discover::hide_cams_enabled(app);
     let db = app.meta.read().unwrap();
     let mut out: Vec<DocEntry> = Vec::new();
     for (kind, mt, list) in [("movie", "movie", &cat.movies), ("series", "tv", &cat.series)] {
         for it in list {
             if !it.en || it.sport {
+                continue;
+            }
+            if hide_cams && crate::showcase::is_cam_only(app, it) {
                 continue;
             }
             let cat_name = cat.cat_name(kind, &it.cat);
@@ -308,7 +316,7 @@ fn doc_pool(app: &App) -> Vec<DocEntry> {
             );
             let platforms = cat.item_platforms(it);
             let countries = item_countries(it, meta);
-            let is_uhd = it.uhd || it.variants.iter().any(|v| v.uhd);
+            let is_uhd = item_has_clean_uhd(it);
             out.push(DocEntry {
                 item: it.clone(),
                 meta: meta.cloned(),
@@ -430,8 +438,8 @@ pub async fn page(app: Arc<App>) -> Value {
     let pool = doc_pool(&app);
     let hide = hidden_ratings(&app);
     let (topics_facet, platforms_facet, countries_facet, movies_cnt, series_cnt, uhd_cnt) = {
-        let all_refs: Vec<&DocEntry> = pool.iter().collect();
-        compute_facets(&all_refs)
+        let vis_refs: Vec<&DocEntry> = pool.iter().filter(|e| !e.hidden(&hide)).collect();
+        compute_facets(&vis_refs)
     };
 
     let mut by_key: HashMap<(&'static str, i64), usize> = HashMap::with_capacity(pool.len());
@@ -752,12 +760,16 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
     let per = get("per").parse::<usize>().unwrap_or(60).clamp(1, 120);
 
     let seen = if unwatched { Some(watched_set(app)) } else { None };
+    let hide = hidden_ratings(app);
     let pool = doc_pool(app);
     let cat = app.catalog();
 
     let mut matched: Vec<&DocEntry> = pool
         .iter()
         .filter(|e| {
+            if e.hidden(&hide) {
+                return false;
+            }
             // kind
             match kind.as_str() {
                 "movie" if e.item.k != "m" => return false,
@@ -1074,5 +1086,31 @@ mod tests {
         let average_pop = Meta { va: 7.4, vc: 1000, ..Default::default() };
         assert!(doc_bayes(&acclaimed) > doc_bayes(&tiny_votes));
         assert!(doc_bayes(&acclaimed) > doc_bayes(&average_pop));
+    }
+
+    #[test]
+    fn doc_clean_uhd_excludes_cam_variants() {
+        let cam_uhd = Item { k: "m", id: 1, cam: true, uhd: true, ..Default::default() };
+        assert!(!item_has_clean_uhd(&cam_uhd));
+
+        let cam_variant_uhd = Item {
+            k: "m",
+            id: 2,
+            cam: false,
+            uhd: false,
+            variants: vec![crate::catalog::Variant { id: 3, cam: true, uhd: true, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(!item_has_clean_uhd(&cam_variant_uhd));
+
+        let clean_variant_uhd = Item {
+            k: "m",
+            id: 4,
+            cam: true,
+            uhd: true,
+            variants: vec![crate::catalog::Variant { id: 5, cam: false, uhd: true, ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(item_has_clean_uhd(&clean_variant_uhd));
     }
 }

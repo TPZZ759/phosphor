@@ -2,7 +2,7 @@
 use crate::app::{App, Prog};
 use crate::re;
 use crate::util::now_ms;
-use chrono::{Datelike, NaiveDate, TimeZone};
+use chrono::{Datelike, NaiveDate, TimeZone, Timelike};
 use chrono_tz::Tz;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -74,6 +74,17 @@ fn month(m: &str) -> Option<u32> {
         .iter()
         .position(|x| m.to_lowercase().starts_with(x))
         .map(|x| x as u32)
+}
+
+/// Expected broadcast window (including overtime grace) for a league/sport in milliseconds.
+pub(crate) fn event_duration_ms(league: &str) -> i64 {
+    if re!(r"Tennis|Cricket|Golf").is_match(league) {
+        8 * 3_600_000
+    } else if re!(r"UFC|Boxing|Wrestling|F1|Racing").is_match(league) {
+        6 * 3_600_000
+    } else {
+        3_600_000 * 9 / 2 // 4.5h
+    }
 }
 
 pub fn league_of(s: &str) -> String {
@@ -218,7 +229,10 @@ pub(crate) fn parse_event_at(name: &str, cat: &str, ref_ms: i64) -> Option<Parse
                     }
                 }
             } else if let Some(b) = base {
-                if b < ref_ms - 14 * 3_600_000 { start = Some(b + 86_400_000); }
+                let dur = event_duration_ms(&league_of(&format!("{cat} {name}")));
+                if b + dur < ref_ms {
+                    start = Some(b + 86_400_000);
+                }
             }
         }
     }
@@ -265,13 +279,7 @@ pub fn events(app: &App, raw: bool) -> Arc<Vec<Event>> {
         let cname = cat.cat_name("live", &ch.cat);
         let Some(ev) = parse_event(&ch.title, &cname) else { continue };
         // Generous overtime grace: 8h for Tennis/Cricket/Golf, 6h for Fight/Racing cards, 4.5h for team sports.
-        let dur = if re!(r"Tennis|Cricket|Golf").is_match(&ev.league) {
-            8 * 3_600_000
-        } else if re!(r"UFC|Boxing|Wrestling|F1|Racing").is_match(&ev.league) {
-            6 * 3_600_000
-        } else {
-            3_600_000 * 9 / 2
-        };
+        let dur = event_duration_ms(&ev.league);
         let mut status = "listed";
         if let Some(st) = ev.start {
             if now >= st - 600_000 && now < st + dur { status = "live"; }
@@ -828,5 +836,42 @@ mod tests {
         assert_eq!(parse_xmltv_ts("20261120120000 -🔥00"), base_utc);
         assert_eq!(parse_xmltv_ts("20261120120000 +1€00"), base_utc);
         assert_eq!(parse_xmltv_ts("20261120120000 +10€"), base_utc);
+    }
+
+    #[test]
+    fn time_only_events_roll_over_24h_with_zero_dead_zone() {
+        // 2026-04-10 22:00 EDT (2026-04-11 02:00 UTC)
+        let ref_ms = ET
+            .with_ymd_and_hms(2026, 4, 10, 22, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+
+        // 1. 12:30pm ET (9.5h ago — previously vanished in the 4.5h..14h dead zone!) -> shifts to tomorrow 12:30pm ET
+        let p_dead = parse_event_at("EPL: Arsenal vs Chelsea 12:30pm ET", "US | SOCCER", ref_ms).unwrap();
+        let dt_dead = chrono::DateTime::from_timestamp_millis(p_dead.start.unwrap()).unwrap().with_timezone(&ET);
+        assert_eq!((dt_dead.year(), dt_dead.month(), dt_dead.day(), dt_dead.hour(), dt_dead.minute()), (2026, 4, 11, 12, 30));
+
+        // 2. 5:00pm ET team sport (5h ago > 4.5h dur) -> shifts to tomorrow 5:00pm ET
+        let p_past = parse_event_at("NBA: Lakers vs Celtics 5:00pm ET", "US | NBA", ref_ms).unwrap();
+        let dt_past = chrono::DateTime::from_timestamp_millis(p_past.start.unwrap()).unwrap().with_timezone(&ET);
+        assert_eq!((dt_past.day(), dt_past.hour()), (11, 17));
+
+        // 3. 7:00pm ET team sport (3h ago < 4.5h dur) -> stays today (still live!)
+        let p_live = parse_event_at("NBA: Knicks vs Heat 7:00pm ET", "US | NBA", ref_ms).unwrap();
+        let dt_live = chrono::DateTime::from_timestamp_millis(p_live.start.unwrap()).unwrap().with_timezone(&ET);
+        assert_eq!((dt_live.day(), dt_live.hour()), (10, 19));
+        let st_live = p_live.start.unwrap();
+        assert!(ref_ms >= st_live - 600_000 && ref_ms < st_live + event_duration_ms(&p_live.league));
+
+        // 4. 5:00pm ET UFC card (5h ago < 6h fight-card dur) -> stays today (still live!)
+        let p_ufc_live = parse_event_at("UFC: Fighter A vs Fighter B 5:00pm ET", "US | UFC", ref_ms).unwrap();
+        let dt_ufc_live = chrono::DateTime::from_timestamp_millis(p_ufc_live.start.unwrap()).unwrap().with_timezone(&ET);
+        assert_eq!((dt_ufc_live.day(), dt_ufc_live.hour()), (10, 17));
+
+        // 5. 3:00pm ET UFC card (7h ago > 6h fight-card dur) -> rolls over to tomorrow
+        let p_ufc_next = parse_event_at("UFC: Fighter A vs Fighter B 3:00pm ET", "US | UFC", ref_ms).unwrap();
+        let dt_ufc_next = chrono::DateTime::from_timestamp_millis(p_ufc_next.start.unwrap()).unwrap().with_timezone(&ET);
+        assert_eq!((dt_ufc_next.day(), dt_ufc_next.hour()), (11, 15));
     }
 }

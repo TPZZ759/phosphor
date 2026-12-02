@@ -23,6 +23,11 @@ pub struct Track {
 
 const MAX_PENDING_MOOFS: usize = 8;
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AV_SHIFT_SECS: f64 = 30.0;
+
+fn sane_av_delta(v: f64, a: f64) -> bool {
+    v.is_finite() && a.is_finite() && (a - v).abs() <= MAX_AV_SHIFT_SECS
+}
 
 fn children(b: &[u8]) -> Vec<(&[u8; 4], std::ops::Range<usize>)> {
     let mut out = vec![];
@@ -155,7 +160,11 @@ fn patch_moof(moof: &mut [u8], shift: &HashMap<u32, i64>) {
 }
 
 /// Per-track shift in each track's timescale; the earliest track stays at 0.
+/// Rejects corrupt or non-finite A/V deltas (> 30 s) so bogus container timestamps never freeze playback.
 pub fn shifts(tracks: &HashMap<u32, Track>, v: f64, a: f64) -> HashMap<u32, i64> {
+    if !sane_av_delta(v, a) {
+        return HashMap::new();
+    }
     let base = v.min(a);
     tracks
         .iter()
@@ -331,12 +340,18 @@ where
                 // If we had pending audio moofs and hit a large/unbounded mdat, lock with vdts fallback first
                 if shift.is_none() && !pending.is_empty() {
                     let (m, base_sec) = match cached_starts.flatten() {
-                        Some((vdts, _, a)) => {
+                        Some((vdts, _, a)) if sane_av_delta(vdts, a) => {
                             println!(
                                 "[avsync] video starts {vdts:.3}s (fallback), audio {a:.3}s -> aligning (audio {:+} ms vs video)",
                                 ((a - vdts) * 1000.0).round()
                             );
                             (shifts(&tracks, vdts, a), vdts.min(a))
+                        }
+                        Some((vdts, _, a)) => {
+                            println!(
+                                "[avsync] rejecting corrupt A/V delta (v={vdts:.3}s a={a:.3}s); using fallback TVST={fallback_start:.3}s"
+                            );
+                            (HashMap::new(), fallback_start)
                         }
                         None => (HashMap::new(), fallback_start),
                     };
@@ -443,11 +458,18 @@ where
                                 (Some((_, ts)), Some(c)) => vpts - c as f64 / ts as f64,
                                 _ => vdts,
                             };
-                            println!(
-                                "[avsync] video starts {v:.3}s, audio {a:.3}s -> aligning (audio {:+} ms vs video)",
-                                ((a - v) * 1000.0).round()
-                            );
-                            (shifts(&tracks, v, a), v.min(a))
+                            if sane_av_delta(v, a) {
+                                println!(
+                                    "[avsync] video starts {v:.3}s, audio {a:.3}s -> aligning (audio {:+} ms vs video)",
+                                    ((a - v) * 1000.0).round()
+                                );
+                                (shifts(&tracks, v, a), v.min(a))
+                            } else {
+                                println!(
+                                    "[avsync] rejecting corrupt A/V delta (v={v:.3}s a={a:.3}s); using fallback TVST={fallback_start:.3}s"
+                                );
+                                (HashMap::new(), fallback_start)
+                            }
                         }
                         None => {
                             println!(
@@ -473,8 +495,8 @@ where
                     continue;
                 }
                 let (m, base_sec) = match cached_starts.flatten() {
-                    Some((vdts, _, a)) => (shifts(&tracks, vdts, a), vdts.min(a)),
-                    None => (HashMap::new(), fallback_start),
+                    Some((vdts, _, a)) if sane_av_delta(vdts, a) => (shifts(&tracks, vdts, a), vdts.min(a)),
+                    _ => (HashMap::new(), fallback_start),
                 };
                 if !flush_pending(&tx, &mut pending, &m, emit_start, base_sec).await {
                     return;
@@ -491,8 +513,8 @@ where
         // Flush any buffered audio-only fragments on unexpected early EOF
         if shift.is_none() && !pending.is_empty() {
             let (m, base_sec) = match cached_starts.flatten() {
-                Some((vdts, _, a)) => (shifts(&tracks, vdts, a), vdts.min(a)),
-                None => (HashMap::new(), fallback_start),
+                Some((vdts, _, a)) if sane_av_delta(vdts, a) => (shifts(&tracks, vdts, a), vdts.min(a)),
+                _ => (HashMap::new(), fallback_start),
             };
             let _ = flush_pending(&tx, &mut pending, &m, emit_start, base_sec).await;
         }
@@ -662,5 +684,25 @@ mod tests {
         assert_eq!(&fb[0..4], b"TVST");
         let tvst = f64::from_be_bytes(fb[4..12].try_into().unwrap());
         assert!((tvst - 1234.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shifts_rejects_corrupt_large_or_non_finite_av_deltas() {
+        let mut tracks = HashMap::new();
+        tracks.insert(1, Track { video: true, timescale: 90_000 });
+        tracks.insert(2, Track { video: false, timescale: 48_000 });
+
+        // Normal 0.5s shift accepted
+        let ok = shifts(&tracks, 10.0, 10.5);
+        assert_eq!(ok.get(&1), Some(&0));
+        assert_eq!(ok.get(&2), Some(&24_000));
+
+        // Corrupt > 30s shift rejected (empty map)
+        assert!(shifts(&tracks, 10.0, 45.0).is_empty());
+        assert!(shifts(&tracks, 100.0, 0.0).is_empty());
+        // NaN / Infinity rejected
+        assert!(shifts(&tracks, f64::NAN, 10.0).is_empty());
+        assert!(shifts(&tracks, 10.0, f64::INFINITY).is_empty());
+        assert!(shifts(&tracks, f64::NEG_INFINITY, 0.0).is_empty());
     }
 }

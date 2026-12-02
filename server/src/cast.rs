@@ -363,19 +363,22 @@ pub async fn devices(State(app): A) -> Response {
     };
     Json(json!({
         "devices": list.iter().map(|d| json!({ "id": d.id, "name": d.name, "model": d.model })).collect::<Vec<_>>(),
-        "lan": crate::remote::lan_ip()
+        "lan": crate::remote::lan_ip_async().await
     })).into_response()
 }
 
-fn stream_url(s: &Session) -> Option<String> {
-    let ip = std::env::var("TV_CAST_HOST").ok().or_else(crate::remote::lan_ip)?; // override for tests
+async fn stream_url_async(s: &Session) -> Option<String> {
+    let ip = match crate::util::env_any(&["PHOSPHOR_CAST_HOST", "TV_CAST_HOST"]) {
+        Some(v) => v,
+        None => crate::remote::lan_ip_async().await?,
+    };
     let mut q: Vec<String> = s.params.iter().filter(|(k, _)| k.as_str() != "t").map(|(k, v)| format!("{}={}", k, crate::util::enc(v))).collect();
     q.push(format!("t={}", s.t.floor())); q.push("fmt=ts".into());
     Some(format!("http://{ip}:{}/c/{}/{}/{}.ts?{}", crate::remote::PORT, s.token, s.kind, s.id, q.join("&")))
 }
 
 async fn load(app: &App, s: &Session) -> Result<(), String> {
-    let url = stream_url(s).ok_or("This PC isn't on a home network")?;
+    let url = stream_url_async(s).await.ok_or("This PC isn't on a home network")?;
     let meta = format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><dc:title>{}</dc:title><upnp:class>object.item.videoItem.movie</upnp:class><res protocolInfo=\"http-get:*:video/MP2T:{DLNA_FEATURES}\">{}</res></item></DIDL-Lite>",
         xml_esc(&s.title),
@@ -485,13 +488,174 @@ async fn save_cast_progress(app: &Arc<App>, s: &Session, pos: f64) {
     let _ = crate::progress(State(app.clone()), Json(body)).await;
 }
 
+fn clamp_dlna_volume(raw: f64) -> i64 {
+    if !raw.is_finite() {
+        return 30;
+    }
+    (raw * 100.0).round().clamp(0.0, 100.0) as i64
+}
+
+fn should_auto_clear_cast(
+    state: &str,
+    elapsed_since_start_ms: i64,
+    saw_playing: bool,
+    stopped_polls: u32,
+    unreachable_polls: u32,
+) -> bool {
+    if unreachable_polls >= 6 {
+        return true;
+    }
+    if matches!(state, "STOPPED" | "NO_MEDIA_PRESENT") && elapsed_since_start_ms >= 15_000 {
+        return (saw_playing && stopped_polls >= 2) || stopped_polls >= 4;
+    }
+    false
+}
+
+/// Lightweight server-side cast watcher: polls TV position/transport every 5s, persists watch
+/// progress to `state.json`, and auto-clears finished or disconnected cast sessions even if
+/// the browser tab is closed.
+async fn watch_cast_session(app: Arc<App>, token: String) {
+    let mut saw_playing = false;
+    let mut stopped_polls: u32 = 0;
+    let mut unreachable_polls: u32 = 0;
+    let mut last_started: i64 = 0;
+    let mut last_good_pos: f64 = 0.0;
+
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let Some(s) = app.cast.session.lock().unwrap().clone() else {
+            return;
+        };
+        if s.token != token {
+            return;
+        }
+        if s.started != last_started {
+            last_started = s.started;
+            last_good_pos = s.t;
+            stopped_polls = 0;
+        }
+
+        let (pi, ti) = tokio::join!(
+            soap(&app, &s.dev.av, "AVTransport", "GetPositionInfo", "<InstanceID>0</InstanceID>"),
+            soap(&app, &s.dev.av, "AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>")
+        );
+
+        let still_same = app
+            .cast
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(false, |cur| cur.token == token);
+        if !still_same {
+            return;
+        }
+
+        if pi.is_err() && ti.is_err() {
+            unreachable_polls += 1;
+            if should_auto_clear_cast("UNKNOWN", now_ms() - s.started, saw_playing, stopped_polls, unreachable_polls) {
+                if s.kind != "live" && last_good_pos >= 5.0 {
+                    save_cast_progress(&app, &s, last_good_pos).await;
+                }
+                let cleared = {
+                    let mut g = app.cast.session.lock().unwrap();
+                    if g.as_ref().map_or(false, |cur| cur.token == token) {
+                        *g = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cleared {
+                    app.stream.stop("cast unreachable");
+                    crate::spool::detach();
+                    crate::livebuf::detach();
+                    println!("[cast] TV unreachable for 30s — cleared session");
+                }
+                return;
+            }
+            continue;
+        }
+        unreachable_polls = 0;
+
+        let rel = pi.ok().and_then(|x| tag(&x, "RelTime")).map(|x| hms(&x)).unwrap_or(0.0);
+        let state = ti
+            .ok()
+            .and_then(|x| tag(&x, "CurrentTransportState"))
+            .unwrap_or_else(|| "UNKNOWN".into());
+        let pos = s.t + rel;
+
+        if matches!(state.as_str(), "PLAYING" | "PAUSED_PLAYBACK") {
+            saw_playing = true;
+            stopped_polls = 0;
+            if pos > last_good_pos {
+                last_good_pos = pos;
+            }
+        } else if matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
+            if now_ms() - s.started >= 15_000 {
+                stopped_polls += 1;
+            }
+        } else {
+            stopped_polls = 0;
+        }
+
+        let effective_pos = if rel > 0.0 { pos } else { last_good_pos.max(pos) };
+        let now = now_ms();
+        if s.kind != "live"
+            && effective_pos >= 5.0
+            && (now - s.last_saved >= 10_000 || matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT"))
+        {
+            let should_save = {
+                let mut g = app.cast.session.lock().unwrap();
+                if let Some(cur) = g.as_mut() {
+                    if cur.token == token && now - cur.last_saved >= 5_000 {
+                        cur.last_saved = now;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if should_save {
+                save_cast_progress(&app, &s, effective_pos).await;
+            }
+        }
+
+        if should_auto_clear_cast(&state, now - s.started, saw_playing, stopped_polls, unreachable_polls) {
+            if s.kind != "live" && effective_pos >= 5.0 {
+                save_cast_progress(&app, &s, effective_pos).await;
+            }
+            let cleared = {
+                let mut g = app.cast.session.lock().unwrap();
+                if g.as_ref().map_or(false, |cur| cur.token == token) {
+                    *g = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                app.stream.stop("cast finished");
+                crate::spool::detach();
+                crate::livebuf::detach();
+                println!("[cast] session ended ({state}) — cleared");
+            }
+            return;
+        }
+    }
+}
+
 /// Start casting {device, kind, id, t, title, params{ext,a,sid,cs,dur,...}}.
 pub async fn start(State(app): A, Json(b): Json<Value>) -> Response {
     let dev_id = b["device"].as_str().unwrap_or("");
     let Some(dev) = app.cast.devices.lock().unwrap().1.iter().find(|d| d.id == dev_id).cloned() else {
         return err(StatusCode::NOT_FOUND, "That TV isn't available any more. Look for TVs again.");
     };
-    crate::remote::ensure_listener(app.clone());
+    if let Err(e) = crate::remote::ensure_listener_ready(app.clone()).await {
+        return err(StatusCode::SERVICE_UNAVAILABLE, &e);
+    }
     use rand::Rng;
     let token: String = (0..24).map(|_| format!("{:x}", rand::thread_rng().gen_range(0..16u8))).collect();
     let params: HashMap<String, String> = b["params"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), crate::util::s(v))).collect()).unwrap_or_default();
@@ -503,7 +667,7 @@ pub async fn start(State(app): A, Json(b): Json<Value>) -> Response {
     let (progress_key, dur, item, tmdb) = infer_progress_meta(&app, &kind, &id, &params, &b);
     let s = Session {
         dev,
-        token,
+        token: token.clone(),
         kind,
         id,
         params,
@@ -528,7 +692,10 @@ pub async fn start(State(app): A, Json(b): Json<Value>) -> Response {
 
     *app.cast.session.lock().unwrap() = Some(s.clone());
     match load(&app, &s).await {
-        Ok(()) => Json(json!({ "ok": true, "device": s.dev.name })).into_response(),
+        Ok(()) => {
+            tokio::spawn(watch_cast_session(app.clone(), token));
+            Json(json!({ "ok": true, "device": s.dev.name })).into_response()
+        }
         Err(e) => {
             *app.cast.session.lock().unwrap() = None;
             err(StatusCode::BAD_GATEWAY, &format!("{} didn't start playback: {e}", s.dev.name))
@@ -549,13 +716,24 @@ pub async fn control(State(app): A, Json(b): Json<Value>) -> Response {
             *app.cast.session.lock().unwrap() = Some(s.clone());
             load(&app, &s).await
         }
-        "volume" => soap(
-            &app,
-            &s.dev.rc,
-            "RenderingControl",
-            "SetVolume",
-            &format!("<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{}</DesiredVolume>", (b["v"].as_f64().unwrap_or(0.3) * 100.0).round() as i64),
-        ).await.map(|_| ()),
+        "volume" => {
+            if s.dev.rc.trim().is_empty() {
+                Err(format!("{} doesn't support remote volume control", s.dev.name))
+            } else {
+                let vol = clamp_dlna_volume(b["v"].as_f64().unwrap_or(0.3));
+                soap(
+                    &app,
+                    &s.dev.rc,
+                    "RenderingControl",
+                    "SetVolume",
+                    &format!(
+                        "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{vol}</DesiredVolume>"
+                    ),
+                )
+                .await
+                .map(|_| ())
+            }
+        }
         "stop" => {
             // Capture final TV position before stopping so watch progress is never lost
             if let Ok(pi) = soap(&app, &s.dev.av, "AVTransport", "GetPositionInfo", "<InstanceID>0</InstanceID>").await {
@@ -773,5 +951,28 @@ mod tests {
         assert!(validate_dlna_url("http://169.254.1.2:1900/desc.xml", Some(Ipv4Addr::new(169, 254, 1, 2))).is_none());
         assert!(validate_dlna_url("http://192.168.1.51:1900/desc.xml", Some(tv_ip)).is_none());
         assert!(validate_dlna_url("http://127.0.0.1:7878/api/shutdown", None).is_none());
+    }
+
+    #[test]
+    fn volume_clamp_and_watcher_auto_clear_rules() {
+        assert_eq!(clamp_dlna_volume(-0.5), 0);
+        assert_eq!(clamp_dlna_volume(0.0), 0);
+        assert_eq!(clamp_dlna_volume(0.456), 46);
+        assert_eq!(clamp_dlna_volume(1.0), 100);
+        assert_eq!(clamp_dlna_volume(2.5), 100);
+        assert_eq!(clamp_dlna_volume(f64::NAN), 30);
+        assert_eq!(clamp_dlna_volume(f64::INFINITY), 30);
+
+        // During 15s startup grace period, STOPPED must NOT clear
+        assert!(!should_auto_clear_cast("STOPPED", 5_000, false, 3, 0));
+        // After grace period and after PLAYING was observed, 2 consecutive STOPPED polls clear
+        assert!(!should_auto_clear_cast("STOPPED", 20_000, true, 1, 0));
+        assert!(should_auto_clear_cast("STOPPED", 20_000, true, 2, 0));
+        // Even if PLAYING was never observed, 4 STOPPED polls after grace period clear
+        assert!(!should_auto_clear_cast("NO_MEDIA_PRESENT", 25_000, false, 3, 0));
+        assert!(should_auto_clear_cast("NO_MEDIA_PRESENT", 25_000, false, 4, 0));
+        // Unreachable for 6 polls (30s) clears regardless of state
+        assert!(!should_auto_clear_cast("UNKNOWN", 30_000, true, 0, 5));
+        assert!(should_auto_clear_cast("UNKNOWN", 30_000, true, 0, 6));
     }
 }

@@ -136,11 +136,30 @@ impl FillerCache {
             g.insert(key, val);
             serde_json::to_vec(&*g).unwrap()
         };
-        let tmp = self.file.with_extension("json.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
+        let _ = crate::store::atomic_write(&self.file, &body);
+    }
+
+    pub fn lookup_title(&self, title: &str) -> Option<ShowFiller> {
+        if let Some(hit) = builtin_lookup(title) {
+            return Some(hit);
+        }
+        let key = clean_title(title);
+        if key.len() < 2 {
+            return None;
+        }
+        match self.get_fresh(&key) {
+            Some(opt) => opt,
+            None => self.get_stale(&key),
         }
     }
+}
+
+/// Instant, zero-network filler lookup: checks the 27 built-in shows first, then `data/filler-cache.json`.
+pub fn cached_lookup(app: &App, title: &str) -> Option<ShowFiller> {
+    if let Some(hit) = builtin_lookup(title) {
+        return Some(hit);
+    }
+    cache(app).lookup_title(title)
 }
 
 static GLOBAL_CACHE: OnceLock<FillerCache> = OnceLock::new();
@@ -928,5 +947,36 @@ mod tests {
     fn candidate_slugs_handles_stopwords() {
         assert_eq!(candidate_slugs("attack on titan"), vec!["attack-on-titan", "attack-titan"]);
         assert_eq!(candidate_slugs("bleach"), vec!["bleach"]);
+    }
+
+    #[test]
+    fn filler_cache_lookup_title_reads_cached_non_builtin_shows_and_writes_atomically() {
+        let tmp = std::env::temp_dir().join(format!("tv_filler_test_{}_{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fc = FillerCache::load(&tmp);
+        assert!(fc.lookup_title("World Trigger").is_none());
+
+        let world_trigger = ShowFiller {
+            title: "World Trigger".into(),
+            slug: "world-trigger".into(),
+            total: 99,
+            filler: vec![(49, 63)],
+            mixed: vec![],
+            canon: vec![(1, 48), (64, 99)],
+            source: "animefillerlist".into(),
+        };
+        fc.set_hit(clean_title("World Trigger"), &world_trigger);
+
+        // Reload from disk to verify atomic_write persistence + lookup_title
+        let reloaded = FillerCache::load(&tmp);
+        let hit = reloaded.lookup_title("EN - World Trigger (2014) [DUB]").expect("cached World Trigger found");
+        assert_eq!(hit.slug, "world-trigger");
+        assert!(hit.is_filler(49));
+        assert!(!hit.is_filler(1));
+
+        // Builtin shows still work immediately
+        assert!(reloaded.lookup_title("Naruto").is_some());
+        assert!(reloaded.lookup_title("Gintama").is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -48,6 +48,14 @@ pub struct Session {
     pub next_label: String,
     pub audios: Vec<Value>,
     pub cur_audio: i64,
+    pub sub_tracks: Vec<Value>,
+    pub cur_sub: i64,
+    pub chapters: Vec<Value>,
+    pub night: bool,
+    pub undo_skip_from: Option<f64>,
+    pub undo_skip_until: i64,
+    pub lua_undo_skip: bool,
+    pub sleep_until_ms: i64,
     pub lease: Option<crate::slot::SlotLease>,
 }
 
@@ -231,6 +239,8 @@ pub fn remote_snapshot(app: &App) -> Option<Value> {
     } else {
         None
     };
+    let dvr_recording = crate::livebuf::is_recording();
+    let undo_skip = s.lua_undo_skip || s.undo_skip_until > crate::util::now_ms();
     Some(json!({
         "open": true,
         "playing": !s.paused,
@@ -245,9 +255,12 @@ pub fn remote_snapshot(app: &App) -> Option<Value> {
         "muted": s.muted,
         "subs": s.sub_on,
         "hasSubs": s.has_subs,
+        "subTracks": s.sub_tracks,
+        "subTrack": s.cur_sub,
         "hasAudio": s.has_audio,
         "audios": s.audios,
         "audio": s.cur_audio,
+        "chapters": s.chapters,
         "hasNext": s.has_next,
         "next": if s.has_next {
             json!(if s.next_label.is_empty() { "Next episode" } else { s.next_label.as_str() })
@@ -255,9 +268,37 @@ pub fn remote_snapshot(app: &App) -> Option<Value> {
             Value::Null
         },
         "skip": active_skip,
+        "undoSkip": undo_skip,
+        "dvrRecording": dvr_recording,
+        "dvr": dvr_recording,
+        "night": s.night,
+        "sleepUntil": if s.sleep_until_ms > 0 { json!(s.sleep_until_ms) } else { Value::Null },
         "img": s.img,
         "key": s.key,
     }))
+}
+
+/// Push updated mpv playback state to connected phone remote SSE subscribers.
+fn push_phone_state(app: &App) {
+    if app.remote.phone_tx.receiver_count() == 0 {
+        return;
+    }
+    let payload = if let Some(mut snap) = remote_snapshot(app) {
+        snap["canSkip"] = json!(snap["skip"].is_string());
+        json!({
+            "tv": true,
+            "fresh": true,
+            "s": { "player": snap }
+        })
+    } else {
+        let (t, s) = app.remote.tv_state.lock().unwrap().clone();
+        json!({
+            "tv": app.remote.tx.receiver_count() > 0,
+            "fresh": crate::util::now_ms() - t < 6000,
+            "s": s
+        })
+    };
+    let _ = app.remote.phone_tx.send(payload.to_string());
 }
 
 /// mpv.exe: cfg "mpvPath", the app folder (mpv\mpv.exe), PATH, then the usual install places.
@@ -314,13 +355,32 @@ mod pipe_ffi {
     }
 }
 
+fn is_pipe_busy(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(231)
+}
+
 /// Non-hanging bounded-timeout IPC batch on Windows named pipes (falls back cleanly on non-Windows).
+/// Retries up to 5 times × 25ms on `ERROR_PIPE_BUSY` (OS error 231) so API/remote commands never
+/// randomly drop during 2s `watch()` polls.
 fn ipc_batch(cmds: &[Value], timeout_ms: u64) -> Vec<Option<Value>> {
     let mut results = vec![None; cmds.len()];
     if cmds.is_empty() {
         return results;
     }
-    let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(PIPE) else {
+    let mut opened: Option<std::fs::File> = None;
+    for attempt in 0..5 {
+        match std::fs::OpenOptions::new().read(true).write(true).open(PIPE) {
+            Ok(file) => {
+                opened = Some(file);
+                break;
+            }
+            Err(e) if is_pipe_busy(&e) && attempt < 4 => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+    let Some(mut f) = opened else {
         return results;
     };
     let mut payload = String::new();
@@ -430,13 +490,40 @@ fn ipc(cmd: Value) -> Option<Value> {
     ipc_batch(&[cmd], 700).into_iter().next().flatten()
 }
 
+const NIGHT_AF_SPEC: &str = "@tv_night:lavfi=[dynaudnorm=f=150:g=15:p=0.90:m=8.0:s=12.0]";
+
+/// Resolve a safe external subtitle file path for mpv `sub-add` (restricted to `data/ext-subs/`).
+fn resolve_sub_add_path(app: &App, key: &str, v: Option<&Value>) -> Option<PathBuf> {
+    let ext_dir = app.data.join("ext-subs");
+    if let Some(raw) = v
+        .and_then(|x| x.as_str().or_else(|| x["path"].as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            if let (Ok(cp), Ok(cd)) = (std::fs::canonicalize(&p), std::fs::canonicalize(&ext_dir)) {
+                if cp.starts_with(&cd) {
+                    return Some(cp);
+                }
+            }
+        }
+    }
+    if !key.is_empty() {
+        return crate::extsubs::cached_srt_path(app, key)
+            .or_else(|| crate::extsubs::cached_vtt_path(app, key));
+    }
+    None
+}
+
 /// Forward a remote / tray / API control command directly to mpv over IPC when mpv is active.
 pub fn control_sync(app: &App, cmd: &str, v: Option<&Value>) -> bool {
     if !running(app) {
         return false;
     }
-    match cmd {
-        "toggle" | "pause" => ipc(json!(["cycle", "pause"])).is_some(),
+    let ok = match cmd {
+        "toggle" => ipc(json!(["cycle", "pause"])).is_some(),
+        "pause" => ipc(json!(["set_property", "pause", true])).is_some(),
         "play" => ipc(json!(["set_property", "pause", false])).is_some(),
         "seek" => {
             let d = v.and_then(|x| x.as_f64()).unwrap_or(10.0);
@@ -456,7 +543,40 @@ pub fn control_sync(app: &App, cmd: &str, v: Option<&Value>) -> bool {
             ipc(json!(["set_property", "volume", pct])).is_some()
         }
         "mute" => ipc(json!(["cycle", "mute"])).is_some(),
-        "subs" => ipc(json!(["cycle", "sub"])).is_some(),
+        "subs" => {
+            if let Some(sid) = v.and_then(|x| x.as_i64()) {
+                if sid < 0 {
+                    ipc(json!(["set_property", "sid", "no"])).is_some()
+                } else {
+                    ipc(json!(["set_property", "sid", sid])).is_some()
+                }
+            } else {
+                ipc(json!(["cycle", "sub"])).is_some()
+            }
+        }
+        "sub_add" => {
+            let key = app
+                .mpv
+                .s
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.key.clone())
+                .unwrap_or_default();
+            if let Some(path) = resolve_sub_add_path(app, &key, v) {
+                let res = ipc(json!(["sub-add", path.to_string_lossy().to_string(), "select"])).is_some();
+                if res {
+                    let _ = ipc(json!(["show-text", "External subtitles loaded", 2500]));
+                    if let Some(s) = app.mpv.s.lock().unwrap().as_mut() {
+                        s.has_subs = true;
+                        s.sub_on = true;
+                    }
+                }
+                res
+            } else {
+                false
+            }
+        }
         "audio" => {
             if let Some(idx) = v.and_then(|x| x.as_i64()) {
                 ipc(json!(["set_property", "aid", (idx + 1).max(1)])).is_some()
@@ -465,23 +585,167 @@ pub fn control_sync(app: &App, cmd: &str, v: Option<&Value>) -> bool {
             }
         }
         "full" => ipc(json!(["cycle", "fullscreen"])).is_some(),
+        "voice" | "night" => {
+            let cur_night = app
+                .mpv
+                .s
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(false, |s| s.night);
+            let want = v.and_then(|x| x.as_bool()).unwrap_or(!cur_night);
+            let res = if want {
+                ipc(json!(["af", "add", NIGHT_AF_SPEC])).is_some()
+            } else {
+                ipc(json!(["af", "remove", "@tv_night"])).is_some()
+            };
+            if res {
+                let _ = ipc(json!([
+                    "show-text",
+                    if want { "Voice Night Mode: ON" } else { "Voice Night Mode: OFF" },
+                    2500
+                ]));
+                if let Some(s) = app.mpv.s.lock().unwrap().as_mut() {
+                    s.night = want;
+                }
+            }
+            res
+        }
+        "chapter_prev" => {
+            let ok = ipc(json!(["add", "chapter", -1])).is_some();
+            if ok {
+                let _ = ipc(json!(["show-text", "Previous chapter", 2000]));
+            }
+            ok
+        }
+        "chapter_next" => {
+            let ok = ipc(json!(["add", "chapter", 1])).is_some();
+            if ok {
+                let _ = ipc(json!(["show-text", "Next chapter", 2000]));
+            }
+            ok
+        }
         "skip" => {
-            let target = app.mpv.s.lock().unwrap().as_ref().and_then(|s| {
-                s.skips
-                    .iter()
-                    .find(|(st, en, _, _, _)| s.pos >= *st - 2.0 && s.pos < *en - 2.0)
-                    .map(|(_, en, _, _, _)| *en)
-            });
-            if let Some(en) = target {
+            let (from_pos, target) = {
+                let g = app.mpv.s.lock().unwrap();
+                match g.as_ref() {
+                    Some(s) => (
+                        s.pos,
+                        s.skips
+                            .iter()
+                            .find(|(st, en, _, _, _)| s.pos >= *st - 2.0 && s.pos < *en - 2.0)
+                            .map(|(_, en, _, _, _)| *en),
+                    ),
+                    None => (0.0, None),
+                }
+            };
+            let ok = if let Some(en) = target {
                 let _ = ipc(json!(["show-text", "Skipped intro", 2500]));
                 ipc(json!(["seek", en, "absolute"])).is_some()
             } else {
                 ipc(json!(["seek", 85.0, "relative"])).is_some()
+            };
+            if ok {
+                if let Some(s) = app.mpv.s.lock().unwrap().as_mut() {
+                    s.undo_skip_from = Some(from_pos);
+                    s.undo_skip_until = crate::util::now_ms() + 10_000;
+                }
+            }
+            ok
+        }
+        "undo_skip" | "undo" => {
+            let (has_osd, fallback_pos) = {
+                let mut g = app.mpv.s.lock().unwrap();
+                match g.as_mut() {
+                    Some(s) => {
+                        let valid = s.undo_skip_until > crate::util::now_ms();
+                        let pos = if valid { s.undo_skip_from.take() } else { None };
+                        s.undo_skip_until = 0;
+                        s.lua_undo_skip = false;
+                        (s.has_osd, pos)
+                    }
+                    None => (false, None),
+                }
+            };
+            if let Some(pos) = fallback_pos {
+                let _ = ipc(json!(["show-text", "Undid skip", 2500]));
+                ipc(json!(["seek", pos, "absolute"])).is_some()
+            } else if has_osd {
+                ipc(json!(["script-message", "tv-undo-skip"])).is_some()
+            } else {
+                false
             }
         }
-        "undo_skip" => ipc(json!(["script-message", "tv-undo-skip"])).is_some(),
         "sub_sync" => ipc(json!(["script-message", "tv-sub-sync"])).is_some(),
         "next" => ipc(json!(["script-message", "tv-play-next"])).is_some(),
+        "last" | "zap" => {
+            let payload = json!({ "cmd": cmd, "v": v.cloned().unwrap_or(Value::Null) }).to_string();
+            let _ = app.remote.tx.send(payload);
+            let label = if cmd == "last" {
+                "Switching to previous channel…"
+            } else {
+                "Switching channel…"
+            };
+            let _ = ipc(json!(["show-text", label, 2000]));
+            true
+        }
+        "dvr_toggle" => {
+            if crate::livebuf::is_recording() {
+                let _ = crate::livebuf::stop_record();
+                let _ = ipc(json!(["show-text", "DVR recording stopped — saving MKV", 3000]));
+                true
+            } else {
+                let title = app
+                    .mpv
+                    .s
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| "Live".into());
+                let retro = v
+                    .and_then(|x| x.as_f64().or_else(|| x["retroSecs"].as_f64()))
+                    .unwrap_or(60.0);
+                match crate::livebuf::start_record(&app.data, &title, retro) {
+                    Ok(_) => {
+                        let _ = ipc(json!(["show-text", "● DVR recording started", 3000]));
+                        true
+                    }
+                    Err(e) => {
+                        let _ = ipc(json!(["show-text", format!("DVR: {e}"), 3000]));
+                        false
+                    }
+                }
+            }
+        }
+        "sleep" => {
+            let mins = v
+                .and_then(|x| x.as_f64().or_else(|| x["minutes"].as_f64()))
+                .unwrap_or(0.0);
+            let until = if mins.is_finite() && mins > 0.0 {
+                crate::util::now_ms() + (mins.clamp(1.0, 480.0) * 60_000.0).round() as i64
+            } else {
+                0
+            };
+            if let Some(s) = app.mpv.s.lock().unwrap().as_mut() {
+                s.sleep_until_ms = until;
+            }
+            let msg = if until > 0 {
+                format!("Sleep timer: {} min", mins.clamp(1.0, 480.0).round() as i64)
+            } else {
+                "Sleep timer cancelled".to_string()
+            };
+            let _ = ipc(json!(["show-text", msg, 2500]));
+            true
+        }
+        "go_live" => {
+            let _ = ipc(json!(["set_property", "pause", false]));
+            let ok = ipc(json!(["seek", 100, "absolute-percent"])).is_some();
+            if ok {
+                let _ = ipc(json!(["show-text", "Live edge", 2000]));
+            }
+            ok
+        }
         "close" | "stop" => ipc(json!(["quit"])).is_some(),
         "osd" => {
             let msg = v.and_then(|x| x.as_str()).unwrap_or("");
@@ -492,7 +756,11 @@ pub fn control_sync(app: &App, cmd: &str, v: Option<&Value>) -> bool {
             }
         }
         _ => false,
+    };
+    if ok {
+        push_phone_state(app);
     }
+    ok
 }
 
 pub async fn control_route(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response {
@@ -563,6 +831,7 @@ struct MpvColorCfg<'a> {
     use_vsr: bool,
     deint: bool,
     is_anime: bool,
+    is_native_4k: bool,
     mpv_anime_sharp: bool,
 }
 
@@ -633,7 +902,8 @@ fn append_video_color_args(a: &mut Vec<String>, cfg: &MpvColorCfg<'_>) {
             if cfg.deint {
                 a.push("--vf-append=lavfi=[bwdif=mode=send_field]".into());
             }
-            if cfg.is_anime && cfg.mpv_anime_sharp {
+            // Never override native 4K 1:1 bilinear scaling with ewa_lanczossharp + sharpen
+            if cfg.is_anime && cfg.mpv_anime_sharp && !cfg.is_native_4k {
                 a.push("--scale=ewa_lanczossharp".into());
                 a.push("--cscale=bilinear".into());
                 a.push("--sharpen=0.15".into());
@@ -690,12 +960,18 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
         }
     } else {
         crate::livebuf::detach();
-        let warm_spool = if kind != "catchup" {
-            crate::spool::local_for(&url)
+        let sp_url = if kind != "catchup" {
+            match crate::spool::local_for(&url) {
+                Some(u) => Some(u),
+                None => {
+                    let ua = app.cfg.str("userAgent");
+                    crate::spool::attach(&url, &ua).await
+                }
+            }
         } else {
             None
         };
-        if let Some(sp_url) = warm_spool {
+        if let Some(sp_url) = sp_url {
             let dur_hint = b["dur"].as_f64().unwrap_or(0.0);
             if dur_hint > 60.0 {
                 crate::spool::set_duration(&url, dur_hint);
@@ -917,6 +1193,7 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
             use_vsr,
             deint,
             is_anime,
+            is_native_4k,
             mpv_anime_sharp,
         },
     );
@@ -1106,6 +1383,7 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
         }
     };
 
+    let initial_chapters: Vec<Value> = b["chapters"].as_array().cloned().unwrap_or_default();
     let cancel_tok = lease.as_ref().map(|l| l.cancel_token());
     let stream_id = id.parse::<i64>().unwrap_or(0);
     let gen = app.mpv.gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -1145,8 +1423,17 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
         next_label,
         audios: vec![],
         cur_audio: b["a"].as_i64().unwrap_or(0),
+        sub_tracks: vec![],
+        cur_sub: b["sub"].as_i64().unwrap_or(-1),
+        chapters: initial_chapters,
+        night,
+        undo_skip_from: None,
+        undo_skip_until: 0,
+        lua_undo_skip: false,
+        sleep_until_ms: 0,
         lease,
     });
+    push_phone_state(&app);
     println!(
         "[mpv] playing {kind}:{id} from {t:.0}s (hdr={hdr} hdr_now={hdr_now} spool={used_spool} livebuf={used_livebuf} shader={shader_preset} osd={has_osd} vsr={use_vsr} oled={gdi})"
     );
@@ -1165,11 +1452,30 @@ fn should_restore_display(
     !next_triggered && cur_gen == my_gen && !has_active_mpv && !has_active_stream
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PhoneStateSig {
+    pos: i64,
+    dur: i64,
+    paused: bool,
+    muted: bool,
+    vol_pct: i64,
+    sub_on: bool,
+    cur_audio: i64,
+    cur_sub: i64,
+    dvr_rec: bool,
+    undo_active: bool,
+    night: bool,
+    chapters_len: usize,
+    sub_tracks_len: usize,
+    active_skip: bool,
+}
+
 /// Follow the mpv session: real-time player state & intro-skip/next-ep check every 2 s, progress
 /// saved every 10 s, natural-finish detection for auto-next episode, cleanup & display restore.
 async fn watch(app: Arc<App>, gen: u64, cancel_tok: Option<crate::slot::CancelToken>) {
     let mut n = 0u32;
     let mut history = false;
+    let mut last_phone_sig: Option<PhoneStateSig> = None;
     let mine = |app: &App| app.mpv.s.lock().unwrap().as_ref().map_or(false, |s| s.gen == gen);
     loop {
         let superseded = if let Some(ref tok) = cancel_tok {
@@ -1228,6 +1534,8 @@ async fn watch(app: Arc<App>, gen: u64, cancel_tok: Option<crate::slot::CancelTo
                     json!(["get_property", "sid"]),
                     json!(["get_property", "sub-visibility"]),
                     json!(["get_property", "track-list"]),
+                    json!(["get_property", "chapter-list"]),
+                    json!(["get_property", "user-data/tv-undo-skip"]),
                 ],
                 800,
             )
@@ -1244,9 +1552,13 @@ async fn watch(app: Arc<App>, gen: u64, cancel_tok: Option<crate::slot::CancelTo
         let sid = batch.get(6).and_then(|x| x.clone());
         let sub_vis = batch.get(7).and_then(|x| x.as_ref().and_then(|v| v.as_bool()));
         let tracks = batch.get(8).and_then(|x| x.clone());
+        let ch_list = batch.get(9).and_then(|x| x.clone());
+        let lua_undo = batch.get(10).and_then(|x| x.clone());
 
         let mut skip_cmd: Option<(f64, bool)> = None;
+        let mut sleep_expired = false;
         let mut report_start_id: i64 = 0;
+        let cur_sig;
         {
             let mut g = app.mpv.s.lock().unwrap();
             let Some(s) = g.as_mut() else { return };
@@ -1277,14 +1589,56 @@ async fn watch(app: Arc<App>, gen: u64, cancel_tok: Option<crate::slot::CancelTo
                         .as_str()
                         .map_or(false, |st| !st.is_empty() && st != "no" && st != "false");
                 s.sub_on = sid_active && sub_vis.unwrap_or(true);
+                if let Some(id) = sid_v.as_i64() {
+                    s.cur_sub = id;
+                } else if !sid_active {
+                    s.cur_sub = -1;
+                }
+            }
+            if let Some(ref lu) = lua_undo {
+                s.lua_undo_skip = lu.as_bool() == Some(true)
+                    || lu.as_i64() == Some(1)
+                    || lu.as_str() == Some("1")
+                    || lu.as_str() == Some("true");
             }
             if let Some(arr) = tracks.as_ref().and_then(|v| v.as_array()) {
-                let mut sub_cnt = 0usize;
+                let mut sub_list: Vec<Value> = vec![];
                 let mut aud_list: Vec<Value> = vec![];
                 let mut sel_aud = s.cur_audio;
+                let mut sel_sub = s.cur_sub;
                 for t in arr {
                     match t["type"].as_str() {
-                        Some("sub") => sub_cnt += 1,
+                        Some("sub") => {
+                            let idx = sub_list.len() as i64;
+                            let tid = t["id"].as_i64().unwrap_or(idx + 1);
+                            let selected = t["selected"].as_bool() == Some(true);
+                            if selected {
+                                sel_sub = tid;
+                            }
+                            let lang = t["lang"].as_str().unwrap_or("");
+                            let title = t["title"].as_str().unwrap_or("");
+                            let external = t["external"].as_bool() == Some(true);
+                            let mut lbl = if !lang.is_empty() {
+                                lang.to_ascii_uppercase()
+                            } else if external {
+                                "EXT".to_string()
+                            } else {
+                                format!("Sub {}", idx + 1)
+                            };
+                            if !title.is_empty() {
+                                lbl.push_str(&format!(" · {title}"));
+                            }
+                            if t["forced"].as_bool() == Some(true) {
+                                lbl.push_str(" (Forced)");
+                            }
+                            sub_list.push(json!({
+                                "id": tid,
+                                "i": idx,
+                                "label": lbl,
+                                "selected": selected,
+                                "external": external,
+                            }));
+                        }
                         Some("audio") => {
                             let idx = aud_list.len() as i64;
                             if t["selected"].as_bool() == Some(true) {
@@ -1309,10 +1663,42 @@ async fn watch(app: Arc<App>, gen: u64, cancel_tok: Option<crate::slot::CancelTo
                         _ => {}
                     }
                 }
-                s.has_subs = sub_cnt > 0;
+                s.has_subs = !sub_list.is_empty();
+                s.sub_tracks = sub_list;
+                s.cur_sub = sel_sub;
                 s.has_audio = aud_list.len() > 1;
                 s.audios = aud_list;
                 s.cur_audio = sel_aud;
+            }
+            if let Some(arr) = ch_list.as_ref().and_then(|v| v.as_array()) {
+                if !arr.is_empty() {
+                    let mut parsed: Vec<Value> = Vec::with_capacity(arr.len().min(64));
+                    for (idx, ch) in arr.iter().take(64).enumerate() {
+                        let st = ch["time"].as_f64().unwrap_or(0.0);
+                        let en = arr
+                            .get(idx + 1)
+                            .and_then(|nxt| nxt["time"].as_f64())
+                            .unwrap_or(s.dur);
+                        let t = ch["title"].as_str().unwrap_or("").trim();
+                        let title = if t.is_empty() {
+                            format!("Chapter {}", idx + 1)
+                        } else {
+                            t.to_string()
+                        };
+                        parsed.push(json!({
+                            "s": (st * 100.0).round() / 100.0,
+                            "e": (en * 100.0).round() / 100.0,
+                            "title": title,
+                        }));
+                    }
+                    s.chapters = parsed;
+                }
+            }
+
+            // Sleep timer expiry check
+            if s.sleep_until_ms > 0 && crate::util::now_ms() >= s.sleep_until_ms {
+                s.sleep_until_ms = 0;
+                sleep_expired = true;
             }
 
             // Require actual playback progress (>= 10s delta from start) before reporting healthy start.
@@ -1341,11 +1727,47 @@ async fn watch(app: Arc<App>, gen: u64, cancel_tok: Option<crate::slot::CancelTo
                                 || ll.contains("previously")
                                 || ll.contains("ending"));
                         s.skipped.push(i);
+                        if s.autoskip && is_skip {
+                            s.undo_skip_from = Some(s.pos);
+                            s.undo_skip_until = crate::util::now_ms() + 10_000;
+                        }
                         skip_cmd = Some((*en, s.autoskip && is_skip));
                         break;
                     }
                 }
             }
+            let active_skip = !s.live
+                && s.skips
+                    .iter()
+                    .any(|(st, en, _, _, _)| s.pos >= *st - 2.0 && s.pos < *en - 2.0);
+            let undo_active = s.lua_undo_skip || s.undo_skip_until > crate::util::now_ms();
+            cur_sig = PhoneStateSig {
+                pos: s.pos.round() as i64,
+                dur: s.dur.round() as i64,
+                paused: s.paused,
+                muted: s.muted,
+                vol_pct: (s.vol * 100.0).round() as i64,
+                sub_on: s.sub_on,
+                cur_audio: s.cur_audio,
+                cur_sub: s.cur_sub,
+                dvr_rec: crate::livebuf::is_recording(),
+                undo_active,
+                night: s.night,
+                chapters_len: s.chapters.len(),
+                sub_tracks_len: s.sub_tracks.len(),
+                active_skip,
+            };
+        }
+        if last_phone_sig != Some(cur_sig) {
+            last_phone_sig = Some(cur_sig);
+            push_phone_state(&app);
+        }
+        if sleep_expired {
+            let _ = tokio::task::spawn_blocking(|| {
+                let _ = ipc(json!(["show-text", "Sleep timer — stopping playback", 2000]));
+                let _ = ipc(json!(["quit"]));
+            })
+            .await;
         }
         if report_start_id > 0 {
             crate::record_mpv_health(&app, report_start_id, 0.0, true);
@@ -1409,6 +1831,7 @@ async fn watch(app: Arc<App>, gen: u64, cancel_tok: Option<crate::slot::CancelTo
         let summary = build_done_summary(&s, err_msg);
         let finished = summary["finished"].as_bool().unwrap_or(false);
         store_done_summary(&app, summary);
+        push_phone_state(&app);
         println!(
             "[mpv] closed at {:.0}s (finished={finished} next_now={})",
             s.pos, next_triggered
@@ -1592,6 +2015,7 @@ mod tests {
                 use_vsr: false,
                 deint: false,
                 is_anime: false,
+                is_native_4k: true,
                 mpv_anime_sharp: false,
             },
         );
@@ -1619,6 +2043,7 @@ mod tests {
                 use_vsr: false,
                 deint: false,
                 is_anime: false,
+                is_native_4k: true,
                 mpv_anime_sharp: false,
             },
         );
@@ -1640,6 +2065,7 @@ mod tests {
                 use_vsr: false,
                 deint: false,
                 is_anime: false,
+                is_native_4k: true,
                 mpv_anime_sharp: false,
             },
         );
@@ -1649,7 +2075,7 @@ mod tests {
         assert!(hdr_to_sdr.contains(&"--tone-mapping=bt.2390".to_string()));
         assert!(hdr_to_sdr.contains(&"--deband=no".to_string()));
 
-        // 4. SDR 8-bit anime with ICC auto and anime sharpness -> grain-free deband + sharpen
+        // 4. SDR 8-bit 1080p anime with ICC auto and anime sharpness -> grain-free deband + sharpen
         let mut sdr_anime = vec![];
         append_video_color_args(
             &mut sdr_anime,
@@ -1663,6 +2089,7 @@ mod tests {
                 use_vsr: false,
                 deint: false,
                 is_anime: true,
+                is_native_4k: false,
                 mpv_anime_sharp: true,
             },
         );
@@ -1670,7 +2097,29 @@ mod tests {
         assert!(sdr_anime.contains(&"--icc-profile-auto".to_string()));
         assert!(sdr_anime.contains(&"--deband=yes".to_string()));
         assert!(sdr_anime.contains(&"--deband-grain=0".to_string()));
+        assert!(sdr_anime.contains(&"--scale=ewa_lanczossharp".to_string()));
         assert!(sdr_anime.contains(&"--sharpen=0.15".to_string()));
+
+        // 4b. Native 4K SDR anime MUST NOT force ewa_lanczossharp or sharpen=0.15
+        let mut sdr_4k_anime = vec![];
+        append_video_color_args(
+            &mut sdr_4k_anime,
+            &MpvColorCfg {
+                hdr: false,
+                hdr_now: false,
+                dv: 0,
+                bits: 8,
+                oled_peak: "auto",
+                mpv_icc_auto: false,
+                use_vsr: false,
+                deint: false,
+                is_anime: true,
+                is_native_4k: true,
+                mpv_anime_sharp: true,
+            },
+        );
+        assert!(!sdr_4k_anime.contains(&"--scale=ewa_lanczossharp".to_string()));
+        assert!(!sdr_4k_anime.contains(&"--sharpen=0.15".to_string()));
 
         // 5. SDR 10-bit with VSR + live deinterlace
         let mut sdr_vsr = vec![];
@@ -1686,6 +2135,7 @@ mod tests {
                 use_vsr: true,
                 deint: true,
                 is_anime: false,
+                is_native_4k: false,
                 mpv_anime_sharp: false,
             },
         );

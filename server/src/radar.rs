@@ -1319,6 +1319,47 @@ fn bout_mentions_title(comp: &Value) -> bool {
     false
 }
 
+/// Deterministic, 100% non-spoiler fighter ordering for completed UFC bouts:
+/// - Preserves official pre-fight event headline billing ("A vs. B") when both fighters match the headline.
+/// - Otherwise sorts alphabetically by normalized name, NEVER by ESPN's post-fight `order` or `winner`.
+pub(crate) fn order_ufc_fighters_non_spoiler(event_name: &str, a: String, b: String) -> (String, String) {
+    let head = parse_headline_fighters(event_name);
+    if head.len() == 2 {
+        if fighter_matches(&a, &head[0]) && fighter_matches(&b, &head[1]) {
+            return (a, b);
+        }
+        if fighter_matches(&a, &head[1]) && fighter_matches(&b, &head[0]) {
+            return (b, a);
+        }
+    }
+    let na = norm(&a);
+    let nb = norm(&b);
+    if na > nb || (na == nb && a > b) {
+        (b, a)
+    } else {
+        (a, b)
+    }
+}
+
+fn sanitize_event_for_spoiler_free(ev: &SpoilerFreeUfcEvent) -> SpoilerFreeUfcEvent {
+    let mut out = ev.clone();
+    if out.state == "post" {
+        for b in &mut out.bouts {
+            let (fa, fb) = order_ufc_fighters_non_spoiler(
+                &out.name,
+                std::mem::take(&mut b.fighter_a),
+                std::mem::take(&mut b.fighter_b),
+            );
+            b.fighter_a = fa;
+            b.fighter_b = fb;
+        }
+        if let Some(main) = out.bouts.first() {
+            out.main_event = format!("{} vs. {}", main.fighter_a, main.fighter_b);
+        }
+    }
+    out
+}
+
 /// Parse a single ESPN MMA event JSON into a **100% spoiler-free** `SpoilerFreeUfcEvent`.
 /// Intentionally NEVER reads `winner`, `status.type.detail`, `status.period`, `status.clock`,
 /// `score`, `linescores`, `details`, `records`, or `highlights`.
@@ -1363,8 +1404,9 @@ pub(crate) fn parse_espn_ufc_event(ev: &Value) -> Option<SpoilerFreeUfcEvent> {
         if competitors.len() < 2 {
             continue;
         }
-        let mut sorted: Vec<&Value> = competitors.iter().collect();
-        sorted.sort_by_key(|c| c["order"].as_i64().unwrap_or(99));
+        let bout_completed = comp["status"]["type"]["completed"].as_bool().unwrap_or(false)
+            || comp["status"]["type"]["state"].as_str() == Some("post")
+            || state == "post";
 
         let athlete_name = |c: &Value| -> String {
             let a = s(&c["athlete"]["displayName"]);
@@ -1378,8 +1420,15 @@ pub(crate) fn parse_espn_ufc_event(ev: &Value) -> Option<SpoilerFreeUfcEvent> {
             s(&c["team"]["displayName"])
         };
 
-        let fighter_a = athlete_name(sorted[0]);
-        let fighter_b = athlete_name(sorted[1]);
+        let (fighter_a, fighter_b) = if bout_completed {
+            // ESPN frequently rewrites `order = 1` to the winner after a bout ends:
+            // never sort completed bouts by `order`; use deterministic non-spoiler ordering.
+            order_ufc_fighters_non_spoiler(&name, athlete_name(&competitors[0]), athlete_name(&competitors[1]))
+        } else {
+            let mut sorted: Vec<&Value> = competitors.iter().collect();
+            sorted.sort_by_key(|c| c["order"].as_i64().unwrap_or(99));
+            (athlete_name(sorted[0]), athlete_name(sorted[1]))
+        };
         if is_tba_fighter(&fighter_a) && is_tba_fighter(&fighter_b) {
             continue;
         }
@@ -1980,11 +2029,17 @@ pub async fn upcoming_ufc(app: Arc<App>) -> Vec<Value> {
             .unwrap_or(i64::MAX)
     });
 
+    let ufc_spoiler_free = app.state.read(|st| st["prefs"]["ufcSpoilerFree"].as_bool().unwrap_or(false));
     sorted
         .iter()
         .map(|ev| {
             let replay = match_espn_to_replay(ev, &replays_arc);
-            upcoming_ufc_event_json(ev, today, now_utc, replay)
+            if ufc_spoiler_free && ev.state == "post" {
+                let safe = sanitize_event_for_spoiler_free(ev);
+                upcoming_ufc_event_json(&safe, today, now_utc, replay)
+            } else {
+                upcoming_ufc_event_json(ev, today, now_utc, replay)
+            }
         })
         .collect()
 }
@@ -2054,6 +2109,15 @@ pub async fn fight_card_for_meta(
     .await
     .unwrap_or_default();
 
+    let ufc_spoiler_free = app.state.read(|st| st["prefs"]["ufcSpoilerFree"].as_bool().unwrap_or(false));
+    let fmt_found = |ev: &SpoilerFreeUfcEvent| -> Value {
+        if ufc_spoiler_free && ev.state == "post" {
+            fight_card_found_json(&sanitize_event_for_spoiler_free(ev))
+        } else {
+            fight_card_found_json(ev)
+        }
+    };
+
     // 1. Check fresh entries already in ufc-cards-cache.json (14-day TTL)
     let fresh_events: Vec<SpoilerFreeUfcEvent> = cache
         .events
@@ -2062,14 +2126,14 @@ pub async fn fight_card_for_meta(
         .map(|ce| ce.event.clone())
         .collect();
     if let Some(ev) = match_ufc_event(&fresh_events, &query) {
-        return fight_card_found_json(ev);
+        return fmt_found(ev);
     }
 
     // 2. Also check radar-ufc-cache.json for zero-latency hits on recent/upcoming events
     if let Some(rc) = radar_cache {
         if now - rc.fetched_at < FIGHT_CARD_TTL_MS {
             if let Some(ev) = match_ufc_event(&rc.events, &query) {
-                return fight_card_found_json(ev);
+                return fmt_found(ev);
             }
         }
     }
@@ -2140,7 +2204,7 @@ pub async fn fight_card_for_meta(
     }
 
     if let Some(ev) = matched_result {
-        return fight_card_found_json(&ev);
+        return fmt_found(&ev);
     }
 
     // Final fallback: check stale cached events if network was unavailable
@@ -2150,7 +2214,7 @@ pub async fn fight_card_for_meta(
         .map(|ce| ce.event.clone())
         .collect();
     if let Some(ev) = match_ufc_event(&all_cached, &query) {
-        return fight_card_found_json(ev);
+        return fmt_found(ev);
     }
 
     fight_card_not_found_json()
@@ -2636,5 +2700,56 @@ mod tests {
         assert_eq!(loaded.years.get("2026"), Some(&123_456));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn completed_ufc_bouts_never_order_winner_first() {
+        // ESPN puts winner at order=1 even when winner's name is alphabetically second ("Zed Winner" vs "Adam Loser")
+        let raw = json!({
+            "id": "600099999",
+            "name": "UFC Fight Night: Alpha vs. Beta",
+            "shortName": "UFC Fight Night",
+            "date": "2026-06-01T22:00Z",
+            "status": { "type": { "state": "post", "completed": true } },
+            "competitions": [
+                {
+                    "id": "101",
+                    "date": "2026-06-01T22:00Z",
+                    "type": { "abbreviation": "Lightweight" },
+                    "format": { "regulation": { "periods": 3 } },
+                    "status": { "type": { "state": "post", "completed": true } },
+                    "competitors": [
+                        { "order": 1, "winner": true, "athlete": { "displayName": "Zed Winner" } },
+                        { "order": 2, "winner": false, "athlete": { "displayName": "Adam Loser" } }
+                    ]
+                },
+                {
+                    "id": "102",
+                    "date": "2026-06-02T01:00Z",
+                    "type": { "abbreviation": "Welterweight" },
+                    "format": { "regulation": { "periods": 5 } },
+                    "status": { "type": { "state": "post", "completed": true } },
+                    "competitors": [
+                        { "order": 1, "winner": true, "athlete": { "displayName": "Beta Fighter" } },
+                        { "order": 2, "winner": false, "athlete": { "displayName": "Alpha Fighter" } }
+                    ]
+                }
+            ]
+        });
+        let ev = parse_espn_ufc_event(&raw).expect("parsed");
+        // Main event matches pre-fight headline "Alpha vs. Beta", NOT winner-first "Beta"
+        assert_eq!(ev.bouts[0].fighter_a, "Alpha Fighter");
+        assert_eq!(ev.bouts[0].fighter_b, "Beta Fighter");
+        // Undercard completed bout orders alphabetically ("Adam Loser" before "Zed Winner"), NOT winner-first!
+        assert_eq!(ev.bouts[1].fighter_a, "Adam Loser");
+        assert_eq!(ev.bouts[1].fighter_b, "Zed Winner");
+
+        // Pre-cached older event sanitized when ufcSpoilerFree is active
+        let mut stale_cached = ev.clone();
+        stale_cached.bouts[1].fighter_a = "Zed Winner".into();
+        stale_cached.bouts[1].fighter_b = "Adam Loser".into();
+        let safe = sanitize_event_for_spoiler_free(&stale_cached);
+        assert_eq!(safe.bouts[1].fighter_a, "Adam Loser");
+        assert_eq!(safe.bouts[1].fighter_b, "Zed Winner");
     }
 }

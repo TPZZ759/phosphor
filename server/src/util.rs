@@ -1,6 +1,9 @@
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Unified playback completion ratio threshold (90%) shared across Continue Watching, DNA, Discover, and Fights.
+pub const COMPLETE_RATIO: f64 = 0.90;
+
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }

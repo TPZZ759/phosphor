@@ -7,15 +7,25 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::process::{Child, Command};
+
+const MAX_PROBE_ENTRIES: usize = 10_000;
+const PROBE_FLUSH_DEBOUNCE_MS: u64 = 3_000;
+
+const KIND_OTHER: u8 = 0;
+const KIND_MOVIE: u8 = 1;
+const KIND_SERIES: u8 = 2;
+const KIND_LIVE: u8 = 3;
 
 #[derive(Default)]
 struct ProbeStore {
     by_key: HashMap<String, Value>,
-    /// O(1) secondary index: `(normalized_kind, numeric_id) -> probe_key`
-    by_id: HashMap<(String, i64), String>,
+    /// Zero-alloc O(1) secondary index: `(kind_code, numeric_id) -> probe_key`
+    by_id: HashMap<(u8, i64), String>,
+    /// Last-access/insert timestamps for bounded LRU eviction (max `MAX_PROBE_ENTRIES`)
+    last_used: HashMap<String, i64>,
 }
 
 impl ProbeStore {
@@ -23,8 +33,10 @@ impl ProbeStore {
         let mut store = ProbeStore {
             by_key: HashMap::with_capacity(by_key.len()),
             by_id: HashMap::with_capacity(by_key.len()),
+            last_used: HashMap::with_capacity(by_key.len()),
         };
         let mut migrated = false;
+        let now = now_ms();
         for (old_k, v) in by_key {
             let new_k = migrate_probe_key(&old_k);
             if new_k != old_k {
@@ -37,8 +49,11 @@ impl ProbeStore {
                 .get(&new_k)
                 .map_or(false, |ev| ev["v"].as_i64() == Some(2) && v["v"].as_i64() != Some(2));
             if !keep_existing {
-                store.insert(new_k, v);
+                store.insert_at(new_k, v, now);
             }
+        }
+        if store.prune_lru() {
+            migrated = true;
         }
         (store, migrated)
     }
@@ -51,20 +66,28 @@ impl ProbeStore {
         let (store, migrated) = Self::from_map_migrating(raw_probes);
         if migrated {
             if let Ok(bytes) = serde_json::to_vec(&store.by_key) {
-                atomic_write_file(path, &bytes, lock);
-                println!(
-                    "[stream] migrated {} probe-cache entries to credential-free keys",
-                    store.by_key.len()
-                );
+                let _g = lock.lock().unwrap();
+                if let Err(e) = crate::store::atomic_write(path, &bytes) {
+                    eprintln!("[stream] ERROR: failed to save migrated probe cache: {e}");
+                } else {
+                    println!(
+                        "[stream] migrated {} probe-cache entries to credential-free keys",
+                        store.by_key.len()
+                    );
+                }
             }
         }
         store
     }
 
     fn insert(&mut self, k: String, v: Value) {
+        self.insert_at(k, v, now_ms());
+    }
+
+    fn insert_at(&mut self, k: String, v: Value, ts: i64) {
         if let Some((kind, id)) = parse_probe_key(&k) {
             let new_v2 = v["v"].as_i64() == Some(2);
-            let replace = match self.by_id.get(&(kind.clone(), id)) {
+            let replace = match self.by_id.get(&(kind, id)) {
                 None => true,
                 Some(old_k) => {
                     new_v2
@@ -79,27 +102,56 @@ impl ProbeStore {
                 self.by_id.insert((kind, id), k.clone());
             }
         }
+        self.last_used.insert(k.clone(), ts);
         self.by_key.insert(k, v);
-    }
-
-    fn remove(&mut self, k: &str) {
-        self.by_key.remove(k);
-        if let Some((kind, id)) = parse_probe_key(k) {
-            if self.by_id.get(&(kind.clone(), id)).map(|s| s.as_str()) == Some(k) {
-                self.by_id.remove(&(kind, id));
-            }
+        if self.by_key.len() > MAX_PROBE_ENTRIES {
+            self.prune_lru();
         }
     }
 
+    fn touch(&mut self, k: &str) {
+        if self.by_key.contains_key(k) {
+            self.last_used.insert(k.to_string(), now_ms());
+        }
+    }
+
+    fn prune_lru(&mut self) -> bool {
+        if self.by_key.len() <= MAX_PROBE_ENTRIES {
+            return false;
+        }
+        let drop_n = self.by_key.len() - MAX_PROBE_ENTRIES;
+        let mut order: Vec<(i64, String)> = self
+            .by_key
+            .keys()
+            .map(|k| (self.last_used.get(k).copied().unwrap_or(0), k.clone()))
+            .collect();
+        order.sort_unstable_by_key(|x| x.0);
+        for (_, k) in order.into_iter().take(drop_n) {
+            self.remove(&k);
+        }
+        true
+    }
+
+    fn remove(&mut self, k: &str) -> bool {
+        let removed = self.by_key.remove(k).is_some();
+        self.last_used.remove(k);
+        if let Some((kind, id)) = parse_probe_key(k) {
+            if self.by_id.get(&(kind, id)).map(|s| s.as_str()) == Some(k) {
+                self.by_id.remove(&(kind, id));
+            }
+        }
+        removed
+    }
+
     fn get_by_kind_id(&self, kind: &str, id: i64) -> Option<&Value> {
-        let nk = norm_kind(kind);
-        let k = self.by_id.get(&(nk.to_string(), id))?;
+        let nk = norm_kind_code(kind);
+        let k = self.by_id.get(&(nk, id))?;
         self.by_key.get(k)
     }
 
     fn find_by_id_any<T, F: Fn(&Value) -> Option<T>>(&self, id: i64, f: F) -> Option<T> {
-        for kind in ["movie", "series", "live", ""] {
-            if let Some(k) = self.by_id.get(&(kind.to_string(), id)) {
+        for kind in [KIND_MOVIE, KIND_SERIES, KIND_LIVE, KIND_OTHER] {
+            if let Some(k) = self.by_id.get(&(kind, id)) {
                 if let Some(v) = self.by_key.get(k) {
                     if let Some(res) = f(v) {
                         return Some(res);
@@ -119,7 +171,11 @@ pub struct Streamer {
     sub_dir: PathBuf,
     probe_file: PathBuf,
     probe_save_lock: Arc<Mutex<()>>,
-    probes: Mutex<ProbeStore>,
+    probes: Arc<Mutex<ProbeStore>>,
+    probes_dirty: Arc<AtomicBool>,
+    probe_flush_scheduled: Arc<AtomicBool>,
+    /// Timestamp (ms) until which NVENC transcodes fall back to `libx264` after a runtime failure.
+    nvenc_fallback_until: Arc<AtomicI64>,
     /// `(seq, video marker expected, audio marker expected, video transcoded, requested start)`
     markers: Mutex<(u64, bool, bool, bool, f64)>,
     /// called with the session's audio tap when it ends (intro detection)
@@ -129,8 +185,8 @@ pub struct Streamer {
     cut: Arc<Mutex<Vec<(String, i64)>>>,
     /// page that owns the current session (several app windows share one connection)
     pub owner: Mutex<String>,
-    /// (seq, probe-cache key, start time) of the current session
-    began: Mutex<(u64, String, i64)>,
+    /// (seq, probe-cache key, start time, used_nvenc) of the current session
+    began: Mutex<(u64, String, i64, bool)>,
 }
 
 const TEXT_SUBS: &[&str] = &["subrip", "ass", "ssa", "mov_text", "webvtt", "text", "srt"];
@@ -204,51 +260,106 @@ fn migrate_probe_key(k: &str) -> String {
     }
 }
 
-fn norm_kind(kind: &str) -> &'static str {
+fn norm_kind_code(kind: &str) -> u8 {
     match kind {
-        "movie" | "m" | "vod" => "movie",
-        "series" | "s" | "e" | "episode" | "tv" => "series",
-        "live" | "l" => "live",
-        _ => "",
+        "movie" | "m" | "vod" => KIND_MOVIE,
+        "series" | "s" | "e" | "episode" | "tv" => KIND_SERIES,
+        "live" | "l" => KIND_LIVE,
+        _ => KIND_OTHER,
     }
 }
 
-/// Extract `(kind, id)` from a probe-cache key like `"movie:12345"` or legacy `"/movie/user/pass/12345.mkv"`.
-fn parse_probe_key(k: &str) -> Option<(String, i64)> {
+/// Zero-alloc extraction of `(kind_code, id)` from a probe-cache key like `"movie:12345"` or legacy `"/movie/user/pass/12345.mkv"`.
+fn parse_probe_key(k: &str) -> Option<(u8, i64)> {
     if let Some((kind, id_str)) = k.split_once(':') {
-        if matches!(kind, "movie" | "series" | "live") {
-            let id: i64 = id_str.parse().ok()?;
-            return Some((kind.to_string(), id));
-        }
+        let code = match kind {
+            "movie" => KIND_MOVIE,
+            "series" => KIND_SERIES,
+            "live" => KIND_LIVE,
+            _ => return None,
+        };
+        let id: i64 = id_str.parse().ok()?;
+        return Some((code, id));
     }
-    let kind = if k.starts_with("/movie/") {
-        "movie"
+    let code = if k.starts_with("/movie/") {
+        KIND_MOVIE
     } else if k.starts_with("/series/") {
-        "series"
+        KIND_SERIES
     } else if k.starts_with("/live/") {
-        "live"
+        KIND_LIVE
     } else {
-        ""
+        KIND_OTHER
     };
     let tail = k.rsplit('/').next()?;
     let id_part = tail.split('.').next()?;
     let id: i64 = id_part.parse().ok()?;
-    Some((kind.to_string(), id))
+    Some((code, id))
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8], lock: &Mutex<()>) {
-    let _g = lock.lock().unwrap();
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, bytes).is_ok() {
-        for _ in 0..3 {
-            if std::fs::rename(&tmp, path).is_ok() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        let _ = std::fs::copy(&tmp, path);
-        let _ = std::fs::remove_file(&tmp);
+static NVENC_PROBE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+
+/// One-time cached check for NVENC usability (`h264_nvenc` / `hevc_nvenc`).
+/// Honors `PHOSPHOR_SW_ENC=1` / `TV_SW_ENC=1` override for forcing software `libx264`.
+fn nvenc_available(codec: &'static str) -> bool {
+    if crate::util::env_any(&["PHOSPHOR_SW_ENC", "TV_SW_ENC"]).is_some() {
+        return false;
     }
+    let cache = NVENC_PROBE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&ok) = cache.lock().unwrap().get(codec) {
+        return ok;
+    }
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=128x128:d=0.04",
+        "-frames:v",
+        "1",
+        "-c:v",
+        codec,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let ok = match cmd.spawn() {
+        Ok(mut child) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            let mut success = false;
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        success = st.success();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+            if !success {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            success
+        }
+        Err(_) => false,
+    };
+    if !ok {
+        println!("[stream] {codec} unavailable — falling back to libx264 software encode");
+    }
+    cache.lock().unwrap().insert(codec, ok);
+    ok
 }
 
 pub fn pick_subs(subs: &Value) -> Value {
@@ -283,6 +394,7 @@ struct FfmpegBuildCfg<'a> {
     start: f64,
     audio: i64,
     transcode: bool,
+    use_sw: bool,
     info: Option<&'a Value>,
     audio_delay_ms: i64,
     ts: bool,
@@ -296,6 +408,7 @@ struct FfmpegBuildPlan {
     args: Vec<String>,
     vcodec: String,
     must_tx: bool,
+    used_nvenc: bool,
     has_v: bool,
     has_a: bool,
     sub_count: usize,
@@ -314,7 +427,12 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
         || do_deint
         || ten_bit_avc
         || (!vcodec.is_empty() && !["h264", "hevc", "av1", "vp9"].contains(&vcodec.as_str()));
-    let hdr = pic["hdr"].as_str().map_or(false, |h| !h.is_empty());
+    let hdr_kind = pic["hdr"].as_str().unwrap_or("");
+    let hdr = !hdr_kind.is_empty();
+    let dv_profile = pic["dv"].as_i64().unwrap_or(0);
+    // Dolby Vision Profile 5 uses proprietary IPTPQc2 color space (no HDR10 base layer):
+    // NEVER re-tag DV P5 as bt2020/smpte2084 on hevc_nvenc or it produces green/purple corruption!
+    let is_dv_p5 = dv_profile == 5 || (hdr_kind == "DV" && dv_profile != 7 && dv_profile != 8);
 
     let mut a: Vec<String> = vec![
         "-y".into(),
@@ -398,8 +516,34 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
         a.push("bwdif=mode=1:parity=-1:deint=1".into());
     }
 
-    // NVENC VBR CQ mode: -rc vbr -b:v 0 -maxrate 30M -bufsize 60M avoids ffmpeg's 2 Mbps default cap!
-    if must_tx && hdr {
+    // NVENC VBR CQ mode with spatial+temporal AQ for clean OLED dark scenes; automatic libx264
+    // software fallback when NVENC is unavailable or fails to initialize.
+    let mut used_nvenc = false;
+    if must_tx && cfg.use_sw {
+        for x in [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-maxrate",
+            "25M",
+            "-bufsize",
+            "50M",
+            "-bf",
+            "0",
+            "-profile:v",
+            "high",
+            "-level:v",
+            "5.1",
+            "-pix_fmt",
+            "yuv420p",
+        ] {
+            a.push(x.into());
+        }
+    } else if must_tx && hdr {
+        used_nvenc = true;
         for x in [
             "-c:v",
             "hevc_nvenc",
@@ -417,26 +561,38 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
             "60M",
             "-bf",
             "0",
+            "-spatial-aq",
+            "1",
+            "-temporal-aq",
+            "1",
             "-profile:v",
             "main10",
             "-pix_fmt",
             "p010le",
             "-tag:v",
             "hvc1",
-            "-color_primaries",
-            "bt2020",
-            "-colorspace",
-            "bt2020nc",
-            "-color_trc",
-            if pic["hdr"] == "HLG" {
-                "arib-std-b67"
-            } else {
-                "smpte2084"
-            },
         ] {
             a.push(x.into());
         }
+        // Only tag standard BT.2020 PQ/HLG streams; NEVER re-tag DV Profile 5 (IPTPQc2) as bt2020/smpte2084!
+        if !is_dv_p5 {
+            for x in [
+                "-color_primaries",
+                "bt2020",
+                "-colorspace",
+                "bt2020nc",
+                "-color_trc",
+                if hdr_kind == "HLG" {
+                    "arib-std-b67"
+                } else {
+                    "smpte2084"
+                },
+            ] {
+                a.push(x.into());
+            }
+        }
     } else if must_tx {
+        used_nvenc = true;
         for x in [
             "-c:v",
             "h264_nvenc",
@@ -454,6 +610,10 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
             "60M",
             "-bf",
             "0",
+            "-spatial-aq",
+            "1",
+            "-temporal-aq",
+            "1",
             "-profile:v",
             "high",
             "-level:v",
@@ -639,6 +799,7 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
         args: a,
         vcodec,
         must_tx,
+        used_nvenc,
         has_v,
         has_a,
         sub_count,
@@ -649,8 +810,9 @@ impl Streamer {
     pub fn new(data: &Path) -> Self {
         let sub_dir = data.join("subs");
         let _ = std::fs::create_dir_all(&sub_dir);
-        // Clean up stale session subdirectories and legacy loose files from previous server runs
+        // Clean up stale session subdirectories, legacy loose files, and stale Whisper/mpvsync temp files
         let clean_dir = sub_dir.clone();
+        let data_for_sweep = data.to_path_buf();
         std::thread::spawn(move || {
             if let Ok(rd) = std::fs::read_dir(&clean_dir) {
                 for entry in rd.flatten() {
@@ -662,6 +824,7 @@ impl Streamer {
                     }
                 }
             }
+            crate::extsubs::sweep_stale_temps(&data_for_sweep);
         });
         let probe_file = data.join("probe-cache.json");
         let probe_save_lock = Arc::new(Mutex::new(()));
@@ -674,13 +837,16 @@ impl Streamer {
             sub_dir,
             probe_file,
             probe_save_lock,
-            probes: Mutex::new(store),
+            probes: Arc::new(Mutex::new(store)),
+            probes_dirty: Arc::new(AtomicBool::new(false)),
+            probe_flush_scheduled: Arc::new(AtomicBool::new(false)),
+            nvenc_fallback_until: Arc::new(AtomicI64::new(0)),
             markers: Mutex::new((0, false, false, false, 0.0)),
             on_stop: Arc::new(Mutex::new(None)),
             bytes: AtomicU64::new(0),
             cut: Arc::new(Mutex::new(vec![])),
             owner: Mutex::new(String::new()),
-            began: Mutex::new((0, String::new(), 0)),
+            began: Mutex::new((0, String::new(), 0, false)),
         }
     }
 
@@ -712,8 +878,41 @@ impl Streamer {
             .unwrap_or(0.0)
     }
 
+    pub fn flush_probes(&self) {
+        flush_probes_inner(
+            &self.probes,
+            &self.probes_dirty,
+            &self.probe_file,
+            &self.probe_save_lock,
+        );
+    }
+
+    fn schedule_probe_flush(&self) {
+        self.probes_dirty.store(true, Ordering::SeqCst);
+        if self.probe_flush_scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let probes = self.probes.clone();
+        let dirty = self.probes_dirty.clone();
+        let scheduled = self.probe_flush_scheduled.clone();
+        let path = self.probe_file.clone();
+        let lock = self.probe_save_lock.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(PROBE_FLUSH_DEBOUNCE_MS));
+                flush_probes_inner(&probes, &dirty, &path, &lock);
+                scheduled.store(false, Ordering::SeqCst);
+                if !dirty.load(Ordering::SeqCst) || scheduled.swap(true, Ordering::SeqCst) {
+                    break;
+                }
+            }
+        });
+    }
+
     pub fn evict_probe(&self, url: &str) {
-        self.probes.lock().unwrap().remove(&pkey(url));
+        if self.probes.lock().unwrap().remove(&pkey(url)) {
+            self.schedule_probe_flush();
+        }
     }
 
     /// Was this stream id cut by us (another session, a probe, a stop) in the last `ms`? Then a player
@@ -759,6 +958,10 @@ impl Streamer {
             }
             self.ended(seq);
         }
+        if reason == "shutdown" {
+            crate::extsubs::kill_active_whisper();
+            self.flush_probes();
+        }
     }
 
     fn stop_if(&self, seq: u64, reason: &str) {
@@ -797,10 +1000,14 @@ impl Streamer {
     pub async fn probe(&self, url: &str, ua: &str) -> Option<Value> {
         let k = pkey(url);
         // v2 entries carry picture details (resolution, HDR, frame rate); older ones are re-probed
-        if let Some(mut v) = self.probes.lock().unwrap().by_key.get(&k).cloned() {
-            if v["v"].as_i64() == Some(2) {
-                fix_fps(&mut v["pic"]);
-                return Some(v);
+        {
+            let mut p = self.probes.lock().unwrap();
+            if let Some(mut v) = p.by_key.get(&k).cloned() {
+                if v["v"].as_i64() == Some(2) {
+                    p.touch(&k);
+                    fix_fps(&mut v["pic"]);
+                    return Some(v);
+                }
             }
         }
         self.stop("probe");
@@ -974,17 +1181,11 @@ impl Streamer {
             .and_then(|x| x.parse::<f64>().ok())
             .map(|b| (b / 1000.0).round())
             .unwrap_or(0.0));
-        let bytes = {
+        {
             let mut p = self.probes.lock().unwrap();
             p.insert(k, r.clone());
-            serde_json::to_vec(&p.by_key).ok()
-        };
-        if let Some(bytes) = bytes {
-            let path = self.probe_file.clone();
-            let lock = self.probe_save_lock.clone();
-            let _ = tokio::task::spawn_blocking(move || atomic_write_file(&path, &bytes, &lock))
-                .await;
         }
+        self.schedule_probe_flush();
         Some(r)
     }
 
@@ -1024,26 +1225,7 @@ impl Streamer {
     /// First packet of a framecrc marker: (dts, pts) in seconds, plus the audio sample rate if any.
     fn marker_in(&self, dir: &Path, name: &str) -> Option<(f64, f64, f64)> {
         let t = std::fs::read_to_string(dir.join(name)).ok()?;
-        let mut tb = 0.001;
-        let mut sr = 0.0;
-        for l in t.lines() {
-            if let Some(x) = l.strip_prefix("#tb 0:") {
-                if let Some((n, d)) = x.trim().split_once('/') {
-                    tb = n.trim().parse::<f64>().ok()? / d.trim().parse::<f64>().ok()?;
-                }
-            }
-            if let Some(x) = l.strip_prefix("#sample_rate 0:") {
-                sr = x.trim().parse().unwrap_or(0.0);
-            }
-        }
-        let l = t.lines().find(|l| l.starts_with("0,"))?;
-        let c: Vec<&str> = l.split(',').map(|x| x.trim()).collect();
-        let dts: i64 = c.get(1)?.parse().ok()?;
-        let pts: i64 = c.get(2)?.parse().unwrap_or(dts);
-        if dts.abs() > 1_000_000_000_000_000 {
-            return None; // NOPTS
-        }
-        Some((dts as f64 * tb, pts as f64 * tb, sr))
+        parse_framecrc_marker(&t)
     }
 
     fn starts_from_dir(
@@ -1177,13 +1359,18 @@ impl Streamer {
         let via_local = local_src.is_some();
         let src = local_src.unwrap_or_else(|| url.to_string());
 
-        let plan = build_ffmpeg_args(&FfmpegBuildCfg {
+        let need_hdr_enc = info
+            .and_then(|i| i["pic"]["hdr"].as_str())
+            .map_or(false, |h| !h.is_empty());
+        let mut use_sw = now_ms() < self.nvenc_fallback_until.load(Ordering::Relaxed);
+        let mut plan = build_ffmpeg_args(&FfmpegBuildCfg {
             src: &src,
             ua,
             live,
             start,
             audio,
             transcode,
+            use_sw,
             info,
             audio_delay_ms,
             ts,
@@ -1192,10 +1379,34 @@ impl Streamer {
             deint,
             sdir: &sdir,
         });
+        if plan.used_nvenc {
+            let codec = if need_hdr_enc { "hevc_nvenc" } else { "h264_nvenc" };
+            if !nvenc_available(codec) {
+                use_sw = true;
+                plan = build_ffmpeg_args(&FfmpegBuildCfg {
+                    src: &src,
+                    ua,
+                    live,
+                    start,
+                    audio,
+                    transcode,
+                    use_sw: true,
+                    info,
+                    audio_delay_ms,
+                    ts,
+                    surround_out,
+                    night,
+                    deint,
+                    sdir: &sdir,
+                });
+            }
+        }
+        let _ = use_sw;
         let FfmpegBuildPlan {
             args: a,
             vcodec,
             must_tx,
+            used_nvenc,
             has_v,
             has_a,
             sub_count,
@@ -1214,32 +1425,67 @@ impl Streamer {
         };
         let cancel_tok = lease.as_ref().map(|l| l.cancel_token());
 
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(&a)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true);
-        // PHOSPHOR_FFLOG / TV_FFLOG=1: ffmpeg's errors go to data/ffmpeg.log (diagnostics)
-        match crate::util::env_any(&["PHOSPHOR_FFLOG", "TV_FFLOG"]).and_then(|_| {
-            std::fs::File::create(
-                self.sub_dir
-                    .parent()
-                    .unwrap_or(&self.sub_dir)
-                    .join("ffmpeg.log"),
-            )
-            .ok()
-        }) {
-            Some(f) => {
-                cmd.stderr(f);
+        let spawn_ffmpeg = |args: &[String]| -> std::io::Result<Child> {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true);
+            // PHOSPHOR_FFLOG / TV_FFLOG=1: ffmpeg's errors go to data/ffmpeg.log (diagnostics)
+            match crate::util::env_any(&["PHOSPHOR_FFLOG", "TV_FFLOG"]).and_then(|_| {
+                std::fs::File::create(
+                    self.sub_dir
+                        .parent()
+                        .unwrap_or(&self.sub_dir)
+                        .join("ffmpeg.log"),
+                )
+                .ok()
+            }) {
+                Some(f) => {
+                    cmd.stderr(f);
+                }
+                None => {
+                    cmd.stderr(Stdio::null());
+                }
             }
-            None => {
-                cmd.stderr(Stdio::null());
-            }
-        }
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        let mut child = match cmd.spawn() {
+            #[cfg(windows)]
+            cmd.creation_flags(0x08000000);
+            cmd.spawn()
+        };
+
+        let mut actual_nvenc = used_nvenc;
+        let mut child = match spawn_ffmpeg(&a) {
             Ok(c) => c,
+            Err(e) if used_nvenc => {
+                println!("[stream] NVENC ffmpeg failed to start ({e}) — retrying with libx264 fallback");
+                self.nvenc_fallback_until
+                    .store(now_ms() + 10 * 60_000, Ordering::Relaxed);
+                actual_nvenc = false;
+                let sw_plan = build_ffmpeg_args(&FfmpegBuildCfg {
+                    src: &src,
+                    ua,
+                    live,
+                    start,
+                    audio,
+                    transcode,
+                    use_sw: true,
+                    info,
+                    audio_delay_ms,
+                    ts,
+                    surround_out,
+                    night,
+                    deint,
+                    sdir: &sdir,
+                });
+                match spawn_ffmpeg(&sw_plan.args) {
+                    Ok(c) => c,
+                    Err(e2) => {
+                        drop(lease);
+                        println!("[stream] ffmpeg libx264 fallback failed to start: {e2}");
+                        return None;
+                    }
+                }
+            }
             Err(e) => {
                 drop(lease);
                 println!("[stream] ffmpeg failed to start: {e}");
@@ -1253,7 +1499,7 @@ impl Streamer {
         }
         let out = child.stdout.take()?;
         *self.active.lock().unwrap() = Some((seq, key.to_string(), child, lease));
-        *self.began.lock().unwrap() = (seq, pkey(url), now_ms());
+        *self.began.lock().unwrap() = (seq, pkey(url), now_ms(), actual_nvenc);
         if let Some(tok) = cancel_tok {
             if tokio::runtime::Handle::try_current().is_ok() {
                 let active_arc = self.active.clone();
@@ -1322,9 +1568,16 @@ impl Streamer {
                 None => return false,
                 Some(Ok(Some(code))) => {
                     if !code.success() {
-                        let (s, k, t) = self.began.lock().unwrap().clone();
+                        let (s, k, t, used_nvenc) = self.began.lock().unwrap().clone();
                         if s == seq && now_ms() - t < 8000 {
-                            self.probes.lock().unwrap().remove(&k);
+                            if used_nvenc && self.bytes.load(Ordering::Relaxed) == 0 {
+                                println!("[stream] NVENC exited early with 0 bytes — enabling libx264 fallback for 10m");
+                                self.nvenc_fallback_until
+                                    .store(now_ms() + 10 * 60_000, Ordering::Relaxed);
+                            }
+                            if self.probes.lock().unwrap().remove(&k) {
+                                self.schedule_probe_flush();
+                            }
                         }
                     }
                     return code.success();
@@ -1347,6 +1600,66 @@ impl Streamer {
 
     pub fn finished(&self, seq: u64) {
         self.stop_if(seq, "client closed");
+    }
+}
+
+fn parse_framecrc_marker(t: &str) -> Option<(f64, f64, f64)> {
+    let mut tb = 0.001;
+    let mut sr = 0.0;
+    for l in t.lines() {
+        if let Some(x) = l.strip_prefix("#tb 0:") {
+            if let Some((n, d)) = x.trim().split_once('/') {
+                let num = n.trim().parse::<f64>().ok()?;
+                let den = d.trim().parse::<f64>().ok()?;
+                if !num.is_finite() || !den.is_finite() || num <= 0.0 || den <= 0.0 {
+                    return None;
+                }
+                tb = num / den;
+            }
+        }
+        if let Some(x) = l.strip_prefix("#sample_rate 0:") {
+            sr = x.trim().parse().unwrap_or(0.0);
+        }
+    }
+    if !tb.is_finite() || tb <= 0.0 {
+        return None;
+    }
+    let l = t.lines().find(|l| l.starts_with("0,"))?;
+    let c: Vec<&str> = l.split(',').map(|x| x.trim()).collect();
+    let dts: i64 = c.get(1)?.parse().ok()?;
+    let pts: i64 = c.get(2)?.parse().unwrap_or(dts);
+    if dts.abs() > 1_000_000_000_000_000 {
+        return None; // NOPTS
+    }
+    let dts_s = dts as f64 * tb;
+    let pts_s = pts as f64 * tb;
+    if !dts_s.is_finite() || !pts_s.is_finite() {
+        return None;
+    }
+    Some((dts_s, pts_s, sr))
+}
+
+fn flush_probes_inner(
+    probes: &Mutex<ProbeStore>,
+    dirty: &AtomicBool,
+    path: &Path,
+    lock: &Mutex<()>,
+) {
+    if !dirty.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let bytes = {
+        let mut p = probes.lock().unwrap();
+        p.prune_lru();
+        serde_json::to_vec(&p.by_key).ok()
+    };
+    let Some(bytes) = bytes else {
+        return;
+    };
+    let _g = lock.lock().unwrap();
+    if let Err(e) = crate::store::atomic_write(path, &bytes) {
+        eprintln!("[stream] ERROR: failed to flush probe-cache.json: {e}");
+        dirty.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1645,7 +1958,7 @@ mod tests {
             "subs": [{ "i": 0, "lang": "eng" }]
         });
 
-        // NVENC HDR10 transcode -> hevc_nvenc + VBR CQ + bt2020 + smpte2084
+        // NVENC HDR10 transcode -> hevc_nvenc + VBR CQ + spatial/temporal AQ + bt2020 + smpte2084
         let hdr_plan = build_ffmpeg_args(&FfmpegBuildCfg {
             src: "http://127.0.0.1:7878/spool/1",
             ua: "TestUA",
@@ -1653,6 +1966,7 @@ mod tests {
             start: 120.0,
             audio: 0,
             transcode: true,
+            use_sw: false,
             info: Some(&hdr_info),
             audio_delay_ms: 0,
             ts: false,
@@ -1662,14 +1976,66 @@ mod tests {
             sdir,
         });
         assert!(hdr_plan.must_tx);
+        assert!(hdr_plan.used_nvenc);
         assert!(hdr_plan.args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
         assert!(hdr_plan.args.windows(2).any(|w| w == ["-rc", "vbr"]));
         assert!(hdr_plan.args.windows(2).any(|w| w == ["-b:v", "0"]));
         assert!(hdr_plan.args.windows(2).any(|w| w == ["-maxrate", "30M"]));
+        assert!(hdr_plan.args.windows(2).any(|w| w == ["-spatial-aq", "1"]));
+        assert!(hdr_plan.args.windows(2).any(|w| w == ["-temporal-aq", "1"]));
         assert!(hdr_plan.args.windows(2).any(|w| w == ["-profile:v", "main10"]));
         assert!(hdr_plan.args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
         assert!(hdr_plan.args.windows(2).any(|w| w == ["-color_trc", "smpte2084"]));
         assert!(!hdr_plan.args.contains(&"-noaccurate_seek".to_string()));
+
+        // Dolby Vision Profile 5 transcode -> MUST NOT re-tag as bt2020/smpte2084!
+        let dv5_info = json!({
+            "video": "hevc",
+            "pic": { "w": 3840, "h": 2160, "bits": 10, "hdr": "DV", "dv": 5 },
+            "audio": [{ "i": 0, "ch": 6, "lang": "eng" }],
+            "subs": []
+        });
+        let dv5_plan = build_ffmpeg_args(&FfmpegBuildCfg {
+            src: "http://127.0.0.1:7878/spool/dv5",
+            ua: "TestUA",
+            live: false,
+            start: 0.0,
+            audio: 0,
+            transcode: true,
+            use_sw: false,
+            info: Some(&dv5_info),
+            audio_delay_ms: 0,
+            ts: false,
+            surround_out: false,
+            night: false,
+            deint: false,
+            sdir,
+        });
+        assert!(dv5_plan.args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+        assert!(dv5_plan.args.windows(2).any(|w| w == ["-spatial-aq", "1"]));
+        assert!(!dv5_plan.args.contains(&"-color_primaries".to_string()));
+        assert!(!dv5_plan.args.contains(&"-colorspace".to_string()));
+        assert!(!dv5_plan.args.contains(&"-color_trc".to_string()));
+
+        // Software fallback -> libx264 when NVENC unavailable
+        let sw_plan = build_ffmpeg_args(&FfmpegBuildCfg {
+            src: "http://127.0.0.1:7878/spool/sw",
+            ua: "TestUA",
+            live: false,
+            start: 0.0,
+            audio: 0,
+            transcode: true,
+            use_sw: true,
+            info: Some(&hdr_info),
+            audio_delay_ms: 0,
+            ts: false,
+            surround_out: false,
+            night: false,
+            deint: false,
+            sdir,
+        });
+        assert!(!sw_plan.used_nvenc);
+        assert!(sw_plan.args.windows(2).any(|w| w == ["-c:v", "libx264"]));
 
         // HLG HDR -> arib-std-b67
         let hlg_info = json!({
@@ -1685,6 +2051,7 @@ mod tests {
             start: 0.0,
             audio: 0,
             transcode: true,
+            use_sw: false,
             info: Some(&hlg_info),
             audio_delay_ms: 0,
             ts: false,
@@ -1709,6 +2076,7 @@ mod tests {
             start: 0.0,
             audio: 0,
             transcode: false,
+            use_sw: false,
             info: Some(&hi10_info),
             audio_delay_ms: 0,
             ts: false,
@@ -1719,6 +2087,8 @@ mod tests {
         });
         assert!(sdr_plan.must_tx);
         assert!(sdr_plan.args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(sdr_plan.args.windows(2).any(|w| w == ["-spatial-aq", "1"]));
+        assert!(sdr_plan.args.windows(2).any(|w| w == ["-temporal-aq", "1"]));
         assert!(sdr_plan.args.windows(2).any(|w| w == ["-profile:v", "high"]));
         assert!(sdr_plan.args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
 
@@ -1730,6 +2100,7 @@ mod tests {
             start: 45.0,
             audio: 0,
             transcode: false,
+            use_sw: false,
             info: Some(&hdr_info),
             audio_delay_ms: 0,
             ts: false,
@@ -1763,6 +2134,7 @@ mod tests {
             start: 60.0,
             audio: 0,
             transcode: false,
+            use_sw: false,
             info: Some(&info_51),
             audio_delay_ms: -250,
             ts: false,
@@ -1805,6 +2177,7 @@ mod tests {
             start: 0.0,
             audio: 0,
             transcode: false,
+            use_sw: false,
             info: Some(&info_51),
             audio_delay_ms: 0,
             ts: false,
@@ -1825,6 +2198,7 @@ mod tests {
             start: 0.0,
             audio: 0,
             transcode: false,
+            use_sw: false,
             info: Some(&info_51),
             audio_delay_ms: -150,
             ts: false,
@@ -1919,5 +2293,30 @@ mod tests {
         let mut stale = json!({ "fps": 24.417 });
         fix_fps(&mut stale);
         assert_eq!(stale["fps"], 23.976);
+    }
+
+    #[test]
+    fn marker_in_guards_zero_denominator_and_probe_store_enforces_lru() {
+        // Zero denominator must return None (never inf/NaN)
+        assert_eq!(parse_framecrc_marker("#tb 0: 1/0\n0, 1000, 1000, 1, 100, 0x1\n"), None);
+        assert_eq!(parse_framecrc_marker("#tb 0: 0/1000\n0, 1000, 1000, 1, 100, 0x1\n"), None);
+        // Valid marker parses cleanly
+        let (dts, pts, sr) = parse_framecrc_marker("#tb 0: 1/1000\n#sample_rate 0: 48000\n0, 1500, 1600, 1, 100, 0x1\n").unwrap();
+        assert!((dts - 1.5).abs() < 1e-6);
+        assert!((pts - 1.6).abs() < 1e-6);
+        assert!((sr - 48000.0).abs() < 1e-6);
+
+        // LRU cap at MAX_PROBE_ENTRIES
+        let mut store = ProbeStore::default();
+        for idx in 0..(MAX_PROBE_ENTRIES + 5) {
+            store.insert_at(
+                format!("movie:{idx}"),
+                json!({ "v": 2, "pic": { "h": 1080 } }),
+                1_000 + idx as i64,
+            );
+        }
+        assert_eq!(store.by_key.len(), MAX_PROBE_ENTRIES);
+        assert!(store.get_by_kind_id("movie", 0).is_none());
+        assert!(store.get_by_kind_id("movie", (MAX_PROBE_ENTRIES + 4) as i64).is_some());
     }
 }

@@ -29,29 +29,69 @@ $app = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\WindowsPowerShell\v1.0\powershe
 }
 
 // ---------- OMDb (IMDb / RT / Metacritic), cached 14 days (misses cached as "none" for 7 days)
-pub struct Omdb { file: std::path::PathBuf, cache: Mutex<HashMap<String, (i64, Value)>> }
+pub struct Omdb {
+    file: std::path::PathBuf,
+    cache: Arc<Mutex<HashMap<String, (i64, Value)>>>,
+    save_lock: Arc<Mutex<()>>,
+    dirty: Arc<std::sync::atomic::AtomicBool>,
+}
 impl Omdb {
     pub fn new(file: std::path::PathBuf) -> Self {
         let mut cache = HashMap::new();
         if let Some(Value::Object(m)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
             for (k, v) in m { cache.insert(k, (v["t"].as_i64().unwrap_or(0), v["v"].clone())); }
         }
-        Omdb { file, cache: Mutex::new(cache) }
+        Omdb {
+            file,
+            cache: Arc::new(Mutex::new(cache)),
+            save_lock: Arc::new(Mutex::new(())),
+            dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
     pub fn get(&self, imdb: &str) -> Option<Value> {
         if imdb.is_empty() { return None; }
         self.cache.lock().unwrap().get(imdb).and_then(|(_, v)| v.is_object().then(|| v.clone()))
     }
-    fn persist(&self) {
+    fn write_snapshot(
+        file: &std::path::Path,
+        cache: &Mutex<HashMap<String, (i64, Value)>>,
+        save_lock: &Mutex<()>,
+        dirty: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::sync::atomic::Ordering;
+        let _guard = save_lock.lock().unwrap();
+        if !dirty.swap(false, Ordering::SeqCst) {
+            return;
+        }
         let bytes = {
-            let obj: serde_json::Map<String, Value> = self.cache.lock().unwrap()
+            let obj: serde_json::Map<String, Value> = cache
+                .lock()
+                .unwrap()
                 .iter()
                 .map(|(k, (t, v))| (k.clone(), json!({ "t": t, "v": v })))
                 .collect();
             serde_json::to_vec(&obj).ok()
         };
         if let Some(bytes) = bytes {
-            let _ = crate::store::atomic_write(&self.file, &bytes);
+            if let Err(e) = crate::store::atomic_write(file, &bytes) {
+                dirty.store(true, Ordering::SeqCst);
+                eprintln!("[omdb] ERROR: failed to save {}: {e}", file.display());
+            }
+        }
+    }
+    pub fn flush(&self) {
+        Self::write_snapshot(&self.file, &self.cache, &self.save_lock, &self.dirty);
+    }
+    fn persist(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        let file = self.file.clone();
+        let cache = self.cache.clone();
+        let save_lock = self.save_lock.clone();
+        let dirty = self.dirty.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(move || Self::write_snapshot(&file, &cache, &save_lock, &dirty));
+        } else {
+            Self::write_snapshot(&file, &cache, &save_lock, &dirty);
         }
     }
     pub async fn test(app: &App, key: &str) -> bool {
@@ -116,29 +156,51 @@ fn is_show_ended(app: &App, sid: i64) -> bool {
     matches!(m.st.trim().to_ascii_lowercase().as_str(), "ended" | "canceled" | "cancelled")
 }
 
-/// Fetch fresh `get_series_info` across the primary series ID and its non-CAM EN variants,
-/// updating `app.xinfo` immediately so clicking a notification shows the new episodes right away.
-async fn fetch_series_episodes(app: &App, sid: i64) -> Option<Vec<(i64, i64, i64, String)>> {
-    let variant_ids: Vec<i64> = {
-        let cat = app.catalog();
-        let mut ids = vec![sid];
-        if let Some(it) = cat.series_item(sid) {
-            if !ids.contains(&it.id) { ids.push(it.id); }
-            for v in &it.variants {
-                if !v.cam && !v.sub_market && !ids.contains(&v.id) {
-                    ids.push(v.id);
-                    if ids.len() >= 4 { break; }
-                }
+/// Collect primary + prioritized non-CAM variant series IDs (4K/DV/Dolby first) plus sub-market fallbacks.
+fn collect_variant_series_ids(sid: i64, item: Option<&crate::catalog::Item>) -> (Vec<i64>, Vec<i64>) {
+    let mut primary = vec![sid];
+    let mut sub_fallback = vec![];
+    if let Some(it) = item {
+        if !primary.contains(&it.id) {
+            primary.insert(0, it.id);
+        }
+        let mut en_vars: Vec<(i64, bool, bool, bool)> = it.variants.iter()
+            .filter(|v| !v.cam && !v.sub_market && !primary.contains(&v.id))
+            .map(|v| (v.id, v.dv, v.uhd, v.dolby_audio))
+            .collect();
+        en_vars.sort_by_key(|x| (!x.1, !x.2, !x.3));
+        for (vid, ..) in en_vars.into_iter().take(5) {
+            if !primary.contains(&vid) {
+                primary.push(vid);
             }
         }
-        ids
+        let mut sub_vars: Vec<(i64, bool, bool, bool)> = it.variants.iter()
+            .filter(|v| !v.cam && v.sub_market && !primary.contains(&v.id))
+            .map(|v| (v.id, v.dv, v.uhd, v.dolby_audio))
+            .collect();
+        sub_vars.sort_by_key(|x| (!x.1, !x.2, !x.3));
+        for (vid, ..) in sub_vars.into_iter().take(3) {
+            if !sub_fallback.contains(&vid) {
+                sub_fallback.push(vid);
+            }
+        }
+    }
+    (primary, sub_fallback)
+}
+
+/// Fetch fresh `get_series_info` across the primary series ID and its non-CAM variants,
+/// updating `app.xinfo` immediately so clicking a notification shows the new episodes right away.
+async fn fetch_series_episodes(app: &App, sid: i64) -> Option<Vec<(i64, i64, i64, String)>> {
+    let (primary_ids, fallback_ids) = {
+        let cat = app.catalog();
+        collect_variant_series_ids(sid, cat.series_item(sid))
     };
 
     // Deduplicate episodes by logical (season, episode_num); primary variant wins on collisions.
     let mut by_se: BTreeMap<(i64, i64), (i64, String)> = BTreeMap::new();
     let mut any_ok = false;
 
-    for vsid in variant_ids {
+    for vsid in primary_ids {
         let Ok(info) = app.xc.api("get_series_info", format!("&series_id={vsid}"), 20_000).await else {
             continue;
         };
@@ -160,31 +222,129 @@ async fn fetch_series_episodes(app: &App, sid: i64) -> Option<Vec<(i64, i64, i64
         }
     }
 
+    // Fallback to alternate sub-market variants if primary/EN variants yielded no episodes.
+    if by_se.is_empty() {
+        for vsid in fallback_ids {
+            let Ok(info) = app.xc.api("get_series_info", format!("&series_id={vsid}"), 20_000).await else {
+                continue;
+            };
+            any_ok = true;
+            {
+                let mut m = app.xinfo.lock().unwrap();
+                if m.len() > 3000 { m.clear(); }
+                m.insert(format!("get_series_info:{vsid}"), (now_ms(), Arc::new(info.clone())));
+            }
+            for (sn_s, list) in info["episodes"].as_object().into_iter().flatten() {
+                let sn: i64 = sn_s.parse().unwrap_or(0);
+                for e in list.as_array().into_iter().flatten() {
+                    let eid = crate::util::i(&e["id"]);
+                    let en = crate::util::i(&e["episode_num"]);
+                    if eid <= 0 { continue; }
+                    by_se.entry((sn, en)).or_insert_with(|| (eid, s(&e["title"])));
+                }
+            }
+        }
+    }
+
     if !any_ok || by_se.is_empty() {
         return None;
     }
     Some(by_se.into_iter().map(|((sn, en), (eid, title))| (eid, sn, en, title)).collect())
 }
 
+fn is_unfollowed(st: &Value, sid: &str) -> bool {
+    if let Some(m) = st["unfollowed"].as_object() {
+        if m.contains_key(sid) {
+            return true;
+        }
+    } else if let Some(arr) = st["unfollowed"].as_array() {
+        if arr.iter().any(|v| s(v) == sid) {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_auto_follow_state(st: &mut Value, resolve_canon: impl Fn(&str) -> Option<String>, now: i64) {
+    let mut add: Vec<(String, String, Value)> = vec![];
+    for (k, v) in st["list"].as_object().into_iter().flatten() {
+        if let Some(raw_sid) = k.strip_prefix("s:") {
+            let canon = resolve_canon(raw_sid).unwrap_or_else(|| raw_sid.to_string());
+            add.push((raw_sid.to_string(), canon, v["item"].clone()));
+        }
+    }
+    for p in st["progress"].as_object().into_iter().flat_map(|m| m.values()) {
+        if p["item"]["k"] == "e" && !p["item"]["sid"].is_null() {
+            let raw_sid = s(&p["item"]["sid"]);
+            if raw_sid.is_empty() { continue; }
+            let canon = resolve_canon(&raw_sid).unwrap_or_else(|| raw_sid.clone());
+            add.push((raw_sid, canon, p["item"].clone()));
+        }
+    }
+    for (raw_sid, canon_sid, it) in add {
+        if is_unfollowed(st, &raw_sid) || is_unfollowed(st, &canon_sid) {
+            continue;
+        }
+        if st["follows"].get(&canon_sid).is_none() && st["follows"].get(&raw_sid).is_none() {
+            st["follows"][&canon_sid] = json!({
+                "title": s(&it["title"]), "poster": s(&it["poster"]), "backdrop": s(&it["backdrop"]),
+                "known": null, "knownSe": null, "t": now
+            });
+        }
+    }
+}
+
+fn apply_follow_state(st: &mut Value, sid: &str, related_ids: &[String], on: bool, item: &Value, now: i64) {
+    if !st["unfollowed"].is_object() {
+        let mut obj = serde_json::Map::new();
+        if let Some(arr) = st["unfollowed"].as_array() {
+            for v in arr {
+                let k = s(v);
+                if !k.is_empty() { obj.insert(k, json!(now)); }
+            }
+        }
+        st["unfollowed"] = Value::Object(obj);
+    }
+    if on {
+        if let Some(u) = st["unfollowed"].as_object_mut() {
+            u.remove(sid);
+            for rid in related_ids {
+                u.remove(rid);
+            }
+        }
+        if st["follows"].get(sid).is_none() {
+            st["follows"][sid] = json!({
+                "title": s(&item["title"]), "poster": s(&item["poster"]), "backdrop": s(&item["backdrop"]),
+                "known": null, "knownSe": null, "t": now
+            });
+        }
+    } else {
+        if let Some(u) = st["unfollowed"].as_object_mut() {
+            u.insert(sid.to_string(), json!(now));
+            for rid in related_ids {
+                u.insert(rid.clone(), json!(now));
+            }
+        }
+        if let Some(m) = st["follows"].as_object_mut() {
+            m.remove(sid);
+            for rid in related_ids { m.remove(rid); }
+        }
+        if let Some(m) = st["newEps"].as_object_mut() {
+            m.remove(sid);
+            for rid in related_ids { m.remove(rid); }
+        }
+    }
+}
+
 fn auto_follow(app: &App) {
+    let cat = app.catalog();
+    let now = now_ms();
     app.state.with(|st| {
-        let mut add: Vec<(String, Value)> = vec![];
-        for (k, v) in st["list"].as_object().into_iter().flatten() {
-            if let Some(sid) = k.strip_prefix("s:") { add.push((sid.to_string(), v["item"].clone())); }
-        }
-        for p in st["progress"].as_object().into_iter().flat_map(|m| m.values()) {
-            if p["item"]["k"] == "e" && !p["item"]["sid"].is_null() {
-                add.push((s(&p["item"]["sid"]), p["item"].clone()));
-            }
-        }
-        for (sid, it) in add {
-            if st["follows"].get(&sid).is_none() {
-                st["follows"][&sid] = json!({
-                    "title": s(&it["title"]), "poster": s(&it["poster"]), "backdrop": s(&it["backdrop"]),
-                    "known": null, "knownSe": null, "t": now_ms()
-                });
-            }
-        }
+        apply_auto_follow_state(
+            st,
+            |raw| raw.parse::<i64>().ok().and_then(|id| cat.series_item(id)).map(|it| it.id.to_string()),
+            now,
+        );
     });
 }
 
@@ -202,7 +362,9 @@ pub async fn check_episodes(app: Arc<App>) {
 
     auto_follow(&app);
     let follows: Vec<(String, Value)> = app.state.read(|st| {
-        st["follows"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+        st["follows"].as_object()
+            .map(|m| m.iter().filter(|(k, _)| !is_unfollowed(st, k)).map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
     });
     let home_url = format!("http://localhost:{}/", app.port());
 
@@ -322,21 +484,87 @@ async fn seed_follow(app: Arc<App>, sid: String) {
 }
 
 pub fn follow(app: &Arc<App>, sid: &str, on: bool, item: &Value) {
-    app.state.with(|st| {
-        if on {
-            if st["follows"].get(sid).is_none() {
-                st["follows"][sid] = json!({
-                    "title": s(&item["title"]), "poster": s(&item["poster"]), "backdrop": s(&item["backdrop"]),
-                    "known": null, "knownSe": null, "t": now_ms()
-                });
+    let related_ids: Vec<String> = {
+        let cat = app.catalog();
+        let mut ids = vec![];
+        if let Ok(n) = sid.parse::<i64>() {
+            if let Some(it) = cat.series_item(n) {
+                if it.id.to_string() != sid {
+                    ids.push(it.id.to_string());
+                }
+                for v in &it.variants {
+                    let vs = v.id.to_string();
+                    if vs != sid && !ids.contains(&vs) {
+                        ids.push(vs);
+                    }
+                }
             }
-        } else {
-            if let Some(m) = st["follows"].as_object_mut() { m.remove(sid); }
-            if let Some(m) = st["newEps"].as_object_mut() { m.remove(sid); }
         }
+        ids
+    };
+    let now = now_ms();
+    app.state.with(|st| {
+        apply_follow_state(st, sid, &related_ids, on, item, now);
     });
     app.state.save();
     if on {
         tokio::spawn(seed_follow(app.clone(), sid.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfollow_tombstone_blocks_auto_follow_and_clears_on_refollow() {
+        let mut st = json!({
+            "list": {
+                "s:100": { "item": { "title": "Severance", "poster": "/p.jpg", "backdrop": "/b.jpg" } }
+            },
+            "progress": {
+                "e:500": { "item": { "k": "e", "id": 500, "sid": 100, "title": "Severance" } }
+            },
+            "follows": {},
+            "newEps": {}
+        });
+
+        // Initial auto_follow adds show 100
+        apply_auto_follow_state(&mut st, |_| None, 1000);
+        assert!(st["follows"].get("100").is_some());
+
+        // Explicit unfollow removes follow + persists tombstone in state["unfollowed"]
+        apply_follow_state(&mut st, "100", &["101".into()], false, &json!({}), 2000);
+        assert!(st["follows"].get("100").is_none());
+        assert!(is_unfollowed(&st, "100"));
+        assert!(is_unfollowed(&st, "101"));
+
+        // Subsequent auto_follow must NOT resurrect the unfollowed show
+        apply_auto_follow_state(&mut st, |_| None, 3000);
+        assert!(st["follows"].get("100").is_none(), "unfollowed show must stay unfollowed");
+
+        // Explicit re-follow clears tombstone and restores follow
+        apply_follow_state(&mut st, "100", &["101".into()], true, &json!({ "title": "Severance" }), 4000);
+        assert!(!is_unfollowed(&st, "100"));
+        assert!(!is_unfollowed(&st, "101"));
+        assert!(st["follows"].get("100").is_some());
+    }
+
+    #[test]
+    fn collect_variant_series_ids_prioritizes_4k_and_keeps_sub_market_fallback() {
+        let it = crate::catalog::Item {
+            k: "s",
+            id: 200,
+            variants: vec![
+                crate::catalog::Variant { id: 201, cam: true, uhd: true, ..Default::default() },
+                crate::catalog::Variant { id: 202, ..Default::default() },
+                crate::catalog::Variant { id: 203, uhd: true, dv: true, ..Default::default() },
+                crate::catalog::Variant { id: 204, sub_market: true, uhd: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let (primary, fallback) = collect_variant_series_ids(200, Some(&it));
+        assert_eq!(primary, vec![200, 203, 202], "4K DV variant comes before SD; CAM excluded");
+        assert_eq!(fallback, vec![204], "sub-market variant kept as fallback");
     }
 }

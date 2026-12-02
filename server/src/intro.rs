@@ -102,20 +102,40 @@ use std::sync::Mutex;
 pub const HEAD_SECS: f64 = 420.0; // 7 min: catches late anime cold-open OPs (e.g. JJK, 7DS)
 pub const TAIL_SECS: f64 = 360.0; // 6 min: catches anime EDs followed by 2-3.5 min C-part epilogues
 
-pub struct Skips { dir: PathBuf, file: PathBuf, db: Mutex<Value>, pub cancel: AtomicBool, pub busy: AtomicBool }
+pub struct Skips { dir: PathBuf, file: PathBuf, db: Mutex<Value>, dirty: AtomicBool, pub cancel: AtomicBool, pub busy: AtomicBool }
 
 impl Skips {
     pub fn new(data: &Path) -> Self {
         let dir = data.join("fp"); let _ = std::fs::create_dir_all(&dir);
         let file = data.join("skips.json");
         let db = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({ "eps": {} }));
-        Skips { dir, file, db: Mutex::new(db), cancel: Default::default(), busy: Default::default() }
+        Skips { dir, file, db: Mutex::new(db), dirty: Default::default(), cancel: Default::default(), busy: Default::default() }
     }
-    fn save(&self) { let b = serde_json::to_vec(&*self.db.lock().unwrap()).unwrap(); let t = self.file.with_extension("tmp"); if std::fs::write(&t, b).is_ok() { let _ = std::fs::rename(&t, &self.file); } }
+    fn save(&self) {
+        let bytes = {
+            let g = self.db.lock().unwrap();
+            serde_json::to_vec(&*g)
+        };
+        if let Ok(b) = bytes {
+            match crate::store::atomic_write(&self.file, &b) {
+                Ok(()) => self.dirty.store(false, Ordering::SeqCst),
+                Err(e) => {
+                    self.dirty.store(true, Ordering::SeqCst);
+                    eprintln!("[intro] ERROR: failed to save {}: {e}", self.file.display());
+                }
+            }
+        }
+    }
+    pub fn flush(&self) {
+        if self.dirty.load(Ordering::SeqCst) {
+            self.save();
+        }
+    }
     pub fn register(&self, ep: i64, sid: i64, season: i64, n: i64, dur: f64) {
         let mut g = self.db.lock().unwrap(); let e = &mut g["eps"][ep.to_string()];
         if e.is_null() { *e = json!({}); }
         e["sid"] = json!(sid); e["season"] = json!(season); e["n"] = json!(n); if dur > 0.0 { e["dur"] = json!(dur); }
+        self.dirty.store(true, Ordering::SeqCst);
     }
     pub fn entry(&self, ep: i64) -> Value { self.db.lock().unwrap()["eps"][ep.to_string()].clone() }
     pub fn count_matched(&self) -> usize {

@@ -7,14 +7,13 @@ use crate::discover::{hidden_item, watched_set};
 use crate::meta::Meta;
 use crate::rec::{hidden_ratings, sp};
 use crate::tmdb::TTL_D;
-use crate::util::{norm, s, tmdb_img};
+use crate::util::{norm, s, tmdb_img, COMPLETE_RATIO};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const DEFAULT_MOVIE_MINS: f64 = 105.0;
 const DEFAULT_EPISODE_MINS: f64 = 45.0;
-const COMPLETE_PCT: f64 = 0.88;
 const MAX_CREDIT_FETCH: usize = 12;
 const CREDIT_CONCURRENCY: usize = 5;
 const TMDB_STANDUP_KW: i64 = 9716;
@@ -804,7 +803,7 @@ fn collect_dna_snapshot(app: &App) -> DnaSnapshot {
             );
             series_with_ep_progress.insert(skey.clone());
 
-            let finished = dur > 0.0 && pct >= COMPLETE_PCT;
+            let finished = dur > 0.0 && pct >= COMPLETE_RATIO;
             let ep_rt_mins = records
                 .get(&skey)
                 .map(|r| r.runtime_mins())
@@ -859,7 +858,7 @@ fn collect_dna_snapshot(app: &App) -> DnaSnapshot {
                 mit,
             );
 
-            let finished = dur > 0.0 && pct >= COMPLETE_PCT;
+            let finished = dur > 0.0 && pct >= COMPLETE_RATIO;
 
             if let Some(rec) = records.get_mut(&mkey) {
                 rec.started = true;
@@ -881,7 +880,7 @@ fn collect_dna_snapshot(app: &App) -> DnaSnapshot {
 
     // 4) History entries (run after progress/watched/ratings so title-only rows merge cleanly!)
     // History records when a title was opened/played, NOT completion — never force 5-second clicks
-    // to `completed = true` without explicit `watched` or >=88% playback progress.
+    // to `completed = true` without explicit `watched` or >=90% playback progress.
     let mut hist_ordered = history_entries;
     hist_ordered.sort_by_key(|h| s(&h["tmdb"]).is_empty());
     for h in &hist_ordered {

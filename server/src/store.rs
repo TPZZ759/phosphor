@@ -1,7 +1,7 @@
 // Config + viewer state, both JSON files shared with the original app (same formats).
 use chrono::{Datelike, Days, Local, NaiveDate};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -24,6 +24,56 @@ fn is_critical_file(path: &Path) -> bool {
     )
 }
 
+fn first_non_ws_byte(f: &mut std::fs::File, len: u64) -> Option<u8> {
+    const CHUNK: usize = 4096;
+    const MAX_SCAN: u64 = 64 * 1024;
+    let mut buf = [0u8; CHUNK];
+    let mut pos = 0u64;
+    let limit = len.min(MAX_SCAN);
+    f.seek(SeekFrom::Start(0)).ok()?;
+    while pos < limit {
+        let want = ((limit - pos) as usize).min(CHUNK);
+        let n = f.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        if let Some(&b) = buf[..n].iter().find(|b| !b.is_ascii_whitespace()) {
+            return Some(b);
+        }
+        pos += n as u64;
+    }
+    None
+}
+
+fn last_non_ws_byte(f: &mut std::fs::File, len: u64) -> Option<u8> {
+    const CHUNK: usize = 4096;
+    const MAX_SCAN: u64 = 64 * 1024;
+    let mut buf = [0u8; CHUNK];
+    let mut end = len;
+    let floor = len.saturating_sub(MAX_SCAN);
+    while end > floor {
+        let start = end.saturating_sub(CHUNK as u64).max(floor);
+        let want = (end - start) as usize;
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut got = 0usize;
+        while got < want {
+            let n = f.read(&mut buf[got..want]).ok()?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got == 0 {
+            break;
+        }
+        if let Some(&b) = buf[..got].iter().rev().find(|b| !b.is_ascii_whitespace()) {
+            return Some(b);
+        }
+        end = start;
+    }
+    None
+}
+
 fn looks_like_valid_backup_source(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else { return false };
     let len = meta.len();
@@ -36,12 +86,13 @@ fn looks_like_valid_backup_source(path: &Path) -> bool {
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .map_or(false, |v| v.is_object()),
-        // Larger JSON files (e.g. meta.json): quick non-empty JSON brace check.
-        _ => std::fs::read(path).ok().map_or(false, |b| {
-            let trimmed = b.iter().copied().skip_while(|c| c.is_ascii_whitespace()).next();
-            let tail = b.iter().rev().copied().skip_while(|c| c.is_ascii_whitespace()).next();
-            matches!((trimmed, tail), (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']')))
-        }),
+        // Larger JSON files (e.g. meta.json): O(1) memory first/last non-whitespace byte check via seek.
+        _ => {
+            let Ok(mut f) = std::fs::File::open(path) else { return false };
+            let head = first_non_ws_byte(&mut f, len);
+            let tail = last_non_ws_byte(&mut f, len);
+            matches!((head, tail), (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']')))
+        }
     }
 }
 
@@ -239,18 +290,27 @@ fn prune_old_health(v: &mut Value, now: i64) {
 pub struct Config {
     pub path: PathBuf,
     pub v: Mutex<Value>,
+    write_lock: Mutex<()>,
 }
 impl Config {
     pub fn load(path: PathBuf) -> Self {
         let v = load_json_with_fallback(&path, "config.json", false);
-        Config { path, v: Mutex::new(v) }
+        Config { path, v: Mutex::new(v), write_lock: Mutex::new(()) }
     }
     pub fn get(&self, k: &str) -> Value { self.v.lock().unwrap().get(k).cloned().unwrap_or(Value::Null) }
     pub fn str(&self, k: &str) -> String { crate::util::s(&self.get(k)) }
     pub fn set(&self, k: &str, val: Value) {
-        let mut g = self.v.lock().unwrap();
-        g[k] = val;
-        if let Ok(body) = serde_json::to_string_pretty(&*g) {
+        {
+            let mut g = self.v.lock().unwrap();
+            g[k] = val;
+        }
+        // Release self.v before disk I/O; serialize under write_lock so concurrent writes never clobber.
+        let _io = self.write_lock.lock().unwrap();
+        let body = {
+            let g = self.v.lock().unwrap();
+            serde_json::to_string_pretty(&*g)
+        };
+        if let Ok(body) = body {
             if let Err(e) = atomic_write(&self.path, body.as_bytes()) {
                 eprintln!("[store] ERROR: failed to save {}: {e}", self.path.display());
             }
@@ -473,6 +533,35 @@ mod tests {
         let reloaded = State::load(st_path);
         assert!(reloaded.read(|s| s["health"].get("100").is_none()), "20d-old health must be pruned");
         assert!(reloaded.read(|s| s["health"].get("200").is_some()), "2d-old health must remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn looks_like_valid_backup_source_uses_seek_for_large_json() {
+        let dir = temp_dir("seek_bak");
+        let meta_path = dir.join("meta.json");
+
+        // Large valid JSON object with leading and trailing whitespace (> 32 KB)
+        let mut big = String::from("   \n\t{");
+        big.push_str(&"\"a\":1,".repeat(6000));
+        big.push_str("\"z\":2}  \r\n ");
+        std::fs::write(&meta_path, big.as_bytes()).unwrap();
+        assert!(looks_like_valid_backup_source(&meta_path));
+
+        // Large valid JSON array
+        let arr_path = dir.join("arr.json");
+        let arr = format!("\n  [{}1] \n", "0,".repeat(5000));
+        std::fs::write(&arr_path, arr.as_bytes()).unwrap();
+        assert!(looks_like_valid_backup_source(&arr_path));
+
+        // Truncated large JSON object (missing closing brace)
+        std::fs::write(&meta_path, &big[..big.len() - 10]).unwrap();
+        assert!(!looks_like_valid_backup_source(&meta_path));
+
+        // Tiny/empty files rejected
+        std::fs::write(&meta_path, b"{").unwrap();
+        assert!(!looks_like_valid_backup_source(&meta_path));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

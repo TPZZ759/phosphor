@@ -11,11 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-static DUB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn app_port(app: &App) -> u16 {
     crate::util::env_any(&["PHOSPHOR_PORT", "TV_PORT"])
@@ -55,16 +53,7 @@ pub struct DubCache {
 }
 
 fn atomic_write_dub(path: &Path, body: &[u8]) {
-    let seq = DUB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp, body).is_err() { return; }
-    if std::fs::rename(&tmp, path).is_ok() { return; }
-    for attempt in 0..5u64 {
-        let _ = std::fs::remove_file(path);
-        if std::fs::rename(&tmp, path).is_ok() { return; }
-        std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
-    }
-    let _ = std::fs::remove_file(&tmp);
+    let _ = crate::store::atomic_write(path, body);
 }
 
 impl DubCache {
@@ -438,27 +427,44 @@ fn anime_card_with(app: &App, it: &Item, tm: Option<&Value>, tv_dubs: &HashMap<i
     c["dubStatus"] = json!(ds);
     if dc > 0 { c["dubbedCount"] = json!(dc); }
     if it.k == "s" {
-        if let Some(sf) = crate::filler::builtin_lookup(&it.title) {
+        if let Some(sf) = crate::filler::cached_lookup(app, &it.title) {
             c["fillerPct"] = json!(sf.filler_pct().round() as i64);
         }
     }
     c
 }
 
+fn is_hidden_anime(app: &App, it: &Item, disliked: &HashSet<String>, hide_cams: bool) -> bool {
+    if hide_cams && crate::showcase::is_cam_only(app, it) {
+        return true;
+    }
+    if let Some(t) = &it.tmdb {
+        let mt = if it.k == "s" { "tv" } else { "movie" };
+        if disliked.contains(&format!("{mt}:{t}")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn anime_pool_with_cache(app: &App, include_sub_only: bool) -> (Vec<Item>, Vec<Item>, HashMap<i64, (&'static str, usize, usize)>) {
     let cat = app.catalog();
+    let disliked = crate::rec::hidden_ratings(app);
+    let hide_cams = crate::discover::hide_cams_enabled(app);
     let mut tv_dubs: HashMap<i64, (&'static str, usize, usize)> = HashMap::new();
     let mut tv: Vec<Item> = vec![];
-    for it in cat.series.iter().filter(|it| is_anime_item(app, it)) {
+    for it in cat.series.iter().filter(|it| is_anime_item(app, it) && !is_hidden_anime(app, it, &disliked, hide_cams)) {
         let sum = series_dub_summary(app, it.id);
         tv_dubs.insert(it.id, sum);
         if include_sub_only || sum.0 != "no" {
             tv.push(it.clone());
         }
     }
-    let mv: Vec<Item> = cat.movies.iter().filter(|it| is_anime_item(app, it)).filter(|it| {
-        include_sub_only || movie_dub_status(app, it) != "no"
-    }).cloned().collect();
+    let mv: Vec<Item> = cat.movies.iter()
+        .filter(|it| is_anime_item(app, it) && !is_hidden_anime(app, it, &disliked, hide_cams))
+        .filter(|it| include_sub_only || movie_dub_status(app, it) != "no")
+        .cloned()
+        .collect();
     (tv, mv, tv_dubs)
 }
 
@@ -523,6 +529,8 @@ fn has_kw_or_genre(app: &App, it: &Item, genres: &[i64], plot_re: &regex::Regex)
 /// GET /api/anime: Modern hero + rich curated anime rows (matching & exceeding the TV Series hub).
 pub async fn page(app: Arc<App>) -> Value {
     let (tv, mv, tv_dubs) = anime_pool_with_cache(&app, false);
+    let disliked = crate::rec::hidden_ratings(&app);
+    let hide_cams = crate::discover::hide_cams_enabled(&app);
     let cat = app.catalog();
     let mut rows: Vec<Value> = vec![];
     let mut hero_items: Vec<Value> = vec![];
@@ -543,13 +551,13 @@ pub async fn page(app: Arc<App>) -> Value {
             list.into_iter().filter_map(|mut c| {
                 let id = c["id"].as_i64().unwrap_or(0);
                 let it = cat.series_item(id)?;
-                if !is_anime_item(app, it) { return None; }
+                if !is_anime_item(app, it) || is_hidden_anime(app, it, &disliked, hide_cams) { return None; }
                 let (st, dc, _) = tv_dubs.get(&it.id).copied().unwrap_or_else(|| series_dub_summary(app, it.id));
                 if st == "no" { return None; }
                 c["isAnime"] = json!(true);
                 c["dubStatus"] = json!(st);
                 if dc > 0 { c["dubbedCount"] = json!(dc); }
-                if let Some(sf) = crate::filler::builtin_lookup(&s(&c["title"])) {
+                if let Some(sf) = crate::filler::cached_lookup(app, &s(&c["title"])) {
                     c["fillerPct"] = json!(sf.filler_pct().round() as i64);
                 }
                 Some(c)
@@ -560,7 +568,7 @@ pub async fn page(app: Arc<App>) -> Value {
             list.into_iter().filter_map(|mut c| {
                 let id = c["id"].as_i64().unwrap_or(0);
                 let it = cat.movie(id)?;
-                if !is_anime_item(app, it) { return None; }
+                if !is_anime_item(app, it) || is_hidden_anime(app, it, &disliked, hide_cams) { return None; }
                 let ds = movie_dub_status(app, it);
                 if ds == "no" { return None; }
                 c["isAnime"] = json!(true);
@@ -665,7 +673,7 @@ pub async fn page(app: Arc<App>) -> Value {
     let no_filler: Vec<Value> = sort_meta(&app, tv_refs.iter().copied().filter(|it| {
         let good = app.meta_of(it).map_or(it.rating >= 7.8, |m| m.va >= 7.8 && m.vc >= 150);
         if !good { return false; }
-        match crate::filler::builtin_lookup(&it.title) {
+        match crate::filler::cached_lookup(&app, &it.title) {
             Some(sf) => sf.filler_pct() <= 15.0,
             None => true,
         }
@@ -898,26 +906,11 @@ pub async fn check_dub_watches(app: &Arc<App>) {
 }
 
 /// On-demand (idle-only!) season dub verifier for an anime series page.
-/// Probes up to 3 unverified episodes (first, middle, last) of the requested season (or 1 per season)
-/// ONLY when nothing is streaming, no other probe/intro job holds `app.skips.busy`, and account has 0 active connections.
+/// First persists any already-probed audio from `probe-cache.json` into `dub-cache.json` (zero provider connections),
+/// then probes up to 3 unverified episodes (first, middle, last) ONLY when nothing is streaming,
+/// no other probe/intro job holds `app.skips.busy`, and account has 0 active connections.
 pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) -> Result<Value, String> {
     use std::sync::atomic::Ordering::SeqCst;
-    if !is_playback_idle(app) {
-        return Err("Can't verify dubs while something is playing (single-connection account).".into());
-    }
-    if app.skips.busy.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
-        return Err("A background dub or quality check is already running — try again in a moment.".into());
-    }
-    let _busy = BusyGuard(&app.skips.busy);
-
-    let test_mode = crate::util::env_any(&["PHOSPHOR_TEST_SOURCE", "TV_TEST_SOURCE"]).is_some();
-    if !test_mode {
-        match app.account(true).await {
-            Ok(a) if a.active == 0 => {}
-            Ok(_) => return Err("Another device is using the account right now.".into()),
-            Err(_) => {}
-        }
-    }
     let canon_sid = app.catalog().series_item(sid).map(|it| it.id).unwrap_or(sid);
     let info = app.xc_info("get_series_info", "series_id", canon_sid, 6 * 3_600_000).await;
     let mut by_season: std::collections::BTreeMap<i64, Vec<(i64, i64, String)>> = std::collections::BTreeMap::new();
@@ -935,7 +928,12 @@ pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) 
             ent.sort_by_key(|x| x.0);
         }
     }
+
     let mut picks: Vec<(i64, i64, i64, String)> = vec![];
+    let mut checked = 0usize;
+    let mut dubbed = 0usize;
+    let mut sub_only = 0usize;
+    let mut results: Vec<Value> = vec![];
     for (sn, eps) in &by_season {
         if eps.is_empty() { continue; }
         let idxs: Vec<usize> = if season_filter.is_some() {
@@ -950,16 +948,43 @@ pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) 
         };
         for ix in idxs {
             let (en, eid, ext) = &eps[ix];
-            if app.dubs.get(&format!("e:{eid}")).is_none() && app.stream.audio_of(*eid).is_none() && !picks.iter().any(|x| x.2 == *eid) {
-                picks.push((*sn, *en, *eid, ext.clone()));
+            if app.dubs.get(&format!("e:{eid}")).is_none() {
+                // Persist already-probed audio into dub-cache.json before any early return or live probe!
+                if let Some(audio) = app.stream.audio_of(*eid) {
+                    let res = record_probe_for(app, "series", *eid, Some(canon_sid), &audio);
+                    checked += 1;
+                    if res == Some(true) { dubbed += 1; } else if res == Some(false) { sub_only += 1; }
+                    results.push(json!({ "season": *sn, "ep": *en, "id": *eid, "hasEn": res, "fromCache": true }));
+                } else if !picks.iter().any(|x| x.2 == *eid) {
+                    picks.push((*sn, *en, *eid, ext.clone()));
+                }
             }
         }
     }
+    if checked > 0 { app.memo.remove_prefix("anime"); }
+    if picks.is_empty() {
+        return Ok(json!({ "ok": true, "checked": checked, "dubbed": dubbed, "subOnly": sub_only, "results": results, "dubStats": dub_stats(app) }));
+    }
+
+    if !is_playback_idle(app) {
+        return Err("Can't verify dubs while something is playing (single-connection account).".into());
+    }
+    if app.skips.busy.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
+        return Err("A background dub or quality check is already running — try again in a moment.".into());
+    }
+    let _busy = BusyGuard(&app.skips.busy);
+
+    let test_mode = crate::util::env_any(&["PHOSPHOR_TEST_SOURCE", "TV_TEST_SOURCE"]).is_some();
+    if !test_mode {
+        match app.account(true).await {
+            Ok(a) if a.active == 0 => {}
+            Ok(_) => return Err("Another device is using the account right now.".into()),
+            Err(_) => {}
+        }
+    }
+
     let ua = app.cfg.str("userAgent");
-    let mut checked = 0usize;
-    let mut dubbed = 0usize;
-    let mut sub_only = 0usize;
-    let mut results: Vec<Value> = vec![];
+    let before_live = checked;
     for (sn, en, eid, ext) in picks.into_iter().take(3) {
         if !is_playback_idle(app) { break; }
         let url = app.xc.stream_url("series", &eid.to_string(), &ext, false);
@@ -979,7 +1004,7 @@ pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) 
         if app.skips.cancel.load(SeqCst) { break; }
         tokio::time::sleep(Duration::from_millis(1800)).await;
     }
-    if checked > 0 { app.memo.remove_prefix("anime"); }
+    if checked > before_live { app.memo.remove_prefix("anime"); }
     Ok(json!({ "ok": true, "checked": checked, "dubbed": dubbed, "subOnly": sub_only, "results": results, "dubStats": dub_stats(app) }))
 }
 
@@ -1048,7 +1073,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
         if airing_only && !m.as_ref().map_or(false, |m| m.st.eq_ignore_ascii_case("Returning Series") || m.st.eq_ignore_ascii_case("In Production")) { continue; }
         if short_only && (it.k != "s" || !m.as_ref().map_or(false, |m| m.st.eq_ignore_ascii_case("Ended") && m.ns > 0 && m.ns <= 2)) { continue; }
         if no_filler && it.k == "s" {
-            if let Some(sf) = crate::filler::builtin_lookup(&it.title) {
+            if let Some(sf) = crate::filler::cached_lookup(app, &it.title) {
                 if sf.filler_pct() > 20.0 { continue; }
             }
         }

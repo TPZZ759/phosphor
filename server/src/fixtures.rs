@@ -100,6 +100,45 @@ async fn fetch_day(app: &Arc<App>, lg: &'static League, date: &str, fresh: bool)
     }
 }
 
+/// Mask fight-outcome spoilers (KO/TKO, Submission, Decision, round/clock) on UFC/MMA fixtures
+/// when `prefs.ufcSpoilerFree` is enabled.
+pub(crate) fn mask_ufc_spoiler(f: &mut Value) {
+    let is_ufc = f["league"]
+        .as_str()
+        .map_or(false, |l| l.eq_ignore_ascii_case("ufc") || l.eq_ignore_ascii_case("mma"))
+        || f["sport"]
+            .as_str()
+            .map_or(false, |sp| sp.eq_ignore_ascii_case("ufc") || sp.eq_ignore_ascii_case("mma"));
+    if !is_ufc {
+        return;
+    }
+    let state = f["state"].as_str().unwrap_or("");
+    let completed = f["completed"].as_bool().unwrap_or(false);
+    let detail = s(&f["detail"]);
+    let outcome_re = crate::re!(
+        r"(?i)\b(ko|tko|ko/tko|sub|submission|decision|u-?dec|s-?dec|m-?dec|unanimous|split|majority|dq|disqualification|draw|no\s+contest|knockout|choke|armbar|def\.?|winner)\b"
+    );
+    let round_re = crate::re!(r"(?i)\b(r\d+|rd\s*\d+|round\s*\d+|final)\b|\b\d+:\d{2}\b");
+
+    if completed || state == "post" {
+        f["detail"] = json!("Final");
+        f["spoilerMasked"] = json!(true);
+    } else if state == "in" && (outcome_re.is_match(&detail) || round_re.is_match(&detail)) {
+        f["detail"] = json!("Live");
+        f["spoilerMasked"] = json!(true);
+    } else if outcome_re.is_match(&detail) {
+        f["detail"] = json!("");
+        f["spoilerMasked"] = json!(true);
+    }
+
+    for side in ["home", "away"] {
+        if let Some(obj) = f.get_mut(side).and_then(|v| v.as_object_mut()) {
+            obj.insert("winner".into(), json!(false));
+            obj.insert("score".into(), json!(""));
+        }
+    }
+}
+
 pub async fn all(app: &Arc<App>) -> Vec<Value> {
     let now = now_ms(); let today = et_date(now); let yday = et_date(now - 86_400_000);
     let mut jobs: Vec<(usize, String)> = vec![];
@@ -117,7 +156,13 @@ pub async fn all(app: &Arc<App>) -> Vec<Value> {
         let replace = by_id.get(&id).map_or(true, |prev| state_rank(f["state"].as_str().unwrap_or("")) > state_rank(prev["state"].as_str().unwrap_or("")));
         if replace { by_id.insert(id, f); }
     }
+    let ufc_spoiler_free = app.state.read(|st| st["prefs"]["ufcSpoilerFree"].as_bool().unwrap_or(false));
     let mut out: Vec<Value> = by_id.into_values().collect();
+    if ufc_spoiler_free {
+        for f in &mut out {
+            mask_ufc_spoiler(f);
+        }
+    }
     out.sort_by_key(|f| f["start"].as_i64().unwrap_or(0));
     out
 }
@@ -161,7 +206,7 @@ fn network(app: &App, name: &str) -> Vec<(i64, String)> {
     ids.into_iter().filter_map(|id| cat.live_item(id).map(|c| (id, c.title.clone()))).collect()
 }
 
-fn feeds(app: &App, f: &Value, evs: &[Event]) -> Vec<Value> {
+fn feeds(app: &App, f: &Value, evs: &[Event], pref4k: bool, health_pens: &HashMap<i64, i32>) -> Vec<Value> {
     let start = f["start"].as_i64().unwrap_or(0); let post = f["state"] == "post";
     let mut list: Vec<(i64, String, bool, bool)> = vec![]; // id, channel, en, network
     if f["solo"].as_bool().unwrap_or(false) {
@@ -183,22 +228,22 @@ fn feeds(app: &App, f: &Value, evs: &[Event]) -> Vec<Value> {
         }
     }
     for b in f["broadcasts"].as_array().into_iter().flatten() { for (id, title) in network(app, &s(b)) { list.push((id, title, true, true)); } }
-    let pref4k = app.state.read(|st| st["prefs"]["prefer4k"].as_bool().unwrap_or(true));
-    let rank = |x: &(i64, String, bool, bool)| -> i32 {
+    let mut seen = HashSet::new(); list.retain(|x| seen.insert(x.0));
+    let mut scored: Vec<(i32, (i64, String, bool, bool))> = list.into_iter().map(|x| {
         let up = x.1.to_uppercase();
-        let health_pen = (crate::source_health(app, x.0) * 2.0).round() as i32;
+        let health_pen = health_pens.get(&x.0).copied().unwrap_or(0);
         let q = if up.contains("4K") || up.contains("UHD") || up.contains("3840") { if pref4k { -3 } else { 1 } }
             else if up.contains("RAW") && (up.contains("60FPS") || up.contains("50FPS")) { -2 }
             else if up.contains("RAW") || up.contains("FHD") { -1 }
             else if up.contains("SD") { 2 }
             else { 0 };
-        health_pen + q + (if x.2 { 0 } else { 6 }) + (if x.3 { 1 } else { 0 })
+        let r = health_pen + q + (if x.2 { 0 } else { 6 }) + (if x.3 { 1 } else { 0 })
             + if crate::re!(r"(?i)multi ?view").is_match(&x.1) { 4 } else { 0 }
-            + if crate::re!(r"(?i)espa|french|\bfr\b|deportes").is_match(&x.1) { 4 } else { 0 }
-    };
-    let mut seen = HashSet::new(); list.retain(|x| seen.insert(x.0));
-    list.sort_by_key(|x| rank(x));
-    list.into_iter().take(8).map(|x| json!({ "id": x.0, "channel": x.1, "en": x.2, "kind": if x.3 { "network" } else { "event" } })).collect()
+            + if crate::re!(r"(?i)espa|french|\bfr\b|deportes").is_match(&x.1) { 4 } else { 0 };
+        (r, x)
+    }).collect();
+    scored.sort_by_key(|(r, _)| *r);
+    scored.into_iter().take(8).map(|(_, x)| json!({ "id": x.0, "channel": x.1, "en": x.2, "kind": if x.3 { "network" } else { "event" } })).collect()
 }
 
 pub fn is_fav_fixture(f: &Value, favs: &HashSet<String>, fav_teams: &[Value]) -> bool {
@@ -223,10 +268,21 @@ pub fn is_fav_fixture(f: &Value, favs: &HashSet<String>, fav_teams: &[Value]) ->
 pub async fn with_feeds(app: &Arc<App>) -> Vec<Value> {
     let list = all(app).await;
     let evs = crate::sports::events(app, true);
-    let fav_teams: Vec<Value> = app.state.read(|st| st["teams"].as_array().cloned().unwrap_or_default());
+    let (fav_teams, pref4k, health_ids): (Vec<Value>, bool, Vec<i64>) = app.state.read(|st| {
+        let teams = st["teams"].as_array().cloned().unwrap_or_default();
+        let p4k = st["prefs"]["prefer4k"].as_bool().unwrap_or(true);
+        let hids = st["health"].as_object()
+            .map(|m| m.keys().filter_map(|k| k.parse::<i64>().ok()).collect())
+            .unwrap_or_default();
+        (teams, p4k, hids)
+    });
+    let health_pens: HashMap<i64, i32> = health_ids
+        .into_iter()
+        .map(|id| (id, (crate::source_health(app, id) * 2.0).round() as i32))
+        .collect();
     let favs: HashSet<String> = fav_teams.iter().map(|t| format!("{}:{}", s(&t["league"]), s(&t["id"]))).collect();
     list.into_iter().map(|mut f| {
-        f["feeds"] = Value::Array(feeds(app, &f, &evs));
+        f["feeds"] = Value::Array(feeds(app, &f, &evs, pref4k, &health_pens));
         f["fav"] = json!(is_fav_fixture(&f, &favs, &fav_teams));
         f
     }).collect()
@@ -286,4 +342,58 @@ pub async fn alerts(app: &Arc<App>) {
         }
     }
     app.state.with(|st| if let Some(m) = st["notified"].as_object_mut() { m.retain(|_, t| now - t.as_i64().unwrap_or(0) < 3 * 86_400_000); });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_ufc_spoiler_hides_outcomes_but_keeps_prefight_times_and_other_sports() {
+        let mut ko = json!({
+            "league": "ufc", "sport": "UFC", "state": "post", "completed": true,
+            "detail": "Final - KO/TKO R2 3:14"
+        });
+        mask_ufc_spoiler(&mut ko);
+        assert_eq!(ko["detail"], json!("Final"));
+        assert_eq!(ko["spoilerMasked"], json!(true));
+
+        let mut sub = json!({
+            "league": "ufc", "sport": "UFC", "state": "post", "completed": true,
+            "detail": "Submission - Rear Naked Choke R3"
+        });
+        mask_ufc_spoiler(&mut sub);
+        assert_eq!(sub["detail"], json!("Final"));
+
+        let mut dec = json!({
+            "league": "ufc", "sport": "UFC", "state": "post", "completed": true,
+            "detail": "Unanimous Decision 29-28"
+        });
+        mask_ufc_spoiler(&mut dec);
+        assert_eq!(dec["detail"], json!("Final"));
+
+        let mut live_rd = json!({
+            "league": "ufc", "sport": "UFC", "state": "in", "completed": false,
+            "detail": "R3 2:15"
+        });
+        mask_ufc_spoiler(&mut live_rd);
+        assert_eq!(live_rd["detail"], json!("Live"));
+
+        // Pre-fight scheduled start time must NOT be masked
+        let mut pre = json!({
+            "league": "ufc", "sport": "UFC", "state": "pre", "completed": false,
+            "detail": "Sat, 10:00 PM EDT"
+        });
+        mask_ufc_spoiler(&mut pre);
+        assert_eq!(pre["detail"], json!("Sat, 10:00 PM EDT"));
+        assert!(pre.get("spoilerMasked").is_none());
+
+        // Non-UFC leagues must remain untouched
+        let mut nba = json!({
+            "league": "nba", "sport": "NBA", "state": "post", "completed": true,
+            "detail": "Final/OT"
+        });
+        mask_ufc_spoiler(&mut nba);
+        assert_eq!(nba["detail"], json!("Final/OT"));
+    }
 }

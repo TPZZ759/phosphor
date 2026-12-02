@@ -5,9 +5,7 @@ use crate::util::now_ms;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,11 +21,14 @@ pub enum FetchRes {
     Transient,
 }
 
+/// `(fetched_at_ms, last_used_ms, payload)`
+type CacheEntry = (i64, i64, Arc<Value>);
+
 pub struct Tmdb {
     cfg: Arc<Config>,
     http: reqwest::Client,
     file: PathBuf,
-    cache: Mutex<HashMap<String, (i64, Arc<Value>)>>,
+    cache: Mutex<HashMap<String, CacheEntry>>,
     dirty_gen: AtomicU64,
     flushed_gen: AtomicU64,
     pub last_error: Mutex<Option<String>>,
@@ -44,15 +45,18 @@ fn parse_retry_after(r: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(secs.clamp(1, 30)))
 }
 
-fn prune_cache(map: &mut HashMap<String, (i64, Arc<Value>)>, now: i64) -> bool {
+fn prune_cache(map: &mut HashMap<String, CacheEntry>, now: i64) -> bool {
     let before = map.len();
     let cutoff = now - MAX_CACHE_AGE_MS;
-    map.retain(|_, (t, _)| *t >= cutoff);
+    map.retain(|_, (t, _, _)| *t >= cutoff);
     if map.len() > MAX_CACHE_ENTRIES {
-        let mut by_age: Vec<(i64, String)> = map.iter().map(|(k, (t, _))| (*t, k.clone())).collect();
-        by_age.sort_unstable_by_key(|x| x.0);
+        let mut by_lru: Vec<(i64, String)> = map
+            .iter()
+            .map(|(k, (_, lru, _))| (*lru, k.clone()))
+            .collect();
+        by_lru.sort_unstable_by_key(|x| x.0);
         let drop_n = map.len() - MAX_CACHE_ENTRIES;
-        for (_, k) in by_age.into_iter().take(drop_n) {
+        for (_, k) in by_lru.into_iter().take(drop_n) {
             map.remove(&k);
         }
     }
@@ -83,31 +87,13 @@ impl Serialize for CacheSnapRef<'_> {
     }
 }
 
-fn atomic_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    if std::fs::rename(tmp, dest).is_ok() {
-        return Ok(());
-    }
-    for attempt in 0..5u64 {
-        let _ = std::fs::remove_file(dest);
-        if std::fs::rename(tmp, dest).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(30 * (attempt + 1)));
-    }
-    let res = std::fs::rename(tmp, dest);
-    if res.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    res
-}
-
 impl Tmdb {
     pub fn new(cfg: Arc<Config>, http: reqwest::Client, file: PathBuf) -> Self {
         let mut cache = HashMap::new();
         if let Some(Value::Object(m)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
             for (k, v) in m {
                 if let (Some(t), Some(d)) = (v["t"].as_i64(), v.get("d")) {
-                    cache.insert(k, (t, Arc::new(d.clone())));
+                    cache.insert(k, (t, t, Arc::new(d.clone())));
                 }
             }
         }
@@ -203,8 +189,17 @@ impl Tmdb {
     pub async fn get<E: AsRef<str>, P: AsRef<[(&'static str, String)]>>(&self, endpoint: E, params: P, ttl_ms: i64) -> Option<Arc<Value>> {
         if !self.enabled() { return None; }
         let (url, ck, bearer) = self.url(endpoint.as_ref(), params.as_ref());
-        let hit = self.cache.lock().unwrap().get(&ck).cloned();
-        if let Some((t, d)) = &hit { if now_ms() - t < ttl_ms { return Some(d.clone()); } }
+        let now = now_ms();
+        let hit = {
+            let mut g = self.cache.lock().unwrap();
+            if let Some((t, lru, d)) = g.get_mut(&ck) {
+                *lru = now;
+                Some((*t, d.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((t, d)) = &hit { if now - t < ttl_ms { return Some(d.clone()); } }
         let cell = {
             let mut m = self.inflight.lock().await;
             m.entry(ck.clone()).or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())).clone()
@@ -213,7 +208,14 @@ impl Tmdb {
             match self.fetch(&url, bearer).await {
                 Some(v) => {
                     let v = Arc::new(v);
-                    self.cache.lock().unwrap().insert(ck.clone(), (now_ms(), v.clone()));
+                    let ts = now_ms();
+                    {
+                        let mut g = self.cache.lock().unwrap();
+                        g.insert(ck.clone(), (ts, ts, v.clone()));
+                        if g.len() > MAX_CACHE_ENTRIES + 256 {
+                            prune_cache(&mut g, ts);
+                        }
+                    }
                     self.dirty_gen.fetch_add(1, Ordering::SeqCst);
                     Some(v)
                 }
@@ -249,31 +251,53 @@ impl Tmdb {
             FetchRes::NotFound | FetchRes::Transient => None,
         }
     }
-    pub async fn test(&self) -> bool { self.raw("/configuration", NO).await.is_some() }
+    /// Validate a candidate TMDB API key (v3 key or v4 bearer token) without mutating `config.json`.
+    pub async fn test_key(&self, key: &str) -> bool {
+        let k = key.trim();
+        if k.is_empty() {
+            return false;
+        }
+        let bearer = k.len() > 40;
+        let url = if bearer {
+            format!("{API}/configuration?language=en-US")
+        } else {
+            format!("{API}/configuration?language=en-US&api_key={}", crate::util::enc(k))
+        };
+        let mut rq = self.http.get(&url).timeout(Duration::from_secs(12));
+        if bearer {
+            rq = rq.bearer_auth(k);
+        }
+        match rq.send().await {
+            Ok(r) if r.status().is_success() => r.json::<Value>().await.is_ok(),
+            _ => false,
+        }
+    }
 
     pub fn flush(&self) {
         let gen = self.dirty_gen.load(Ordering::SeqCst);
         if gen == self.flushed_gen.load(Ordering::SeqCst) {
             return;
         }
-        // Snapshot only Arc handles under lock (zero Value deep clones!) and enforce TTL + 10,000-entry cap.
+        // Snapshot only Arc handles under lock (zero Value deep clones!) and enforce TTL + LRU 10,000-entry cap.
         let snap: Vec<(String, i64, Arc<Value>)> = {
             let mut g = self.cache.lock().unwrap();
             prune_cache(&mut g, now_ms());
-            g.iter().map(|(k, (t, d))| (k.clone(), *t, d.clone())).collect()
+            g.iter().map(|(k, (t, _, d))| (k.clone(), *t, d.clone())).collect()
         };
-        let tmp = self.file.with_extension(format!("json.{}.{gen}.tmp", std::process::id()));
-        let write_ok = (|| -> std::io::Result<()> {
-            let file = File::create(&tmp)?;
-            let mut writer = BufWriter::with_capacity(256 * 1024, file);
-            serde_json::to_writer(&mut writer, &CacheSnapRef(&snap))
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            writer.flush()
-        })();
-        if write_ok.is_ok() && atomic_replace(&tmp, &self.file).is_ok() {
-            self.flushed_gen.fetch_max(gen, Ordering::SeqCst);
-        } else {
-            let _ = std::fs::remove_file(&tmp);
+        let bytes = match serde_json::to_vec(&CacheSnapRef(&snap)) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[tmdb] ERROR: failed to serialize cache: {e}");
+                return;
+            }
+        };
+        match crate::store::atomic_write(&self.file, &bytes) {
+            Ok(()) => {
+                self.flushed_gen.fetch_max(gen, Ordering::SeqCst);
+            }
+            Err(e) => {
+                eprintln!("[tmdb] ERROR: failed to save {}: {e}", self.file.display());
+            }
         }
     }
 }
@@ -289,17 +313,20 @@ mod tests {
     #[test]
     fn prune_cache_enforces_ttl_and_max_entries() {
         let now = now_ms();
-        let mut m: HashMap<String, (i64, Arc<Value>)> = HashMap::new();
+        let mut m: HashMap<String, CacheEntry> = HashMap::new();
         // Expired entry
-        m.insert("old".into(), (now - MAX_CACHE_AGE_MS - 10_000, Arc::new(Value::Null)));
-        // 10,005 fresh entries with increasing timestamps
+        m.insert("old".into(), (now - MAX_CACHE_AGE_MS - 10_000, now, Arc::new(Value::Null)));
+        // 10,005 fresh entries with increasing LRU timestamps, except k0 is recently accessed (hot!)
         for idx in 0..(MAX_CACHE_ENTRIES + 5) {
-            m.insert(format!("k{idx}"), (now - (MAX_CACHE_ENTRIES as i64) + idx as i64, Arc::new(Value::Null)));
+            let t = now - (MAX_CACHE_ENTRIES as i64) + idx as i64;
+            let lru = if idx == 0 { now + 100 } else { t };
+            m.insert(format!("k{idx}"), (t, lru, Arc::new(Value::Null)));
         }
         assert!(prune_cache(&mut m, now));
         assert!(!m.contains_key("old"));
         assert_eq!(m.len(), MAX_CACHE_ENTRIES);
-        assert!(!m.contains_key("k0"));
+        assert!(m.contains_key("k0"), "hot recently-used entry should be retained by LRU");
+        assert!(!m.contains_key("k1"), "coldest entry should be evicted");
         assert!(m.contains_key(&format!("k{}", MAX_CACHE_ENTRIES + 4)));
     }
 }

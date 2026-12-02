@@ -5,7 +5,7 @@ use crate::catalog::{Catalog, Item};
 use crate::meta::Meta;
 use crate::rec::{match_results, sp};
 use crate::tmdb::{TTL_D, TTL_H};
-use crate::util::{norm, now_ms, s, tmdb_img};
+use crate::util::{norm, now_ms, s, tmdb_img, COMPLETE_RATIO};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -55,7 +55,7 @@ pub fn watched_set(app: &App) -> HashSet<String> {
         let mut set: HashSet<String> = st["watched"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
         for h in st["history"].as_array().into_iter().flatten() { let id = s(&h["tmdb"]); if !id.is_empty() { set.insert(format!("{}:{id}", if h["kind"] == "s" { "tv" } else { "movie" })); } }
         for p in st["progress"].as_object().into_iter().flat_map(|m| m.values()) {
-            if p["item"]["k"] == "m" { let d = p["dur"].as_f64().unwrap_or(0.0); if d > 0.0 && p["pos"].as_f64().unwrap_or(0.0) / d > 0.9 {
+            if p["item"]["k"] == "m" { let d = p["dur"].as_f64().unwrap_or(0.0); if d > 0.0 && p["pos"].as_f64().unwrap_or(0.0) / d >= COMPLETE_RATIO {
                 if let Some(t) = p["item"]["id"].as_i64().and_then(|id| cat.movie(id)).and_then(|it| it.tmdb.clone()) { set.insert(format!("movie:{t}")); } } }
         }
         set
@@ -547,6 +547,35 @@ fn exact_title_cards(app: &App, cat: &Catalog, q0: &str) -> Vec<Value> {
     hits.into_iter().take(6).map(|(it, _)| app.card_meta(it)).collect()
 }
 
+fn smart_genre_chip_id(kind: Option<&str>, movie_genres: &[i64], tv_genres: &[i64]) -> i64 {
+    if kind == Some("tv") {
+        tv_genres.first().copied().or_else(|| movie_genres.first().copied()).unwrap_or(0)
+    } else {
+        movie_genres.first().copied().unwrap_or(0)
+    }
+}
+
+fn apply_smart_mood_kws(
+    f: &mut HashMap<String, String>,
+    labels: &mut Vec<String>,
+    chips: &mut Vec<Value>,
+    hits: &[&Mood],
+    kw_ids: &[i64],
+) {
+    if hits.is_empty() || kw_ids.is_empty() {
+        return;
+    }
+    let kw_s = kw_ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+    if kw_s.is_empty() {
+        return;
+    }
+    f.insert("kw".into(), kw_s);
+    for m in hits {
+        labels.push(m.title.to_string());
+        chips.push(json!({ "key": "mood", "value": m.id, "label": m.title }));
+    }
+}
+
 // Plain-English search.
 pub async fn smart(app: &Arc<App>, q0: &str) -> Option<Value> {
     let q = q0.to_lowercase();
@@ -658,7 +687,8 @@ pub async fn smart(app: &Arc<App>, q0: &str) -> Option<Value> {
                 gm.extend_from_slice(m);
                 gt.extend_from_slice(t);
                 labels.push(c.as_str().to_string());
-                chips.push(json!({ "key": "g", "value": m.first().copied().unwrap_or(0).to_string(), "label": c.as_str() }));
+                let chip_g = smart_genre_chip_id(kind, m, t);
+                chips.push(json!({ "key": "g", "value": chip_g.to_string(), "label": c.as_str() }));
             }
         }
     }
@@ -681,12 +711,8 @@ pub async fn smart(app: &Arc<App>, q0: &str) -> Option<Value> {
     let hits: Vec<&Mood> = MOODS.iter().filter(|m| mood_hit(m.id)).collect();
     if !hits.is_empty() {
         let names: Vec<&str> = hits.iter().flat_map(|m| m.kws.iter().copied()).collect();
-        let kw_s = keyword_ids(app, &names).await.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
-        f.insert("kw".into(), kw_s.clone());
-        for m in &hits {
-            labels.push(m.title.to_string());
-            chips.push(json!({ "key": "mood", "value": m.id, "label": m.title }));
-        }
+        let kw_ids = keyword_ids(app, &names).await;
+        apply_smart_mood_kws(&mut f, &mut labels, &mut chips, &hits, &kw_ids);
     }
     // "like X"
     if let Some(c) = crate::re!(r"\b(?:like|similar to)\s+(.+)$").captures(&q) {
@@ -1659,5 +1685,30 @@ mod tests {
         su.insert(9716);
         assert!(hidden_by(&["standup".into()], &[35], "en", "EN - COMEDY", &[9716], &su));
         assert!(!hidden_by(&["standup".into()], &[35], "en", "EN - COMEDY", &[100], &su));
+    }
+
+    #[test]
+    fn smart_emits_tv_genre_ids_and_skips_empty_kw_on_failed_lookup() {
+        assert_eq!(smart_genre_chip_id(Some("tv"), &[878], &[10765]), 10765);
+        assert_eq!(smart_genre_chip_id(Some("tv"), &[28], &[10759]), 10759);
+        assert_eq!(smart_genre_chip_id(Some("movie"), &[878], &[10765]), 878);
+        assert_eq!(smart_genre_chip_id(None, &[878], &[10765]), 878);
+
+        let mut f = HashMap::new();
+        let mut labels = vec![];
+        let mut chips = vec![];
+        let dark_mood = MOODS.iter().find(|m| m.id == "dark").unwrap();
+
+        // Failed TMDB keyword lookup (empty ids) must NOT insert empty "kw": ""
+        apply_smart_mood_kws(&mut f, &mut labels, &mut chips, &[dark_mood], &[]);
+        assert!(!f.contains_key("kw"));
+        assert!(labels.is_empty());
+        assert!(chips.is_empty());
+
+        // Successful lookup inserts comma-joined keyword IDs + chip
+        apply_smart_mood_kws(&mut f, &mut labels, &mut chips, &[dark_mood], &[101, 202]);
+        assert_eq!(f.get("kw").map(String::as_str), Some("101,202"));
+        assert_eq!(labels.len(), 1);
+        assert_eq!(chips.len(), 1);
     }
 }

@@ -9,7 +9,7 @@ use crate::util::{norm, now_ms, s};
 use axum::{body::Bytes, extract::State, http::StatusCode, response::{IntoResponse, Response}, Json};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type A = State<Arc<App>>;
@@ -17,7 +17,15 @@ const TTL_W: i64 = 7 * 86_400_000;
 
 static REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static CONNECT_GEN: AtomicU64 = AtomicU64::new(0);
+static PULLING: AtomicBool = AtomicBool::new(false);
 static PUSHING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct PullGuard;
+impl Drop for PullGuard {
+    fn drop(&mut self) {
+        PULLING.store(false, Ordering::SeqCst);
+    }
+}
 
 fn pushing_set() -> &'static Mutex<HashSet<String>> {
     PUSHING.get_or_init(|| Mutex::new(HashSet::new()))
@@ -141,10 +149,19 @@ pub async fn letterboxd(State(app): A, body: Bytes) -> Response {
         return err(StatusCode::CONFLICT, "An import is already running.");
     }
 
+    let mut diary = diary;
+    // Process newest diary entries first so rewatches use the latest rating when absent from ratings.csv.
+    diary.sort_by(|a, b| {
+        let da = a.get("Watched Date").filter(|x| !x.trim().is_empty()).or_else(|| a.get("Date")).map(|s| s.as_str()).unwrap_or("");
+        let db = b.get("Watched Date").filter(|x| !x.trim().is_empty()).or_else(|| b.get("Date")).map(|s| s.as_str()).unwrap_or("");
+        db.cmp(da)
+    });
+
     let mut todo: Vec<(u8, HashMap<String, String>)> = vec![];
+    // Process ratings.csv BEFORE diary.csv so authoritative current Letterboxd ratings win without overwriting/double-counting.
     for r in watched { todo.push((b'w', r)); }
-    for r in diary { todo.push((b'd', r)); }
     for r in ratings { todo.push((b'r', r)); }
+    for r in diary { todo.push((b'd', r)); }
     for r in watchlist { todo.push((b'l', r)); }
 
     // Deduplicate TMDB lookups across watched/diary/ratings/watchlist by (norm(Name), Year)
@@ -177,79 +194,11 @@ pub async fn letterboxd(State(app): A, body: Bytes) -> Response {
         }
 
         let cat = a.catalog();
-        let (mut nw, mut nl, mut nd, mut nq, mut miss) = (0, 0, 0, 0, vec![]);
-        let mut miss_seen: HashSet<String> = HashSet::new();
-        let date_ms = |d: &str| {
-            chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.and_hms_opt(12, 0, 0))
-                .map(|t| t.and_utc().timestamp_millis())
-                .unwrap_or_else(now_ms)
-        };
-
-        a.state.with(|st| {
-            for (k, r) in &todo {
-                let title = r.get("Name").cloned().unwrap_or_default();
-                let year = r.get("Year").cloned().unwrap_or_default();
-                let qk = (norm(&title), year.trim().to_string());
-                let Some(Some((id, poster))) = resolved.get(&qk) else {
-                    if !title.is_empty() && miss.len() < 40 && miss_seen.insert(title.clone()) {
-                        miss.push(title);
-                    }
-                    continue;
-                };
-                let key = format!("movie:{id}");
-                match *k {
-                    b'w' => {
-                        let ts = date_ms(r.get("Date").map(|x| x.as_str()).unwrap_or(""));
-                        if st["watched"].get(&key).is_none() {
-                            st["watched"][&key] = json!({ "t": ts, "title": title, "src": "letterboxd" });
-                            nw += 1;
-                        }
-                    }
-                    b'd' => {
-                        let dstr = r.get("Watched Date").filter(|x| !x.trim().is_empty())
-                            .or_else(|| r.get("Date"))
-                            .map(|x| x.as_str())
-                            .unwrap_or("");
-                        let ts = date_ms(dstr);
-                        if st["watched"].get(&key).is_none() {
-                            st["watched"][&key] = json!({ "t": ts, "title": title, "src": "letterboxd" });
-                            nw += 1;
-                        }
-                        if let Some(v) = r.get("Rating").and_then(|x| x.trim().parse::<f64>().ok()) {
-                            if (v >= 3.5 || (v > 0.0 && v <= 2.0)) && st["ratings"].get(&key).is_none() {
-                                st["ratings"][&key] = json!({ "v": if v >= 3.5 { 1 } else { -1 }, "title": title, "t": ts, "src": "letterboxd" });
-                                if v >= 3.5 { nl += 1 } else { nd += 1 }
-                            }
-                        }
-                    }
-                    b'r' => {
-                        let ts = date_ms(r.get("Date").map(|x| x.as_str()).unwrap_or(""));
-                        let v: f64 = r.get("Rating").and_then(|x| x.trim().parse().ok()).unwrap_or(0.0);
-                        if v >= 3.5 || (v > 0.0 && v <= 2.0) {
-                            st["ratings"][&key] = json!({ "v": if v >= 3.5 { 1 } else { -1 }, "title": title, "t": ts, "src": "letterboxd" });
-                            if v >= 3.5 { nl += 1 } else { nd += 1 }
-                        }
-                        if st["watched"].get(&key).is_none() {
-                            st["watched"][&key] = json!({ "t": ts, "title": title, "src": "letterboxd" });
-                            nw += 1;
-                        }
-                    }
-                    _ => {
-                        // Do not insert already-in-catalog films into `wanted`!
-                        if cat.by_tmdb("movie", id).is_none() && st["wanted"].get(&key).is_none() {
-                            st["wanted"][&key] = json!({
-                                "title": title,
-                                "year": year.trim().parse::<i64>().ok(),
-                                "poster": if poster.is_empty() { Value::Null } else { json!(format!("https://image.tmdb.org/t/p/w342{poster}")) },
-                                "t": now_ms()
-                            });
-                            nq += 1;
-                        }
-                    }
-                }
-            }
+        let (nw, nl, nd, nq, miss) = a.state.with(|st| {
+            apply_letterboxd_import(st, &todo, &resolved, now_ms(), |id| {
+                // Allow missing OR CAM-only catalog items into `wanted` so clean HD/4K upgrade alerts fire!
+                cat.by_tmdb("movie", id).map_or(true, |it| crate::showcase::is_cam_only(&a, it))
+            })
         });
         a.state.save(); a.memo.clear(); tokio::spawn(crate::prewarm_pub(a.clone()));
         *a.jobs.import.lock().unwrap() = json!({
@@ -261,6 +210,87 @@ pub async fn letterboxd(State(app): A, body: Bytes) -> Response {
     Json(json!({ "ok": true, "total": total })).into_response()
 }
 pub async fn import_status(State(app): A) -> Response { Json(app.jobs.import.lock().unwrap().clone()).into_response() }
+
+fn apply_letterboxd_import(
+    st: &mut Value,
+    todo: &[(u8, HashMap<String, String>)],
+    resolved: &HashMap<(String, String), Option<(String, String)>>,
+    now: i64,
+    should_add_wanted: impl Fn(&str) -> bool,
+) -> (usize, usize, usize, usize, Vec<String>) {
+    let (mut nw, mut nl, mut nd, mut nq, mut miss) = (0, 0, 0, 0, vec![]);
+    let mut miss_seen: HashSet<String> = HashSet::new();
+    let date_ms = |d: &str| {
+        chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(12, 0, 0))
+            .map(|t| t.and_utc().timestamp_millis())
+            .unwrap_or(now)
+    };
+
+    for (k, r) in todo {
+        let title = r.get("Name").cloned().unwrap_or_default();
+        let year = r.get("Year").cloned().unwrap_or_default();
+        let qk = (norm(&title), year.trim().to_string());
+        let Some(Some((id, poster))) = resolved.get(&qk) else {
+            if !title.is_empty() && miss.len() < 40 && miss_seen.insert(title.clone()) {
+                miss.push(title);
+            }
+            continue;
+        };
+        let key = format!("movie:{id}");
+        match *k {
+            b'w' => {
+                let ts = date_ms(r.get("Date").map(|x| x.as_str()).unwrap_or(""));
+                if st["watched"].get(&key).is_none() {
+                    st["watched"][&key] = json!({ "t": ts, "title": title, "src": "letterboxd" });
+                    nw += 1;
+                }
+            }
+            b'r' => {
+                let ts = date_ms(r.get("Date").map(|x| x.as_str()).unwrap_or(""));
+                let v: f64 = r.get("Rating").and_then(|x| x.trim().parse().ok()).unwrap_or(0.0);
+                if (v >= 3.5 || (v > 0.0 && v <= 2.0)) && st["ratings"].get(&key).is_none() {
+                    st["ratings"][&key] = json!({ "v": if v >= 3.5 { 1 } else { -1 }, "title": title, "t": ts, "src": "letterboxd" });
+                    if v >= 3.5 { nl += 1 } else { nd += 1 }
+                }
+                if st["watched"].get(&key).is_none() {
+                    st["watched"][&key] = json!({ "t": ts, "title": title, "src": "letterboxd" });
+                    nw += 1;
+                }
+            }
+            b'd' => {
+                let dstr = r.get("Watched Date").filter(|x| !x.trim().is_empty())
+                    .or_else(|| r.get("Date"))
+                    .map(|x| x.as_str())
+                    .unwrap_or("");
+                let ts = date_ms(dstr);
+                if st["watched"].get(&key).is_none() {
+                    st["watched"][&key] = json!({ "t": ts, "title": title, "src": "letterboxd" });
+                    nw += 1;
+                }
+                if let Some(v) = r.get("Rating").and_then(|x| x.trim().parse::<f64>().ok()) {
+                    if (v >= 3.5 || (v > 0.0 && v <= 2.0)) && st["ratings"].get(&key).is_none() {
+                        st["ratings"][&key] = json!({ "v": if v >= 3.5 { 1 } else { -1 }, "title": title, "t": ts, "src": "letterboxd" });
+                        if v >= 3.5 { nl += 1 } else { nd += 1 }
+                    }
+                }
+            }
+            _ => {
+                if should_add_wanted(id) && st["wanted"].get(&key).is_none() {
+                    st["wanted"][&key] = json!({
+                        "title": title,
+                        "year": year.trim().parse::<i64>().ok(),
+                        "poster": if poster.is_empty() { Value::Null } else { json!(format!("https://image.tmdb.org/t/p/w342{poster}")) },
+                        "t": now
+                    });
+                    nq += 1;
+                }
+            }
+        }
+    }
+    (nw, nl, nd, nq, miss)
+}
 
 // ---------------------------------------------------------------- Trakt
 const API: &str = "https://api.trakt.tv";
@@ -403,8 +433,13 @@ pub async fn trakt_sync(State(app): A) -> Response {
 }
 
 /// Pull history, ratings and watchlist from Trakt into this app, reporting errors cleanly.
+/// Serialized via `PULLING` AtomicBool so manual and scheduled pulls cannot race.
 pub async fn pull(app: Arc<App>) {
     if token(&app).is_none() { return; }
+    if PULLING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    let _pull_guard = PullGuard;
     {
         let mut j = app.jobs.trakt.lock().unwrap();
         if !j.is_object() { *j = json!({}); }
@@ -473,8 +508,9 @@ pub async fn pull(app: Arc<App>) {
                 let Some(id) = x[kk]["ids"]["tmdb"].as_i64() else { continue };
                 let id_str = id.to_string();
                 let k = format!("{mt}:{id}");
-                // Skip titles already in our local catalog so Wanted only tracks missing titles
-                if cat.by_tmdb(mt, &id_str).is_none() && st["wanted"].get(&k).is_none() {
+                // Skip titles already in our local catalog with a clean (non-CAM) copy so Wanted tracks missing & CAM-only titles
+                let needs_wanted = cat.by_tmdb(mt, &id_str).map_or(true, |it| crate::showcase::is_cam_only(&app, it));
+                if needs_wanted && st["wanted"].get(&k).is_none() {
                     st["wanted"][&k] = json!({ "title": x[kk]["title"], "year": x[kk]["year"], "t": ms(&x["listed_at"]) });
                     n_l += 1;
                 }
@@ -503,7 +539,12 @@ pub async fn pull(app: Arc<App>) {
                 if st["progress"].get(&k).is_none() {
                     st["progress"][&k] = json!({
                         "key": k, "pos": 1, "dur": 1, "t": t,
-                        "item": { "k": "e", "id": eid, "sid": it.id, "title": it.title, "sub": format!("S{sn}:E{en}"), "poster": it.poster, "backdrop": it.backdrop }
+                        "item": {
+                            "k": "e", "id": eid, "sid": it.id, "title": it.title,
+                            "season": sn, "epNum": en,
+                            "sub": format!("S{sn}:E{en}"),
+                            "poster": it.poster, "backdrop": it.backdrop
+                        }
                     });
                     n_e += 1;
                 }
@@ -543,6 +584,23 @@ pub fn push(app: &Arc<App>, what: &'static str, body: Value) {
     });
 }
 
+fn extract_season_ep(item: &Value) -> Option<(i64, i64)> {
+    let sn = item["season"].as_i64()
+        .or_else(|| item["season"].as_str().and_then(|x| x.trim().parse::<i64>().ok()));
+    let en = item["epNum"].as_i64()
+        .or_else(|| item["epNum"].as_str().and_then(|x| x.trim().parse::<i64>().ok()));
+    if let (Some(s), Some(e)) = (sn, en) {
+        if s >= 0 && e > 0 {
+            return Some((s, e));
+        }
+    }
+    let sub = s(&item["sub"]);
+    crate::re!(r"(?i)\bS(\d+)\s*:?\s*E(\d+)\b")
+        .captures(&sub)
+        .and_then(|c| Some((c[1].parse::<i64>().ok()?, c[2].parse::<i64>().ok()?)))
+        .filter(|&(s, e)| s >= 0 && e > 0)
+}
+
 /// Finished something here: scrobble it to Trakt once. Marks `st["traktPushed"][key]` ONLY AFTER
 /// the HTTP push succeeds so transient failures cleanly retry on the next progress update!
 pub fn finished(app: &Arc<App>, key: &str, item: &Value, tmdb: &Value) {
@@ -553,9 +611,7 @@ pub fn finished(app: &Arc<App>, key: &str, item: &Value, tmdb: &Value) {
     let body = if key.starts_with("m:") {
         tm.map(|t| json!({ "movies": [{ "ids": { "tmdb": t } }] }))
     } else {
-        let sub = s(&item["sub"]);
-        let c = crate::re!(r"S(\d+):E(\d+)").captures(&sub).map(|c| (c[1].parse::<i64>().unwrap_or(0), c[2].parse::<i64>().unwrap_or(0)));
-        match (tm, c) {
+        match (tm, extract_season_ep(item)) {
             (Some(t), Some((sn, en))) => Some(json!({ "shows": [{ "ids": { "tmdb": t }, "seasons": [{ "number": sn, "episodes": [{ "number": en }] }] }] })),
             _ => None,
         }
@@ -683,5 +739,53 @@ mod tests {
             pick_best_movie_hit(&hits, "Dune", None),
             Some(("103".to_string(), "/2022.jpg".to_string()))
         );
+    }
+
+    #[test]
+    fn letterboxd_import_dedups_ratings_diary_preserves_manual_and_allows_cam_wanted() {
+        let mut st = json!({
+            "watched": {},
+            "ratings": {
+                "movie:999": { "v": -1, "title": "Manual Film", "t": 100, "src": "local" }
+            },
+            "wanted": {}
+        });
+        let row = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        // Authoritative ratings.csv comes before diary.csv
+        let todo = vec![
+            (b'r', row(&[("Name", "Dune"), ("Year", "2021"), ("Date", "2025-02-01"), ("Rating", "4.5")])),
+            (b'r', row(&[("Name", "Manual Film"), ("Year", "2020"), ("Date", "2025-02-01"), ("Rating", "5.0")])),
+            (b'd', row(&[("Name", "Dune"), ("Year", "2021"), ("Watched Date", "2024-01-01"), ("Rating", "2.0")])),
+            (b'l', row(&[("Name", "Cam Movie"), ("Year", "2026")])),
+            (b'l', row(&[("Name", "Clean Movie"), ("Year", "2025")])),
+        ];
+        let mut resolved = HashMap::new();
+        resolved.insert((norm("Dune"), "2021".into()), Some(("438631".into(), "/dune.jpg".into())));
+        resolved.insert((norm("Manual Film"), "2020".into()), Some(("999".into(), "".into())));
+        resolved.insert((norm("Cam Movie"), "2026".into()), Some(("777".into(), "/cam.jpg".into())));
+        resolved.insert((norm("Clean Movie"), "2025".into()), Some(("888".into(), "/clean.jpg".into())));
+
+        // Cam Movie (777) is CAM-only so should_add_wanted returns true; Clean Movie (888) is clean HD so false
+        let (nw, nl, nd, nq, miss) = apply_letterboxd_import(&mut st, &todo, &resolved, 5000, |id| id != "888");
+        assert!(miss.is_empty());
+        assert_eq!(nw, 2, "Dune + Manual Film watched once each");
+        assert_eq!(nl, 1, "Dune liked once (no double count with diary, Manual Film not overwritten)");
+        assert_eq!(nd, 0, "diary 2.0 rating must not overwrite or add dislike over ratings.csv 4.5");
+        assert_eq!(st["ratings"]["movie:438631"]["v"], json!(1));
+        assert_eq!(st["ratings"]["movie:999"]["v"], json!(-1), "manual rating preserved");
+        assert_eq!(nq, 1, "CAM-only movie added to wanted; clean movie skipped");
+        assert!(st["wanted"].get("movie:777").is_some());
+        assert!(st["wanted"].get("movie:888").is_none());
+    }
+
+    #[test]
+    fn extract_season_ep_reads_fields_and_sxxexx_sub_formats() {
+        assert_eq!(extract_season_ep(&json!({ "season": 2, "epNum": 7 })), Some((2, 7)));
+        assert_eq!(extract_season_ep(&json!({ "season": "3", "epNum": "12" })), Some((3, 12)));
+        assert_eq!(extract_season_ep(&json!({ "sub": "S1:E4 · Pilot" })), Some((1, 4)));
+        assert_eq!(extract_season_ep(&json!({ "sub": "S04E09" })), Some((4, 9)));
+        assert_eq!(extract_season_ep(&json!({ "sub": "Episode title only" })), None);
     }
 }

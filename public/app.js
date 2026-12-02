@@ -21,6 +21,10 @@ function runRouteCleanups() {
   const list = routeCleanups; routeCleanups = [];
   for (const fn of list) { try { fn(); } catch {} }
 }
+function resetRouteCleanups() {
+  runRouteCleanups();
+  routeAbort = new AbortController();
+}
 const isAbort = (e) => !!(e && (e.name === 'AbortError' || e.aborted));
 
 const SWR = new Map(); // url -> { data, ts, promise }
@@ -649,6 +653,7 @@ async function pageDocs() {
   const my = routeGen;
   const d = await apiCached('/api/docs', 120000).catch(() => null);
   if (my !== routeGen) return;
+  resetRouteCleanups();
   if (!d || !Array.isArray(d.rows)) {
     view.innerHTML = `<div class="page-pad"><div class="page-head"><h1 class="page-title">Documentaries</h1></div>
       <div class="banner">${I.info}<span><b>Server update queued.</b> The Documentaries hub activates automatically after the server restarts. Press <b>Ctrl+R</b> once updated.</span></div></div>`;
@@ -797,6 +802,7 @@ async function pageAnime() {
   const my = routeGen;
   const d = await apiCached('/api/anime', 120000).catch(() => ({}));
   if (my !== routeGen) return;
+  resetRouteCleanups();
   if (!d || !Array.isArray(d.rows)) {
     view.innerHTML = `<div class="page-pad"><div class="page-head"><h1 class="page-title">Anime</h1></div>
       <div class="banner">${I.info}<span><b>Server update queued.</b> Once the update swaps in, press <b>Ctrl+R</b> to load everything.</span></div></div>`;
@@ -957,6 +963,7 @@ async function pageShowcase(qs) {
   const my = routeGen;
   const d = await apiCached('/api/showcase', 120000).catch(() => null);
   if (my !== routeGen) return;
+  resetRouteCleanups();
   if (!d || !Array.isArray(d.rows)) {
     view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">4K OLED Showcase</h1></div><div class="empty">Loading showcase…</div></div>';
     return;
@@ -1152,6 +1159,7 @@ async function pageFights(qs) {
   const my = routeGen;
   const d = await apiCached('/api/fights', 120000).catch(() => null);
   if (my !== routeGen) return;
+  resetRouteCleanups();
   if (!d || !Array.isArray(d.rows)) {
     view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">UFC &amp; Sports Replays</h1></div><div class="empty">Loading fight library…</div></div>';
     return;
@@ -1282,8 +1290,11 @@ async function pageFights(qs) {
 // ---------------------------------------------------------------- Release Radar & Calendar (#/radar)
 let radarTab = 'all';
 async function pageRadar() {
+  const my = routeGen;
+  const sig = routeAbort?.signal;
   view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">Release Radar</h1></div><div class="empty">Scanning your followed shows, digital drops &amp; UFC schedule…</div></div>';
-  const d = await api('/api/radar').catch(() => null);
+  const d = await api('/api/radar', { signal: sig }).catch(() => null);
+  if (my !== routeGen) return;
   if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Couldn’t load Release Radar.</div></div>'; return; }
   const cnt = d.counts || {};
   const fmtDays = (n) => n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n > 1 ? `In ${n} days` : n === -1 ? 'Yesterday' : `${Math.abs(n)}d ago`;
@@ -1392,9 +1403,12 @@ async function pageRadar() {
 
 // ---------------------------------------------------------------- Marathons & Watch Order (#/marathons)
 async function pageMarathons(slug, qs) {
+  const my = routeGen;
+  const sig = routeAbort?.signal;
   if (slug) {
     const order = new URLSearchParams(qs || '').get('order') === 'release' ? 'release' : 'chrono';
-    const d = await api(`/api/marathons/${encodeURIComponent(slug)}?order=${order}`).catch(() => null);
+    const d = await api(`/api/marathons/${encodeURIComponent(slug)}?order=${order}`, { signal: sig }).catch(() => null);
+    if (my !== routeGen) return;
     if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Marathon not found. <a href="#/marathons" style="color:var(--accent)">Back to Marathons</a></div></div>'; return; }
     const fmtMins = (m) => { const h = Math.floor((m || 0) / 60), r = (m || 0) % 60; return h ? `${h}h ${r}m` : `${r}m`; };
     const nextKey = d.nextUp?.id ? remember(d.nextUp) : '';
@@ -1439,7 +1453,6 @@ async function pageMarathons(slug, qs) {
     return;
   }
 
-  const my = routeGen;
   const d = await apiCached('/api/marathons', 120000).catch(() => null);
   if (my !== routeGen) return;
   if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Couldn’t load marathons.</div></div>'; return; }
@@ -1469,8 +1482,11 @@ async function pageMarathons(slug, qs) {
 
 // ---------------------------------------------------------------- Personal Cinema DNA (#/dna)
 async function pageDna() {
+  const my = routeGen;
+  const sig = routeAbort?.signal;
   view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">Cinema DNA</h1></div><div class="empty">Analyzing your watch history, ratings &amp; filmmakers…</div></div>';
-  const d = await api('/api/dna').catch(() => null);
+  const d = await api('/api/dna', { signal: sig }).catch(() => null);
+  if (my !== routeGen) return;
   if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Couldn’t load Cinema DNA.</div></div>'; return; }
   const maxG = Math.max(1, ...(d.topGenres || []).map((x) => x.pct || x.count || 1));
   const maxDec = Math.max(1, ...(d.topDecades || []).map((x) => x.pct || x.count || 1));
@@ -1518,6 +1534,7 @@ async function pageSpecials(qs) {
   const my = routeGen;
   const d = await apiCached('/api/specials', 120000).catch(() => null);
   if (my !== routeGen) return;
+  resetRouteCleanups();
   if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Couldn’t load specialty hubs.</div></div>'; return; }
   const c = d.counts || {};
   const buckets = [
@@ -1668,6 +1685,7 @@ async function pageLive() {
   const my = routeGen;
   const { groups, favs, recent = [] } = await apiCached('/api/live/groups', 120000);
   if (my !== routeGen) return;
+  resetRouteCleanups();
   const regions = ['AU', 'UK', 'US', 'CA', '4K', 'Sports'];
   const inRegion = (g) => (liveState.region === 'Sports' ? g.sport : liveState.region === '4K' ? g.country === '4K' || /4K|3840|UHD/i.test(g.name) : g.country === liveState.region || (liveState.region === 'UK' && g.country === 'IE'));
   const biggest = () => groups.filter(inRegion).sort((a, b) => b.count - a.count)[0]?.id;
@@ -1726,7 +1744,10 @@ async function pageLive() {
 let CHANNEL_CONTEXT = [];
 
 async function pageMyList() {
-  const d = await api('/api/mylist');
+  const my = routeGen;
+  const sig = routeAbort?.signal;
+  const d = await api('/api/mylist', { signal: sig });
+  if (my !== routeGen) return;
   let html = `<div class="page-pad"><div class="page-head"><h1 class="page-title">My List</h1></div>`;
   if (d.continue.length) html += renderRow({ id: 'continue', title: 'Continue Watching', items: d.continue, style: 'continue' });
   html += d.list.length ? `<div class="grid">${d.list.map(poster).join('')}</div>` : '<div class="empty">Add movies and series with + and they will show up here.</div>';
@@ -1735,7 +1756,11 @@ async function pageMyList() {
 }
 
 let searchState = { all: false, tab: 'all', sort: 'relevance', rmin: '', decade: '', platform: '', uhd: false };
+let searchReqGen = 0;
 async function pageSearch(q) {
+  const my = routeGen;
+  const mySearch = ++searchReqGen;
+  const sig = routeAbort?.signal;
   if (!q) {
     view.innerHTML = `<div class="page-pad"><div class="empty">Search titles, topics, plot keywords, actors, directors, documentaries, anime, channels and teams.<br>
       <div style="margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
@@ -1753,7 +1778,8 @@ async function pageSearch(q) {
   if (searchState.decade) { const [a, b] = searchState.decade.split('-'); if (+a) sq.set('y1', a); if (+b < 9999) sq.set('y2', b); }
   if (searchState.platform) sq.set('platform', searchState.platform);
   if (searchState.uhd) sq.set('uhd', '1');
-  const d = await api(`/api/search?${sq}`);
+  const d = await api(`/api/search?${sq}`, { signal: sig }).catch((e) => { if (isAbort(e)) return null; throw e; });
+  if (!d || my !== routeGen || mySearch !== searchReqGen) return;
   const movies = d.movies || [];
   const series = d.series || [];
   const docs = d.docs || [];
@@ -1838,13 +1864,19 @@ const SORTS_DEEP = [['popular', 'Most popular'], ['rating', 'Highest rated'], ['
 const sel = (id, opts, v) => `<select class="sel" id="${id}">${opts.map(([k, l]) => `<option value="${k}" ${String(v ?? '') === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
 
 async function pageBrowseAll(qs) {
-  GENRES ||= await api('/api/genres');
+  const my = routeGen;
+  const sig = routeAbort?.signal;
+  GENRES ||= await api('/api/genres', { signal: sig }).catch((e) => { if (isAbort(e)) return null; throw e; });
+  if (!GENRES || my !== routeGen) return;
   const p = Object.fromEntries(new URLSearchParams(qs || ''));
   p.kind = ['movie', 'tv', 'all', 'docs', 'anime'].includes(p.kind) ? p.kind : 'movie';
   p.sort ||= 'popular';
   const gsel = new Set((p.g || '').split(',').filter(Boolean));
   const tsel = new Set((p.topic || '').split(',').filter(Boolean));
-  const saved = (await api('/api/settings')).savedRows || [];
+  const setRes = await api('/api/settings', { signal: sig }).catch((e) => { if (isAbort(e)) return null; throw e; });
+  if (!setRes || my !== routeGen) return;
+  const saved = setRes.savedRows || [];
+  resetRouteCleanups();
   const decade = p.y1 || p.y2 ? `${p.y1 || 0}-${p.y2 || 9999}` : '';
   const rt = p.rtmax || p.rtmin ? `${p.rtmin || 0}-${p.rtmax || 999}` : '';
   const votesTier = p.vmin || p.vmax ? `${p.vmin || 0}-${p.vmax || 0}` : '';
@@ -1929,8 +1961,8 @@ async function pageBrowseAll(qs) {
     const more = $('#bMore'); if (more) more.innerHTML = '';
     if (reset) { $('#bGrid').innerHTML = ''; page = 0; done = false; loadedItems = []; }
     try {
-      const r = await api(`/api/browse?${new URLSearchParams({ ...q, page: pg })}`);
-      if (cur !== q) return;
+      const r = await api(`/api/browse?${new URLSearchParams({ ...q, page: pg })}`, { signal: routeAbort?.signal });
+      if (cur !== q || my !== routeGen) return;
       const items = r.items || [];
       loadedItems = reset ? items : loadedItems.concat(items);
       paintItems(items, !reset);
@@ -1943,6 +1975,7 @@ async function pageBrowseAll(qs) {
       $('#bMeta').innerHTML = `<div class="browse-stats">${stats.join(' · ')}</div>${r.indexing ? ` · <span class="dim">still indexing (${Math.round((r.indexing.done / r.indexing.total) * 100)}%)</span>` : ''}`;
       page = pg; done = (pg + 1) * (r.per || 60) >= (r.total || 0);
     } catch (e) {
+      if (isAbort(e) || my !== routeGen) return;
       if (cur === q && more) {
         more.innerHTML = '<div class="browse-retry"><button class="btn btn-ghost btn-sm" id="bRetry">Could not load more · Try again</button></div>';
         $('#bRetry').onclick = () => load(q, pg, reset);
@@ -2001,7 +2034,10 @@ function promptText(title, value = '') {
 
 // ---------------------------------------------------------------- person page
 async function pagePerson(id) {
-  const p = await api(`/api/person/${id}`);
+  const my = routeGen;
+  const sig = routeAbort?.signal;
+  const p = await api(`/api/person/${id}`, { signal: sig });
+  if (my !== routeGen) return;
   view.innerHTML = `<div class="page-pad"><div class="person-head">
       ${p.photo ? `<img src="${esc(p.photo)}" alt="">` : ''}
       <div><h1 class="page-title">${esc(p.name)}</h1><div class="dim">${esc(p.dept || '')}${p.born ? ` · born ${esc(p.born.slice(0, 4))}` : ''}</div>
@@ -2019,8 +2055,9 @@ function franchiseCard(it) {
 }
 async function openCollection(id) {
   openModal(`<div class="sheet"><div class="sheet-hero skel"></div></div>`);
+  const myModal = modalGen;
   const c = await api(`/api/collection/${id}`);
-  if (modal.hidden) return;
+  if (modal.hidden || myModal !== modalGen) return;
   const avail = c.items.filter((x) => !x.missing);
   const next = avail.find((x) => !x.watched) || avail[0];
   openModal(`<div class="sheet"><button class="close" aria-label="Close">${I.close}</button>
@@ -2029,13 +2066,14 @@ async function openCollection(id) {
     <div class="sheet-section" style="padding-top:10px"><p class="overview" style="margin:0 0 18px;color:var(--muted)">${esc(c.overview)}</p>
       <div class="coll-list">${c.items.map((x, i) => `<div class="coll-item ${x.missing ? 'missing' : ''}" ${x.missing ? '' : `data-open="${remember(x)}" tabindex="0" role="button"`}>
         <span class="n">${i + 1}</span>${x.poster ? `<img src="${esc(x.poster)}" alt="" loading="lazy">` : '<span class="ph"></span>'}
-        <div><b>${esc(x.title)}</b><small>${x.year || ''}${x.watched ? ' · watched' : ''}${x.missing ? ' · not in your library' : ''}</small></div></div>`).join('')}</div></div></div>`, { keepHistory: true });
+        <div><b>${esc(x.title)}</b><small>${x.year || ''}${x.watched ? ' · watched' : ''}${x.missing ? ' · not in your library' : ''}</small></div></div>`).join('')}</div></div></div>`, { keepHistory: true, sameModal: true });
   if ($('#cPlay')) $('#cPlay').onclick = () => quickPlay(next);
 }
 async function openExternal(it) {
   openModal(`<div class="sheet"><div class="sheet-hero skel"></div></div>`);
+  const myModal = modalGen;
   const d = await api(`/api/external/${it.mt}/${it.tmdb}`).catch(() => it);
-  if (modal.hidden) return;
+  if (modal.hidden || myModal !== modalGen) return;
   const when = d.release ? new Date(d.release) : null; const future = when && when > Date.now();
   openModal(`<div class="sheet"><button class="close" aria-label="Close">${I.close}</button>
     <div class="sheet-hero">${d.backdrop ? `<img src="${esc(d.backdrop)}" alt="">` : ''}<div class="hero-in"><h2>${esc(d.title)}</h2>
@@ -2044,7 +2082,7 @@ async function openExternal(it) {
     <div class="sheet-body"><div><div class="meta"><span class="pill">Not in your library${future ? ' yet' : ''}</span>${when ? `<span>${future ? 'Out ' : ''}${when.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })}</span>` : ''}${d.rating ? `<span class="star">★ ${(+d.rating).toFixed(1)}</span>` : ''}</div>
       <p class="overview">${esc(d.overview || '')}</p></div>
       <div class="facts">${d.cast?.length ? `<div><b>Cast:</b> ${esc(d.cast.join(', '))}</div>` : ''}${d.genres?.length ? `<div><b>Genres:</b> ${esc(d.genres.join(', '))}</div>` : ''}
-      <div>We'll check every catalogue refresh and alert you the moment it appears.</div></div></div></div>`, { keepHistory: true });
+      <div>We'll check every catalogue refresh and alert you the moment it appears.</div></div></div></div>`, { keepHistory: true, sameModal: true });
   $('#xWant').onclick = async () => {
     d.wanted = !d.wanted; await post('/api/wanted', { mt: it.mt, tmdb: it.tmdb, on: d.wanted, title: d.title, poster: d.poster, year: d.year });
     $('#xWant').className = `btn ${d.wanted ? 'btn-ghost' : 'btn-accent'}`; $('#xWant').innerHTML = d.wanted ? `${I.bellOn}Alert set` : `${I.bell}Notify me when it's available`;
@@ -2468,9 +2506,11 @@ async function toggleFav(btn) {
 
 // ---------------------------------------------------------------- details modal
 const modal = $('#modal');
+let modalGen = 0;
 let modalPrevFocus = null;
 let modalOnClose = null;
 function openModal(html, opts = {}) {
+  if (!opts.sameModal) modalGen++;
   if (modal.hidden) modalPrevFocus = document.activeElement;
   modalOnClose = typeof opts.onClose === 'function' ? opts.onClose : null;
   if (!opts.noHistory && !history.state?.modal) history.pushState({ modal: true }, '', location.href);
@@ -2481,6 +2521,7 @@ function openModal(html, opts = {}) {
 }
 function closeModal(fromPop) {
   if (modal.hidden) return;
+  modalGen++;
   clearTimeout(detailTrailerT);
   const cb = modalOnClose; modalOnClose = null;
   const prev = modalPrevFocus; modalPrevFocus = null;
@@ -2701,10 +2742,11 @@ async function openDetail(it) {
   if (it.k === 'x') return openExternal(it);
   if (it.k === 'c') return openCollection(it.id);
   openModal(`<div class="sheet"><div class="sheet-hero skel"></div><div style="padding:30px 40px"><div class="skel" style="height:18px;width:60%;border-radius:6px"></div></div></div>`);
+  const myModal = modalGen;
   let d;
   try { d = await api(it.k === 's' ? `/api/series/${it.id}` : `/api/movie/${it.id}`); }
-  catch (e) { closeModal(); return toast(`Couldn't load details: ${e.message}`); }
-  if (modal.hidden) return;
+  catch (e) { if (myModal === modalGen) closeModal(); return toast(`Couldn't load details: ${e.message}`); }
+  if (modal.hidden || myModal !== modalGen) return;
   const listKey = `${d.k}:${d.id}`;
   const card = { k: d.k, id: d.id, tmdb: d.tmdb, title: d.title, year: d.year, poster: d.poster, backdrop: d.backdrop, rating: d.rating, uhd: d.uhd };
   const isSeries = d.kind === 'series';
@@ -2759,7 +2801,7 @@ async function openDetail(it) {
       </div></div>
     ${isSeries ? `<div class="sheet-section"><h3><span>Episodes <button class="btn btn-ghost btn-sm" id="seasonWatched" style="margin-left:10px">Mark season watched</button></span> ${d.seasons.length > 1 ? `<select class="sel" id="seasonSel">${d.seasons.map((s) => `<option value="${s.n}">${esc(s.name)}</option>`).join('')}</select>` : ''}</h3>${airBanner}<div class="episodes" id="eps"></div></div>` : ''}
     ${d.similar?.length ? `<div class="sheet-section"><h3>More Like This</h3><div class="more-grid">${d.similar.slice(0, 12).map(poster).join('')}</div></div>` : ''}
-  </div>`);
+  </div>`, { sameModal: true });
 
   let variant = d.best ?? d.id;
   $$('[data-variant]', modal).forEach((b) => (b.onclick = () => { variant = +b.dataset.variant; $$('[data-variant]', modal).forEach((x) => x.classList.toggle('on', x === b)); }));
@@ -3008,7 +3050,7 @@ const Player = (() => {
   const SUB_SIZES = [['sm', 'Small'], ['md', 'Normal'], ['lg', 'Large']];
   let playRate = 1; let zoomMode = 'fit'; let subSize = localGet('subsize', 'md');
   let showRem = localGet('timeRem', '0') === '1';
-  let draggingSeek = false; let hoveringCtrl = false;
+  let draggingSeek = false; let hoveringCtrl = false; let cleanupSeekDrag = null;
   let pendingSeekTarget = null; let pendingSeekTimer = null; let pendingLiveBack = null;
   let hudSeekDir = 0; let hudSeekAccum = 0; let hudSeekTimer = null;
   let osdTimer = null; let volOsdTimer = null; let clickTimer = null;
@@ -3029,6 +3071,7 @@ const Player = (() => {
   let sleepMode = null; let sleepEndAt = 0; let sleepInterval = null; let sleepBaseVol = null;
 
   const stageHost = () => $('#pStage', el) || el;
+  const brStackHost = () => $('#pBrStack', el) || stageHost();
   const canDock = () => !!(o && !o.live && !o.catchup && o.kind !== 'catchup');
   const isDockOpen = () => !!(canDock() && el.scrollTop > 120);
   const mpvCtl = (cmd, v) => post('/api/mpv/control', v === undefined ? { cmd } : { cmd, v }).catch(() => {});
@@ -3189,11 +3232,11 @@ const Player = (() => {
     } catch (e) { showOsd(e?.message || 'Picture-in-Picture failed'); }
   }
   function hasOpenPopover() {
-    return !!$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help', el) || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden);
+    return !!$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help, .pd-sleep-pop', el) || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden);
   }
   function closePopovers() {
     let closed = false;
-    $$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help', el).forEach((n) => { n.remove(); closed = true; });
+    $$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help, .pd-sleep-pop', el).forEach((n) => { n.remove(); closed = true; });
     const dr = $('#pDrawer', el);
     if (dr && !dr.hidden) { toggleMiniGuide(false); closed = true; }
     if (closed) { focusPlayer(); wakeControls(); }
@@ -3528,7 +3571,9 @@ const Player = (() => {
       if (!video || !mseActive) return false;
       try {
         for (let i = 0; i < video.buffered.length; i++) {
-          if (t >= video.buffered.start(i) + 0.02 && t <= video.buffered.end(i) - 0.15) return true;
+          const rs = video.buffered.start(i);
+          const re = video.buffered.end(i);
+          if ((t >= rs + 0.02 || (t <= 0.05 && rs <= 0.15)) && t <= re - 0.15) return true;
         }
       } catch {}
       return false;
@@ -3596,12 +3641,30 @@ const Player = (() => {
                   await waitUpdate(sb);
                 }
               }
+              // Trim far-ahead buffered range [ct + 30, end] so early-playback high-bitrate 4K never drops segments
+              if (video.buffered.length) {
+                const end = video.buffered.end(video.buffered.length - 1);
+                if (end > ct + 30) {
+                  sb.remove(ct + 30, end + 1);
+                  await waitUpdate(sb);
+                }
+              }
             }
             // Adaptively step ceiling down to fit Chromium's exact per-tab quota on high-bitrate 4K
             const curAhead = bufferedAhead();
-            if (curAhead > 35) mseMaxAhead = Math.max(45, Math.min(mseMaxAhead, Math.floor(curAhead - 6)));
-            sb.appendBuffer(bytes);
-            await waitUpdate(sb);
+            mseMaxAhead = Math.max(25, Math.min(mseMaxAhead - 15, curAhead > 25 ? Math.floor(curAhead - 6) : 30));
+            try {
+              sb.appendBuffer(bytes);
+              await waitUpdate(sb);
+            } catch (e2) {
+              if (e2?.name === 'QuotaExceededError' && video.buffered.length) {
+                const end2 = video.buffered.end(video.buffered.length - 1);
+                if (end2 > ct + 12) { sb.remove(ct + 12, end2 + 1); await waitUpdate(sb); }
+                mseMaxAhead = 15;
+                sb.appendBuffer(bytes);
+                await waitUpdate(sb);
+              }
+            }
           } catch {}
         } else if (!isInit) {
           throw e;
@@ -3856,6 +3919,7 @@ const Player = (() => {
       }
       showMsg(null); loadT = performance.now(); reportedStart = false; stallAt = 0; clearTimeout(stallTimer2); loadGen++;
       if (subSel !== -3) resetSubs();
+      mseTarget = target;
       base = 0; baseKnown = false; restoreSync();
       clearTimeout(stallTimer);
       stallTimer = setTimeout(() => { if (!started && !(video.paused && video.readyState >= 2)) fail('timeout'); }, 30000);
@@ -3875,6 +3939,7 @@ const Player = (() => {
   }
   function is4kLocked() {
     if (!o || o.live || o.catchup) return false;
+    if (typeof o.lock4kOverride === 'boolean') return o.lock4kOverride;
     const c = cur();
     if (is4kVariant(c)) return true;
     if (o.manualOverride) return false;
@@ -3945,7 +4010,7 @@ const Player = (() => {
   // move to attempt i: a different stream id gets its own probe, and the same audio/subtitle LANGUAGE is kept
   async function useAttempt(i) {
     flushWatched();
-    const at = pos();
+    let at = pos();
     if (!o.live) offset = at;
     stalls = []; retries = 0;
     const prevA = probe?.audio?.[audio]?.lang; const prevS = subSel >= 0 ? probe?.subs?.find((x) => x.i === subSel)?.lang : null;
@@ -3964,10 +4029,15 @@ const Player = (() => {
         if (proRule(probe?.pic) && (await proInfo()).available) { renderSources(); if (await toPro()) return; }
         matchDisplay(p.pic?.fps, !!p.pic?.hdr);
       }
+      if (!o.live) { at = pos(); offset = at; }
     }
     if (o.live) { liveBack = 0; liveBehind = 0; liveBufSecs = 0; }
     load({ target: at, splice: mseActive && started && !o.live && !o.catchup });
     renderSources();
+    if (isDockOpen()) {
+      if (dockTab === 'stream') renderDock();
+      else renderDockHeaderOnly();
+    }
   }
   function renderSources() {
     const sel = $('#pSrc'); if (!sel || !o) return;
@@ -4010,7 +4080,7 @@ const Player = (() => {
     const hdAlt = hdIdx >= 0 ? attempts[hdIdx] : null;
     showMsg(`<h4>${lock4k ? 'This 4K stream won’t play right now' : 'This stream won\'t play right now'}</h4><p>${o.live ? 'The channel may be offline or the event hasn’t started.' : lock4k ? 'Staying on 4K (auto-downgrade to 1080p is disabled).' : 'None of the sources responded.'} If another device is using your account, it blocks this one.</p>
       <div class="btns" style="justify-content:center"><button class="btn btn-primary btn-sm" id="pRetry">${lock4k ? 'Try 4K again' : 'Try again'}</button>${hdAlt ? `<button class="btn btn-ghost btn-sm" id="pManualHd">Switch to ${esc(hdAlt.label || '1080p')} manually</button>` : ''}<button class="btn btn-ghost btn-sm" id="pClose">Close</button></div>`);
-    $('#pRetry').onclick = () => { ai = 0; load(); };
+    $('#pRetry').onclick = () => { showMsg(null); useAttempt(0); };
     if (hdAlt && $('#pManualHd')) $('#pManualHd').onclick = () => { o.manualOverride = true; showMsg(null); useAttempt(hdIdx); };
     $('#pClose').onclick = () => close();
   }
@@ -4130,6 +4200,11 @@ const Player = (() => {
   function setSubs(i, { temp = false } = {}) {
     if (i === -2) { openExtSubsPicker(); return; }
     if (i === -4) { generateAiSubs(); return; }
+    if (!temp) {
+      clearTimeout(replaySubTimer);
+      replaySubTimer = null;
+      replayPrevSub = null;
+    }
     subSel = i;
     if (!temp) localSet('subs', i === -3 ? 'ext' : i >= 0 ? (probe?.subs?.find((s) => s.i === i)?.lang || 'on') : 'off');
     if (!subTrack) { subTrack = video.addTextTrack('subtitles', 'Subtitles', 'en'); }
@@ -4146,7 +4221,7 @@ const Player = (() => {
       b = document.createElement('div'); b.className = 'ai-sub-badge';
       b.innerHTML = '<span class="ai-sub-spin"></span><span class="ai-sub-txt"></span><button type="button" class="ai-sub-x" title="Hide status" aria-label="Hide">×</button>';
       $('.ai-sub-x', b).onclick = () => b.remove();
-      stageHost().appendChild(b);
+      brStackHost().appendChild(b);
     }
     const t = $('.ai-sub-txt', b);
     if (t) t.textContent = text;
@@ -4172,6 +4247,7 @@ const Player = (() => {
       setSubs(-3);
       if ($('#pSubs', el)) $('#pSubs', el).value = '-3';
       toast(`✨ AI subtitles ready${cues ? ` (${cues} lines)` : ''}`);
+      if (isDockOpen() && dockTab === 'stream') renderDockBody();
       setTimeout(() => checkSync(), 3500);
     };
     try {
@@ -4218,6 +4294,8 @@ const Player = (() => {
       tmdb: o.tmdb || '', imdb: o.imdb || '', title: o.title || '',
     });
     if (o.kind === 'series' && o.season != null && o.epn != null) { pq.set('s', o.season); pq.set('e', o.epn); }
+    const fps = probe?.pic?.fps || o.fps;
+    if (fps && Number.isFinite(+fps) && +fps > 10 && +fps < 120) pq.set('fps', String(fps));
     const res = await api(`/api/extsubs/search?${pq}`).catch(() => ({ results: [] }));
     if (!m.isConnected) return;
     const list = res.results || [];
@@ -4232,7 +4310,9 @@ const Player = (() => {
         const pick = list[+btn.dataset.es]; if (!pick) return;
         btn.disabled = true; btn.querySelector('small').textContent = 'Downloading…';
         try {
-          const r = await post('/api/extsubs/fetch', { key: o.progressKey || `${o.kind}_${o.id}`, url: pick.url });
+          const fetchBody = { key: o.progressKey || `${o.kind}_${o.id}`, url: pick.url };
+          if (o.kind === 'series' && o.season != null && o.epn != null) { fetchBody.s = +o.season; fetchBody.e = +o.epn; }
+          const r = await post('/api/extsubs/fetch', fetchBody);
           o.extSub = r.vttUrl;
           o.extSubLabel = 'English (Downloaded)';
           m.remove();
@@ -4240,6 +4320,7 @@ const Player = (() => {
           setSubs(-3);
           if ($('#pSubs')) $('#pSubs').value = '-3';
           toast(`Loaded English subtitles (${r.cues} lines) · auto-syncing…`);
+          if (isDockOpen() && dockTab === 'stream') renderDockBody();
           setTimeout(() => checkSync(), 3500);
         } catch (err) {
           toast(err.message || 'Subtitle download failed');
@@ -4249,6 +4330,7 @@ const Player = (() => {
     }
     $('#esAiGen', m)?.addEventListener('click', () => { m.remove(); generateAiSubs(); });
     setTimeout(() => document.addEventListener('click', function off(e) {
+      if (!m.isConnected) return document.removeEventListener('click', off);
       if (!m.contains(e.target) && e.target.closest('#pSubs') === null) { m.remove(); document.removeEventListener('click', off); }
     }), 0);
   }
@@ -4672,13 +4754,124 @@ const Player = (() => {
   }
 
   const bmKey = () => `bm.${o?.progressKey || `${o?.kind}:${o?.id}`}`;
+  const BM_MAX_PER_TITLE = 20;
+  const BM_MAX_GLOBAL = 60;
+  function bmReadAllEntries() {
+    const out = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith('mq.bm.')) continue;
+        let arr; try { arr = JSON.parse(localStorage.getItem(k) || '[]'); } catch { arr = []; }
+        if (Array.isArray(arr)) out.push({ k, arr });
+      }
+    } catch {}
+    return out;
+  }
+  function bmEnforceGlobalCap(activeFullKey, activeList) {
+    const all = bmReadAllEntries().filter((x) => x.k !== activeFullKey);
+    const flat = [];
+    for (const entry of all) {
+      for (const b of entry.arr) flat.push({ k: entry.k, b, ts: b.created || 0 });
+    }
+    const budget = Math.max(0, BM_MAX_GLOBAL - activeList.length);
+    if (flat.length <= budget) return;
+    flat.sort((a, b) => a.ts - b.ts);
+    const dropSet = new Set(flat.slice(0, flat.length - budget).map((x) => x.b));
+    for (const entry of all) {
+      const kept = entry.arr.filter((b) => !dropSet.has(b));
+      try {
+        if (kept.length) localStorage.setItem(entry.k, JSON.stringify(kept));
+        else localStorage.removeItem(entry.k);
+      } catch {}
+    }
+  }
+  function bmPruneOldestThumbs(activeFullKey) {
+    const all = bmReadAllEntries();
+    const withThumb = [];
+    for (const entry of all) {
+      for (const b of entry.arr) {
+        if (b && b.thumb) withThumb.push({ entry, b, ts: b.created || 0, isCur: entry.k === activeFullKey });
+      }
+    }
+    if (!withThumb.length) return false;
+    // Strip oldest thumbnails from other titles first, then oldest in current title
+    withThumb.sort((a, b) => (a.isCur ? 1 : 0) - (b.isCur ? 1 : 0) || a.ts - b.ts);
+    const stripN = Math.max(1, Math.ceil(withThumb.length / 3));
+    const dirty = new Set();
+    for (let i = 0; i < Math.min(stripN, withThumb.length); i++) {
+      withThumb[i].b.thumb = '';
+      dirty.add(withThumb[i].entry);
+    }
+    for (const entry of dirty) {
+      try { localStorage.setItem(entry.k, JSON.stringify(entry.arr)); } catch {}
+    }
+    return true;
+  }
   function getBookmarks() {
     if (!o || o.live) return [];
     try { const a = JSON.parse(localGet(bmKey(), '[]')); return Array.isArray(a) ? a : []; } catch { return []; }
   }
-  function saveBookmarks(list) {
+  function saveBookmarks(list, { syncServer = true } = {}) {
     if (!o || o.live) return;
-    try { localSet(bmKey(), JSON.stringify(list.slice(0, 20))); } catch {}
+    const trimmed = (Array.isArray(list) ? list : []).slice(0, BM_MAX_PER_TITLE);
+    const fullKey = 'mq.' + bmKey();
+    bmEnforceGlobalCap(fullKey, trimmed);
+    const write = (arr) => {
+      localStorage.setItem(fullKey, JSON.stringify(arr));
+    };
+    try {
+      write(trimmed);
+    } catch {
+      // QuotaExceededError: strip oldest thumbs across bookmark keys and retry
+      let saved = false;
+      for (let attempt = 0; attempt < 4 && !saved; attempt++) {
+        if (!bmPruneOldestThumbs(fullKey)) break;
+        try { write(trimmed); saved = true; } catch {}
+      }
+      if (!saved) {
+        const noThumbs = trimmed.map((b) => ({ ...b, thumb: '' }));
+        try { write(noThumbs); } catch {}
+      }
+    }
+    if (syncServer) {
+      const key = o.progressKey || `${o.kind}:${o.id}`;
+      post('/api/bookmarks', {
+        key,
+        bookmarks: trimmed.map(({ id, t, label, created }) => ({ id, t, label, created })),
+      }).catch(() => {});
+    }
+  }
+  async function syncBookmarksFromServer() {
+    if (!o || o.live) return;
+    const me = o;
+    const key = o.progressKey || `${o.kind}:${o.id}`;
+    const r = await api(`/api/bookmarks?key=${encodeURIComponent(key)}`).catch(() => null);
+    if (!r || o !== me) return;
+    const remote = Array.isArray(r) ? r : (Array.isArray(r.bookmarks) ? r.bookmarks : null);
+    if (!remote || !remote.length) return;
+    const local = getBookmarks();
+    const byId = new Map(local.map((b) => [b.id, b]));
+    let changed = false;
+    for (const rb of remote) {
+      if (!rb || !Number.isFinite(+rb.t)) continue;
+      if (rb.id && byId.has(rb.id)) continue;
+      if (local.some((lb) => Math.abs(lb.t - +rb.t) <= 2)) continue;
+      local.push({
+        id: rb.id || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        t: Math.max(0, Math.round(+rb.t)),
+        label: (rb.label || '').trim() || `Scene at ${fmtTime(+rb.t)}`,
+        thumb: rb.thumb || '',
+        created: rb.created || Date.now(),
+      });
+      changed = true;
+    }
+    if (changed) {
+      local.sort((a, b) => a.t - b.t);
+      saveBookmarks(local, { syncServer: false });
+      syncChaptersBadge();
+      if (isDockOpen() && dockTab === 'chapters') renderDockBody();
+    }
   }
   function captureFrameThumb() {
     try {
@@ -4721,13 +4914,29 @@ const Player = (() => {
     if (isDockOpen() && dockTab === 'chapters') renderDockBody();
   }
 
+  function syncEpisodeState(d, matchFn, patch) {
+    if (d?.seasons) {
+      for (const s of d.seasons) {
+        for (const e of s.episodes || []) {
+          if (e.season == null) e.season = s.n;
+          if (matchFn(e)) Object.assign(e, patch);
+        }
+      }
+    }
+    if (Array.isArray(o?.flatEps)) {
+      for (const e of o.flatEps) {
+        if (matchFn(e)) Object.assign(e, patch);
+      }
+    }
+    if (o?.epObj && matchFn(o.epObj)) Object.assign(o.epObj, patch);
+  }
+
   function updateCurrentEpProgress() {
     if (!o || o.kind !== 'series' || !duration) return;
     const p = pos(); if (!Number.isFinite(p) || p < 5) return;
     const frac = Math.max(0, Math.min(1, p / duration));
-    const list = o.flatEps || dockDetail?.seasons?.flatMap((s) => s.episodes) || [];
-    const curEp = list.find((x) => x.id === o.id || (x.season === o.season && x.n === o.epn)) || o.epObj;
-    if (curEp) { curEp.resume = p; curEp.progress = frac; }
+    const d = dockDetail || o.detail;
+    syncEpisodeState(d, (x) => x.id === o.id || (x.season === o.season && x.n === o.epn), { resume: p, progress: frac });
   }
 
   async function ensureDockDetail() {
@@ -4744,7 +4953,7 @@ const Player = (() => {
         if (o === me && d) {
           dockDetail = d;
           if (o.kind === 'series' && d.seasons && !o.flatEps) {
-            o.flatEps = d.seasons.flatMap((s) => s.episodes.map((e) => ({ ...e, season: s.n })));
+            o.flatEps = d.seasons.flatMap((s) => s.episodes.map((e) => { e.season = s.n; return e; }));
           }
         }
       }
@@ -4776,6 +4985,7 @@ const Player = (() => {
     if (!canDock()) return;
     el.classList.remove('mini-hidden');
     clearInterval(dockStatsTimer); dockStatsTimer = null;
+    const tr = $('#pdTrailerHost', el); if (tr) tr.innerHTML = '';
     el.scrollTo({ top: 0, behavior: 'smooth' });
     focusPlayer();
     wakeControls();
@@ -4802,6 +5012,7 @@ const Player = (() => {
       } else {
         el.classList.remove('mini-hidden');
         clearInterval(dockStatsTimer); dockStatsTimer = null;
+        const tr = $('#pdTrailerHost', el); if (tr) tr.innerHTML = '';
         wakeControls();
       }
     }
@@ -5008,8 +5219,21 @@ const Player = (() => {
       body.innerHTML = '<div class="pd-empty">No episode list available for this title.</div>';
       return;
     }
-    const flat = o.flatEps || d.seasons.flatMap((s) => s.episodes.map((e) => ({ ...e, season: s.n })));
+    const flat = o.flatEps || d.seasons.flatMap((s) => s.episodes.map((e) => { e.season = s.n; return e; }));
     o.flatEps = flat;
+    for (const s of d.seasons) {
+      for (const e of s.episodes) {
+        if (e.season == null) e.season = s.n;
+        const fe = flat.find((x) => x.id === e.id);
+        if (fe && fe !== e) {
+          // Keep canonical season episode and flat entry in sync
+          const prog = Math.max(e.progress || 0, fe.progress || 0);
+          e.progress = prog; fe.progress = prog;
+          if ((fe.resume || 0) > (e.resume || 0)) e.resume = fe.resume;
+          else if ((e.resume || 0) > (fe.resume || 0)) fe.resume = e.resume;
+        }
+      }
+    }
     updateCurrentEpProgress();
     if (!d.seasons.some((s) => s.n === dockSeason)) dockSeason = o.season ?? d.seasons[0].n;
     const activeSeason = d.seasons.find((s) => s.n === dockSeason) || d.seasons[0];
@@ -5054,13 +5278,20 @@ const Player = (() => {
     </div>
     <div id="pdEpGrid" class="pd-ep-grid ${dockEpView === 'list' ? 'as-list' : ''}"></div>`;
 
+    const refreshSeasonPill = (seasonN) => {
+      const s = d.seasons.find((x) => x.n === seasonN); if (!s) return;
+      const done = s.episodes.filter((e) => e.progress >= 0.94).length;
+      const sm = $(`[data-pds="${seasonN}"] small`, body);
+      if (sm) sm.textContent = `${done}/${s.episodes.length}`;
+    };
+
     const drawGrid = () => {
       const grid = $('#pdEpGrid', body); if (!grid) return;
       grid.classList.toggle('as-list', dockEpView === 'list');
       const s = d.seasons.find((x) => x.n === dockSeason) || d.seasons[0];
       const q = dockEpQuery.trim().toLowerCase();
       // If searching across the show, search ALL seasons so you can find "ep 103" from any season!
-      const pool = q ? flat : s.episodes.map((e) => ({ ...e, season: s.n }));
+      const pool = q ? d.seasons.flatMap((sn) => sn.episodes.map((e) => { e.season = sn.n; return e; })) : s.episodes.map((e) => { e.season = s.n; return e; });
       const list = pool.filter((e) => {
         if (d.isAnime && !dockShowSubOnly && e.dub === 'no') return false;
         if (dockEpFilter === 'unwatched' && e.progress >= 0.94 && e.id !== o.id) return false;
@@ -5109,16 +5340,22 @@ const Player = (() => {
       $$('[data-pdep]', grid).forEach((card) => {
         card.onclick = (ev) => {
           if (ev.target.closest('button')) return;
-          const ep = flat.find((x) => x.id === +card.dataset.pdep); if (!ep) return;
+          const ep = flat.find((x) => x.id === +card.dataset.pdep) || d.seasons.flatMap((sn) => sn.episodes).find((x) => x.id === +card.dataset.pdep);
+          if (!ep) return;
           if (ep.id === o.id || (ep.season === o.season && ep.n === o.epn)) return closeDock();
           updateCurrentEpProgress();
           el.scrollTop = 0;
           playEpisode(d, flat, ep, ep.progress < 0.94 ? (ep.resume || 0) : 0, { allowSubOnly: ep.dub === 'no' });
         };
+        card.onkeydown = (ev) => {
+          if (ev.target !== card) return;
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); card.click(); }
+        };
       });
       $$('[data-ep-restart]', grid).forEach((btn) => (btn.onclick = (ev) => {
         ev.stopPropagation();
-        const ep = flat.find((x) => x.id === +btn.dataset.epRestart); if (!ep) return;
+        const ep = flat.find((x) => x.id === +btn.dataset.epRestart) || d.seasons.flatMap((sn) => sn.episodes).find((x) => x.id === +btn.dataset.epRestart);
+        if (!ep) return;
         if (ep.id === o.id || (ep.season === o.season && ep.n === o.epn)) { seekTo(0, { byUser: true }); closeDock(); return; }
         updateCurrentEpProgress();
         el.scrollTop = 0;
@@ -5126,13 +5363,17 @@ const Player = (() => {
       }));
       $$('[data-ep-done]', grid).forEach((btn) => (btn.onclick = async (ev) => {
         ev.stopPropagation();
-        const ep = flat.find((x) => x.id === +btn.dataset.epDone); if (!ep) return;
+        const epId = +btn.dataset.epDone;
+        const ep = d.seasons.flatMap((sn) => sn.episodes).find((x) => x.id === epId) || flat.find((x) => x.id === epId);
+        if (!ep) return;
         const markOn = !(ep.progress >= 0.94);
         await post('/api/episodes-watched', {
           ids: [ep.id], episodes: [ep.n], season: ep.season, tmdb: d.tmdb, on: markOn,
           item: { k: 'e', sid: d.id, title: d.title, poster: d.poster, backdrop: d.backdrop },
         }).catch(() => {});
-        ep.progress = markOn ? 1 : 0; ep.resume = markOn ? (ep.duration || 0) : 0;
+        const patch = { progress: markOn ? 1 : 0, resume: markOn ? (ep.duration || 0) : 0 };
+        syncEpisodeState(d, (x) => x.id === ep.id || (x.season === ep.season && x.n === ep.n), patch);
+        refreshSeasonPill(ep.season);
         toast(markOn ? `Marked S${ep.season}:E${ep.n} watched` : `Marked S${ep.season}:E${ep.n} unwatched`);
         drawGrid();
       }));
@@ -5182,7 +5423,11 @@ const Player = (() => {
         ids: s.episodes.map((e) => e.id), episodes: s.episodes.map((e) => e.n), season: s.n, tmdb: d.tmdb, on: !allDone,
         item: { k: 'e', sid: d.id, title: d.title, poster: d.poster, backdrop: d.backdrop },
       }).catch(() => {});
-      s.episodes.forEach((e) => { e.progress = allDone ? 0 : 1; });
+      const idSet = new Set(s.episodes.map((e) => e.id));
+      const newProg = allDone ? 0 : 1;
+      syncEpisodeState(d, (x) => idSet.has(x.id) || x.season === s.n, { progress: newProg });
+      for (const e of s.episodes) e.resume = allDone ? 0 : (e.duration || 0);
+      for (const fe of flat) { if (idSet.has(fe.id) || fe.season === s.n) fe.resume = allDone ? 0 : (fe.duration || 0); }
       toast(allDone ? `${s.name} marked unwatched` : `${s.name} marked watched`);
       renderDockEpisodes(body);
     };
@@ -5305,11 +5550,20 @@ const Player = (() => {
       toast(`Auto-skip updated: ${next ? 'On' : 'Off'}`);
     }));
     $('#pdBmAdd', body).onclick = () => { addBookmark($('#pdBmLabel', body)?.value || ''); };
-    $$('[data-bm-jump]', body).forEach((card) => (card.onclick = (ev) => {
-      if (ev.target.closest('[data-bm-del]')) return;
-      seekTo(+card.dataset.bmJump, { byUser: true });
-      closeDock();
-    }));
+    if ($('#pdBmLabel', body)) $('#pdBmLabel', body).onkeydown = (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); addBookmark(ev.currentTarget.value || ''); }
+    };
+    $$('[data-bm-jump]', body).forEach((card) => {
+      card.onclick = (ev) => {
+        if (ev.target.closest('[data-bm-del]')) return;
+        seekTo(+card.dataset.bmJump, { byUser: true });
+        closeDock();
+      };
+      card.onkeydown = (ev) => {
+        if (ev.target !== card) return;
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); card.click(); }
+      };
+    });
     $$('[data-bm-del]', body).forEach((btn) => (btn.onclick = (ev) => {
       ev.stopPropagation();
       saveBookmarks(getBookmarks().filter((x) => x.id !== btn.dataset.bmDel));
@@ -5637,7 +5891,11 @@ const Player = (() => {
   function renderDockPreviewBox() {
     const host = $('#pdPreviewHost', el); if (!host) return;
     if (!dockPreview) { host.innerHTML = ''; return; }
-    if (dockPreview.loading) { host.innerHTML = '<div class="pd-preview"><div class="muted">Loading title preview…</div></div>'; return; }
+    if (dockPreview.loading) {
+      host.innerHTML = '<div class="pd-preview"><div class="muted">Loading title preview…</div></div>';
+      host.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
     const { it, d } = dockPreview;
     const isS = d.kind === 'series';
     const nu = d.nextUp;
@@ -5654,6 +5912,7 @@ const Player = (() => {
         </div>
       </div>
     </div>`;
+    host.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     $('#pdPrevClose', host).onclick = () => { dockPreview = null; host.innerHTML = ''; };
     $('#pdPrevPlay', host).onclick = () => {
       dockPreview = null; el.scrollTop = 0;
@@ -5783,6 +6042,7 @@ const Player = (() => {
       <div class="p-osd-seek left" aria-hidden="true"></div>
       <div class="p-osd-seek right" aria-hidden="true"></div>
       <div class="p-osd-vol" aria-hidden="true"></div>
+      <div class="p-br-stack" id="pBrStack"></div>
       <div class="p-msg" hidden></div>
       ${o.live ? '<div class="live-banner" id="pLiveBanner"></div><aside class="live-drawer" id="pDrawer" hidden></aside>' : ''}
       <div class="pc">
@@ -5837,6 +6097,7 @@ const Player = (() => {
     video.muted = savedMuted;
     syncVolUi();
     wire(); startOledCare(); focusPlayer();
+    if (!o.live) syncBookmarksFromServer();
     proInfo().then((p) => { if (p.available && $('#pPro')) $('#pPro').hidden = false; });
     if (o.live) {
       api('/api/dvr/status').then((ds) => {
@@ -5957,7 +6218,16 @@ const Player = (() => {
       const f = +localGet('fps.' + o.id, 0); o.fps = f || 0; await matchDisplay(f, false); if (!o || o !== opts) return;
     }
     renderSources(); setMediaSession();
-    if (isDockOpen()) renderDock();
+    if (isDockOpen()) {
+      const act = document.activeElement;
+      const typingInDock = !!(act && act.closest?.('#pDock') && (act.tagName === 'INPUT' || act.tagName === 'TEXTAREA'));
+      if (typingInDock) {
+        renderDockHeaderOnly();
+        syncChaptersBadge();
+      } else {
+        renderDock();
+      }
+    }
     load({ target: offset });
     saveTimer = setInterval(save, 10000);
     if (!o.live && !o.catchup) {
@@ -6089,7 +6359,7 @@ const Player = (() => {
     btn.id = 'pUndoSkip';
     btn.className = 'skip-undo';
     btn.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn btn-ghost btn-sm" id="pUndoBtn">Undo <kbd>U</kbd></button>`;
-    stageHost().appendChild(btn);
+    brStackHost().appendChild(btn);
     $('#pUndoBtn', btn).onclick = (e) => { e.stopPropagation(); undoLastSkip(); };
     const timer = setTimeout(clearUndoSkip, 7500);
     lastAutoSkip = { sk, from: fromPos, label, timer };
@@ -6258,7 +6528,7 @@ const Player = (() => {
     if (!pro && !casting) {
       const sk = SKIPS.find((c) => p >= c.s && p < c.e - 2);
       let btn = $('#pSkip', el);
-      if (sk && !btn) { btn = document.createElement('button'); btn.id = 'pSkip'; btn.className = 'btn btn-primary skip-btn'; stageHost().appendChild(btn); }
+      if (sk && !btn) { btn = document.createElement('button'); btn.id = 'pSkip'; btn.className = 'btn btn-primary skip-btn'; brStackHost().appendChild(btn); }
       if (btn) {
         if (!sk) btn.remove();
         else {
@@ -6325,7 +6595,7 @@ const Player = (() => {
     const n = document.createElement('div'); n.className = 'next-up';
     n.innerHTML = `${o.next.still ? `<img src="${esc(o.next.still)}" alt="">` : ''}<div><small>${ask ? 'Still watching?' : fastCredits ? `Skipping ${credNoun} · Up next` : 'Up next'}</small><b>${esc(o.next.label)}</b></div>
       <div class="nu-btns"><button class="btn btn-primary btn-sm" id="nuPlay">${I.play}<span>${ask ? 'Keep watching' : 'Play now'}</span></button>${canSkipEd ? '<button class="btn btn-ghost btn-sm" id="nuPost">Post-credits →</button>' : ''}<button class="btn btn-ghost btn-sm" id="nuStay">${credits ? `Watch ${credNoun}` : 'Dismiss'}</button></div>`;
-    stageHost().appendChild(n);
+    brStackHost().appendChild(n);
     let left = fastCredits ? 3 : 10; let t = null;
     const go = (byUser) => { clearInterval(t); if (byUser) AUTOPLAY.chain = 0; else AUTOPLAY.chain++; o.next.go(); };
     $('#nuPlay', n).onclick = () => go(true);
@@ -6511,6 +6781,7 @@ const Player = (() => {
         if (dragUp) { window.removeEventListener('pointerup', dragUp); dragUp = null; }
         if (dragCancel) { window.removeEventListener('pointercancel', dragCancel); dragCancel = null; }
       };
+      cleanupSeekDrag = cleanupDrag;
       const endDrag = (e, commit) => {
         if (!draggingSeek) return;
         draggingSeek = false;
@@ -6573,7 +6844,10 @@ const Player = (() => {
       + '<div class="muted">The first time, Windows may ask to allow tv-server on private networks: choose Allow.</div>';
     $$('[data-cast]', m).forEach((b) => (b.onclick = () => { m.remove(); startCast(b.dataset.cast, b.querySelector('span').firstChild.textContent); }));
     $('[data-chromecast]', m)?.addEventListener('click', () => { m.remove(); video.remote.prompt().catch((e) => toast(e?.message || 'Casting was cancelled')); });
-    setTimeout(() => document.addEventListener('click', function off(e) { if (!m.contains(e.target) && e.target.closest('#pCast') === null) { m.remove(); document.removeEventListener('click', off); } }), 0);
+    setTimeout(() => document.addEventListener('click', function off(e) {
+      if (!m.isConnected) return document.removeEventListener('click', off);
+      if (!m.contains(e.target) && e.target.closest('#pCast') === null) { m.remove(); document.removeEventListener('click', off); }
+    }), 0);
   }
   async function startCast(device, name) {
     const a = cur(); const params = { a: audio };
@@ -6617,7 +6891,7 @@ const Player = (() => {
         const pausedSecs = livePausedAt ? (Date.now() - livePausedAt) / 1000 : 0;
         livePausedAt = 0;
         if (pausedSecs > 2.5) {
-          const targetBack = Math.max(0, liveBehind + pausedSecs);
+          const targetBack = Math.max(0, liveBack + pausedSecs);
           liveBack = liveBufSecs > 5 ? Math.min(liveBufSecs - 1, targetBack) : targetBack;
           liveBehind = liveBack;
           updateLiveEdgeUi();
@@ -6734,6 +7008,9 @@ const Player = (() => {
     clearAiSubJob(); clearDvrTimer(); dvrRec = null; clearTimeout(castVolTimer);
     clearInterval(livePollTimer); clearInterval(vodPollTimer); vodPollTimer = null; clearTimeout(spinDelayTimer); spinDelayTimer = null; clearTimeout(liveEpgTimer); clearTimeout(liveBannerTimer);
     clearInterval(dockStatsTimer); dockStatsTimer = null;
+    clearTimeout(nudgeAudio.t); nudgeAudio.t = null;
+    if (cleanupSeekDrag) { cleanupSeekDrag(); cleanupSeekDrag = null; }
+    const tr = $('#pdTrailerHost', el); if (tr) tr.innerHTML = '';
     if (!switching) clearSleepTimer(false);
     abLoop = { a: null, b: null };
     if (casting) { casting = null; clearInterval(castPoll); post('/api/cast/control', { action: 'stop' }).catch(() => {}); }
@@ -6843,7 +7120,8 @@ const Player = (() => {
     }
 
     const dir = { arrowright: 'right', arrowleft: 'left', arrowdown: 'down', arrowup: 'up' }[k];
-    const inCtrl = inPlayer && tgt !== el && tgt !== video && !!tgt.closest('#player .pc, #player .p-msg, #player .next-up, #player .skip-btn, #player .live-drawer');
+    const inDock = !!(inPlayer && tgt && typeof tgt.closest === 'function' && tgt.closest('#player .p-dock'));
+    const inCtrl = inPlayer && tgt !== el && tgt !== video && !!tgt.closest('#player .pc, #player .p-msg, #player .next-up, #player .skip-btn, #player .skip-undo, #player .live-drawer, #player .p-dock, #player .p-menu, #player .cast-menu, #player .extsub-menu, #player .dvr-menu, #player .p-help');
     const isTvNav = !e.isTrusted || document.body.classList.contains('tv');
 
     // Dropdown <select>: Esc blurs; Up/Down/Enter navigate the dropdown; playback keys blur & execute
@@ -6853,8 +7131,8 @@ const Player = (() => {
       tgt.blur(); focusPlayer();
     }
 
-    // TV / Gamepad / Phone-Remote spatial navigation
-    if (isTvNav && dir && inCtrl) {
+    // TV / Gamepad / Phone-Remote / Keyboard spatial navigation inside controls & Theater Dock
+    if ((isTvNav || inDock) && dir && inCtrl) {
       el.dispatchEvent(new Event('mousemove'));
       if (tgt.id === 'pSeek' && (dir === 'left' || dir === 'right')) {
         e.preventDefault(); e.stopPropagation(); seekBy(dir === 'left' ? -10 : 10); return;
@@ -6864,9 +7142,18 @@ const Player = (() => {
       navMove(dir);
       return;
     }
-    if (k === 'enter' && inCtrl) {
-      if (!e.isTrusted) { e.preventDefault(); e.stopPropagation(); tgt.click(); }
-      return;
+    if ((k === 'enter' || k === ' ') && inCtrl) {
+      if (tgt.matches?.('.pd-ep, .pd-bm')) {
+        e.preventDefault(); e.stopPropagation(); tgt.click(); return;
+      }
+      if (k === 'enter') {
+        if (!e.isTrusted) { e.preventDefault(); e.stopPropagation(); tgt.click(); }
+        return;
+      }
+      if (inDock && tgt.matches?.('button, a[href], [role="button"]')) {
+        if (!e.isTrusted) { e.preventDefault(); e.stopPropagation(); tgt.click(); }
+        return;
+      }
     }
     // Live mini-guide drawer keyboard navigation
     if (inPlayer && tgt.closest('.live-drawer') && (k === 'arrowup' || k === 'arrowdown')) {
@@ -7040,32 +7327,94 @@ const Player = (() => {
     showOsd(`Audio: ${langName(a.lang) || `Track ${idx + 1}`}${a.ch > 2 ? ' · 5.1' : ''}`);
     const at = pos(); offset = at; load({ target: at, splice: mseActive && started, why: 'Switching audio…' });
   }
+  function jumpChapter(dir) {
+    if (!o || o.live) return;
+    if (pro) { mpvCtl(dir > 0 ? 'chapter_next' : 'chapter_prev'); showOsd(dir > 0 ? 'Next chapter' : 'Previous chapter'); return; }
+    const raw = Array.isArray(probe?.chapters) && probe.chapters.length
+      ? probe.chapters
+      : SKIPS.map((s) => ({ s: s.s, e: s.e, title: skipLabelFor(s) }));
+    if (!raw.length) { seekBy(dir > 0 ? 60 : -60); return; }
+    const list = [...raw].sort((a, b) => a.s - b.s);
+    const p = pos();
+    if (dir > 0) {
+      const nxt = list.find((c) => c.s > p + 1.5);
+      if (nxt) { seekTo(nxt.s, { byUser: true }); showOsd(nxt.title || `Chapter ${fmtTime(nxt.s)}`); }
+      else showOsd('Last chapter');
+    } else {
+      let idx = -1;
+      for (let i = list.length - 1; i >= 0; i--) { if (list[i].s <= p - 3) { idx = i; break; } }
+      const target = idx >= 0 ? list[idx] : list[0];
+      if (target) { seekTo(target.s, { byUser: true }); showOsd(target.title || `Chapter ${fmtTime(target.s)}`); }
+    }
+  }
+  function back() {
+    if (!o) return false;
+    if (closePopovers()) return true;
+    if (isDockOpen()) { closeDock(); return true; }
+    close();
+    return true;
+  }
   // commands from the phone remote
   function cmd(c, v) {
     if (!o || (!video && !casting && !pro)) return;
     el.dispatchEvent(new Event('mousemove'));
     if (c === 'toggle') togglePlay(true);
-    else if (c === 'seek') seekBy(+v || 0);
+    else if (c === 'pause') {
+      if (pro) mpvCtl('pause');
+      else if (casting) { if (casting.state === 'PLAYING') togglePlay(true); }
+      else if (video && !video.paused) togglePlay(true);
+    } else if (c === 'play') {
+      if (pro) mpvCtl('play');
+      else if (casting) { if (casting.state !== 'PLAYING') togglePlay(true); }
+      else if (video && video.paused) togglePlay(true);
+    } else if (c === 'seek') seekBy(+v || 0);
     else if (c === 'seekto' && !o.live) seekTo(+v || 0, { byUser: true });
     else if (c === 'next' && o.next) o.next.go();
     else if (c === 'last' && o.live) toggleLastChannel();
     else if (c === 'zap' && o.live) zap(+v || 1);
     else if (c === 'subs') cycleSubs();
-    else if (c === 'audio') switchAudio(v);
+    else if (c === 'sub_sync') {
+      if (pro) mpvCtl('sub_sync', v);
+      else if (!casting && !o.live) {
+        if (v === 'reset' || v === 0 || v === '0') { userShift = 0; localSet('subshift.' + sk(), 0); rebuildCues(); toast('Subtitle delay reset to 0.0s'); }
+        else if (v !== undefined && v !== null && !Number.isNaN(+v)) nudgeSubs(+v);
+        else { checkSync(); toast('Checking subtitle sync…'); }
+      }
+    } else if (c === 'audio') switchAudio(v);
     else if (c === 'vol') setVolume(+v, { hud: true, unmute: true, immediate: true });
     else if (c === 'mute') toggleMute(true);
     else if (c === 'night') $('#pNight', el)?.click();
     else if (c === 'pro') toPro();
-    else if (c === 'undo') { if (pro) mpvCtl('undo_skip'); else if (!casting) undoLastSkip(); }
+    else if (c === 'undo' || c === 'undo_skip') { if (pro) mpvCtl('undo_skip'); else if (!casting) undoLastSkip(); }
     else if (c === 'full') fullscreen();
     else if (c === 'close') close();
     else if (c === 'skip') { if (pro) mpvCtl('skip'); else if (!casting) { const b = $('#pSkip', el) || $('#nuPlay', el); b?.click(); } }
     else if (c === 'info') toggleStats();
     else if (c === 'source') { const sel = $('#pSrc', el); if (sel && !sel.hidden) { sel.value = v; sel.onchange(); } }
+    else if (c === 'sleep') setSleepTimer(v ?? 'off');
+    else if (c === 'dock') {
+      if (v === false || v === 'close' || v === 'off') closeDock();
+      else if (typeof v === 'string' && ['episodes', 'chapters', 'stream', 'info', 'more'].includes(v)) openDock(v);
+      else toggleDock();
+    } else if (c === 'chapter_prev') jumpChapter(-1);
+    else if (c === 'chapter_next') jumpChapter(1);
+    else if (c === 'lock4k' && !o.live && !o.catchup) {
+      o.lock4kOverride = (typeof v === 'boolean') ? v : !is4kLocked();
+      showOsd(is4kLocked() ? '4K Lock: On' : '4K Lock: Off');
+      if (isDockOpen()) renderDock();
+    } else if (c === 'dvr_toggle' && o.live) {
+      if (dvrRec) stopDvr(); else startDvr(+(v || 0));
+    } else if (c === 'bookmark_add' && !o.live) {
+      addBookmark(typeof v === 'string' ? v : (v?.label || ''));
+    }
   }
   function snapshot() {
     if (!o) return null;
     const audios = (probe?.audio || []).map((a, i) => ({ i, label: `${langName(a.lang) || `Track ${i + 1}`}${a.title ? ` · ${a.title}` : ''}${a.ch > 2 ? ' · 5.1' : ''}` }));
+    const chapters = Array.isArray(probe?.chapters) ? probe.chapters.map((c) => ({ s: c.s, e: c.e, title: c.title })) : [];
+    const sleepRemaining = sleepMode === 'ep'
+      ? 'ep'
+      : (sleepMode === 'time' && sleepEndAt > 0 ? Math.max(0, Math.ceil((sleepEndAt - Date.now()) / 1000)) : 0);
     return {
       title: o.title, sub: o.sub || '', live: !!o.live, pos: pos(), dur: duration,
       paused: casting ? casting.state !== 'PLAYING' : !!video?.paused,
@@ -7080,10 +7429,11 @@ const Player = (() => {
       audios, audio,
       sources: [{ id: o.id, label: o.label || (o.live ? 'Main feed' : 'Original') }, ...(o.alternates || []).map((v) => ({ id: v.id, label: v.label || v.channel }))],
       src: cur().id, img: o.item?.backdrop || o.item?.poster || '',
+      chapters, sleepRemaining, lock4k: is4kLocked(), dvrRecording: !!dvrRec, dockOpen: isDockOpen(),
     };
   }
 
-  return { open, close, cmd, snapshot, cycleSubs, _dbg: () => ({ ai, mse: mseActive, liveBufSecs, liveBehind, attempts: attempts.map((a) => a.id + (a.tx ? 'tx' : '') + (a.alt ? 'alt' : '')), src: video?.src }) };
+  return { open, close, back, cmd, snapshot, cycleSubs, _dbg: () => ({ ai, mse: mseActive, liveBufSecs, liveBehind, attempts: attempts.map((a) => a.id + (a.tx ? 'tx' : '') + (a.alt ? 'alt' : '')), src: video?.src }) };
 })();
 
 // OLED care: a black screen with a dim drifting clock after a while with nothing moving.
@@ -7170,7 +7520,7 @@ async function openSettings() {
     <p><b>Letterboxd</b>: on <a href="https://letterboxd.com/settings/data/" target="_blank" rel="noopener">letterboxd.com/settings/data</a> choose <i>Export your data</i>, then pick the .zip here. Watched films, ratings (3½★+ = like, 2★ or less = dislike) and your watchlist come across.</p>
     <div class="btns"><label class="btn btn-ghost btn-sm" style="cursor:pointer">Choose Letterboxd export<input type="file" id="lbFile" accept=".zip,.csv" multiple hidden></label><span class="muted" id="lbStatus"></span></div>
     <div id="traktBox"><p>…</p></div>
-    <h4>Keyboard &amp; mouse</h4><p>In the player (works regardless of focus): Space / K play or pause · ← → or J / L skip 10s (Shift: 30s) · Scroll wheel or ↑ ↓ volume (±5%) · M mute · F or double-click fullscreen · Shift+P Picture-in-Picture · 0–9 jump 0%–90% · &lt; &gt; speed · , . frame step · Z picture fit/crop · C subtitles · A audio track · V Clear Voice · R replay 8s with subtitles · S skip intro · N / B next / prev episode · G / H subtitle delay · [ ] audio delay · I stats · P pro player (mpv) · ? shortcuts sheet · Live TV: G mini-guide, L last channel, PgUp/PgDn or Shift+↑/↓ zap, End live edge · Browse: Arrows navigate, / search, Esc back</p>
+    <h4>Keyboard &amp; mouse</h4><p>In the player (works regardless of focus): Space / K play or pause · ← → or J / L skip 10s (Shift: 30s) · E or Scroll down for Episodes &amp; Theater Dock · Scroll wheel or ↑ ↓ volume (±5%) · M mute · F or double-click fullscreen · Shift+P Picture-in-Picture · 0–9 jump 0%–90% · &lt; &gt; speed · , . frame step · Z picture fit/crop · C subtitles · A audio track · V Clear Voice · R replay 8s with subtitles · S skip intro · U undo auto-skip · N / B next / prev episode · G / H subtitle delay · [ ] audio delay · I stats · P pro player (mpv) · ? shortcuts sheet · Live TV: G mini-guide, L last channel, PgUp/PgDn or Shift+↑/↓ zap, End live edge · Browse: Ctrl+K command palette, Arrows navigate, / search, Esc back</p>
   </div>`);
   $('#saveKey').onclick = async () => {
     const v = $('#tmdbKey').value.trim(); if (!v) return;
@@ -7227,10 +7577,13 @@ async function openSettings() {
 // ---------------------------------------------------------------- TV guide (time grid + catch-up)
 const guideState = { group: null, from: null };
 const GUIDE_PX_PER_MIN = 6; // 30 min = 180 px
+let guideReqGen = 0;
 async function pageGuide() {
   const my = routeGen;
+  const myGuide = ++guideReqGen;
+  const sig = routeAbort?.signal;
   const { groups, favs } = await apiCached('/api/live/groups', 120000);
-  if (my !== routeGen) return;
+  if (my !== routeGen || myGuide !== guideReqGen) return;
   // default: favourites, else the group with the most guide listings in your region (AU first)
   const bestIn = (cc) => groups.filter((g) => g.country === cc && g.epg > 0).sort((a, b) => b.epg - a.epg)[0]?.id;
   if (!guideState.group) guideState.group = favs.length ? 'favs' : bestIn('AU') || bestIn('UK') || bestIn('US') || groups[0]?.id;
@@ -7253,7 +7606,8 @@ async function pageGuide() {
   $('#gNext').onclick = () => { guideState.from += 3 * 3600e3; pageGuide(); };
   $('#gNow').onclick = () => { guideState.from = null; pageGuide(); };
   $('#gRange').textContent = `${dayLabel(from)} ${fmtClock(from)} – ${fmtClock(to)}`;
-  const d = await api(`/api/guide?cat=${encodeURIComponent(guideState.group)}&from=${from}&hours=${hours}`);
+  const d = await api(`/api/guide?cat=${encodeURIComponent(guideState.group)}&from=${from}&hours=${hours}`, { signal: sig }).catch((e) => { if (isAbort(e)) return null; throw e; });
+  if (!d || my !== routeGen || myGuide !== guideReqGen) return;
   const W = hours * 60 * GUIDE_PX_PER_MIN; const x = (t) => ((Math.max(from, Math.min(to, t)) - from) / 60e3) * GUIDE_PX_PER_MIN;
   let ruler = ''; for (let t = from; t < to; t += half) ruler += `<span style="left:${x(t)}px">${fmtClock(t)}</span>`;
   // channels with listings first; the rest behind a toggle
@@ -7280,15 +7634,28 @@ async function pageGuide() {
   const sc = $('.g-scroll'); if (sc && nowX > 200) sc.scrollLeft = nowX - 200;
   const feedsOf = (r) => r.feeds.map((f) => ({ id: f.id, channel: `${r.title} · ${f.label}`, label: f.label }));
   const live = (r, feedId) => playLive({ id: feedId || r.id, title: r.title, logo: r.logo, epg: r.epg, feeds: r.feeds.length > 1 ? feedsOf(r) : null });
-  $$('[data-gch]').forEach((b) => (b.onclick = () => live(d.rows[+b.dataset.gch])));
-  $$('[data-gp]').forEach((b) => (b.onclick = () => {
-    const r = d.rows[+b.dataset.gr]; const p = r.progs[+b.dataset.gp];
-    openProgSheet(r, p, (fid) => live(r, fid), () => {
-      b.classList.toggle('reminded', !!p.reminded);
-      const bEl = $('b', b);
-      if (bEl) bEl.textContent = `${p.reminded ? '🔔 ' : ''}${r.archive && p.s < Date.now() && p.e <= Date.now() ? '⟲ ' : ''}${p.title}`;
-    });
-  }));
+  const guideEl = $('#guide');
+  if (guideEl) {
+    guideEl.onclick = (ev) => {
+      const gch = ev.target.closest('[data-gch]');
+      if (gch) {
+        const r = d.rows[+gch.dataset.gch];
+        if (r) live(r);
+        return;
+      }
+      const gp = ev.target.closest('[data-gp]');
+      if (gp) {
+        const r = d.rows[+gp.dataset.gr];
+        const p = r?.progs?.[+gp.dataset.gp];
+        if (!r || !p) return;
+        openProgSheet(r, p, (fid) => live(r, fid), () => {
+          gp.classList.toggle('reminded', !!p.reminded);
+          const bEl = $('b', gp);
+          if (bEl) bEl.textContent = `${p.reminded ? '🔔 ' : ''}${r.archive && p.s < Date.now() && p.e <= Date.now() ? '⟲ ' : ''}${p.title}`;
+        });
+      }
+    };
+  }
 }
 function openProgSheet(r, p, goLive, onRemindChange) {
   const now = Date.now();
@@ -7350,7 +7717,10 @@ function playCatchup(r, p, resumeSec) {
 
 // ---------------------------------------------------------------- Tonight
 async function pageTonight() {
-  const [t, sp] = await Promise.all([api('/api/tonight'), api('/api/sports').catch(() => ({ fixtures: [], events: [], teams: [] }))]);
+  const my = routeGen;
+  const sig = routeAbort?.signal;
+  const [t, sp] = await Promise.all([api('/api/tonight', { signal: sig }), api('/api/sports', { signal: sig }).catch(() => ({ fixtures: [], events: [], teams: [] }))]);
+  if (my !== routeGen) return;
   const now = t.now; const until = t.until;
   const games = sp.fixtures.filter((f) => !f.completed && f.start < until && f.start > now - 4 * 3600e3).sort((a, b) => (b.fav - a.fav) || a.start - b.start);
   const liveEv = sp.events.filter((e) => e.status === 'live' && e.en);
@@ -7384,8 +7754,9 @@ function navMove(dir) {
   const cur = els.includes(document.activeElement) ? document.activeElement : null;
   const vw = innerWidth; const vh = innerHeight;
   if (!cur) {
+    const dockOpen = playerOpen && root.classList.contains('dock-open');
     const first = playerOpen
-      ? ($('#pPlay', root) || els[0])
+      ? (dockOpen ? ($('.p-dock .pd-tab.on, .p-dock button, .p-dock [tabindex="0"]', root) || els[0]) : ($('#pPlay', root) || els[0]))
       : (els.find((e) => { const r = e.getBoundingClientRect(); return r.top >= 60 && r.top < vh && r.left >= 0 && r.left < vw && e.matches('.card,.wide,button'); }) || els[0]);
     first?.focus(); return;
   }
@@ -7404,7 +7775,7 @@ function navMove(dir) {
   if (best) { best.focus({ preventScroll: true }); best.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' }); if (best.getBoundingClientRect().top < 70) scrollBy({ top: -90, behavior: 'smooth' }); }
 }
 function navBack() {
-  if (!$('#player').hidden) return Player.close();
+  if (!$('#player').hidden) return Player.back();
   if (!modal.hidden) return closeModal();
   if (location.hash && !/^#\/(home)?$/.test(location.hash)) history.back();
 }
@@ -7437,6 +7808,7 @@ function setTvMode(on, quiet) {
   pushRemoteState();
 }
 if (localGet('tvmode', '0') === '1') setTvMode(true, true);
+document.body.classList.toggle('oled', localGet('oled', '1') === '1');
 { let ct; document.addEventListener('mousemove', () => { document.body.classList.remove('nocursor'); clearTimeout(ct); ct = setTimeout(() => document.body.classList.contains('tv') && document.body.classList.add('nocursor'), 3000); }); }
 
 // Gamepad: d-pad / left stick = arrows, A = select, B = back, Start = play/pause, X = subtitles, Y = search.
@@ -7480,6 +7852,7 @@ window.__player = Player;
       v: Math.round((snap.vol ?? 1) * 100), m: snap.muted, su: snap.subs, hs: snap.hasSubs,
       a: snap.audio, src: snap.src, c: snap.casting, pr: snap.pro, n: snap.night,
       sk: snap.skip, us: snap.undoSkip, nx: snap.next,
+      sl: snap.sleepRemaining, l4k: snap.lock4k, dvr: snap.dvrRecording, dk: snap.dockOpen, ch: snap.chapters?.length || 0,
     } : { p: payload.page, tv: payload.tv, idle: 1 });
     const now = Date.now();
     if (!force && sig === lastSig && (!snap || now - lastPushAt < 2500)) return;
@@ -7643,15 +8016,71 @@ async function renderRemote() {
   const box = $('#remoteBox'); if (!box) return;
   const r = await api('/api/remote').catch(() => null); if (!r || !box.isConnected) return;
   REMOTE_ON = r.enabled;
+  const devs = Array.isArray(r.devices) ? r.devices : [];
+  const fmtSeen = (ts) => {
+    if (!ts) return '';
+    const d = new Date(ts > 1e12 ? ts : ts * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    const diff = Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000));
+    if (diff < 2) return 'active now';
+    if (diff < 60) return `${diff}m ago`;
+    if (diff < 1440) return `${Math.floor(diff / 60)}h ago`;
+    return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+  };
+  const devsHtml = devs.length ? `<div class="remote-devs">${devs.map((dev) => {
+    const seen = fmtSeen(dev.lastSeen || dev.pairedAt);
+    return `<div class="remote-dev" data-rdev="${esc(dev.id)}">
+      <div class="rd-info"><b class="rd-lbl">${esc(dev.label || 'Phone')}</b>${seen ? `<small class="muted">${esc(seen)}</small>` : ''}</div>
+      <div class="rd-acts">
+        <button type="button" class="btn btn-ghost btn-sm" data-rdev-ren="${esc(dev.id)}">Rename</button>
+        <button type="button" class="btn btn-ghost btn-sm rd-rev" data-rdev-rev="${esc(dev.id)}">Revoke</button>
+      </div>
+    </div>`;
+  }).join('')}</div>` : '';
   box.innerHTML = r.enabled ? `<div class="remote-pair">${r.qr ? `<div class="qr">${r.qr}</div>` : ''}<div>
       <p>On your phone (same Wi-Fi), open<br><b class="mono">${esc(r.url || 'this PC’s address, port 7880')}</b><br>or scan the code, then enter</p>
       <div class="pair-code">${esc((r.code || '').replace(/(\d{3})(\d{3})/, '$1 $2'))}</div>
       <p class="muted">${r.paired ? `${r.paired} phone${r.paired === 1 ? '' : 's'} paired. ` : ''}If Windows asks whether to allow “tv-server” on private networks, choose Allow.</p>
-      <div class="btns"><button class="btn btn-ghost btn-sm" id="remoteOff">Turn off</button>${r.paired ? '<button class="btn btn-ghost btn-sm" id="remoteForget">Unpair phones</button>' : ''}</div></div></div>`
+      <div class="btns"><button class="btn btn-ghost btn-sm" id="remoteOff">Turn off</button>${r.paired ? '<button class="btn btn-ghost btn-sm" id="remoteForget">Unpair all</button>' : ''}</div></div></div>${devsHtml}`
     : `<p>Control playback, browse and search from your phone over your home Wi-Fi. Off until you switch it on, and phones need a one-time pairing code.</p><div class="btns"><button class="btn btn-accent btn-sm" id="remoteOn">Turn on phone remote</button></div>`;
   $('#remoteOn', box)?.addEventListener('click', async () => { await post('/api/remote', { enabled: true }); renderRemote(); });
   $('#remoteOff', box)?.addEventListener('click', async () => { await post('/api/remote', { enabled: false }); renderRemote(); });
   $('#remoteForget', box)?.addEventListener('click', async () => { await post('/api/remote', { forget: true }); toast('Phones unpaired'); renderRemote(); });
+  $$('[data-rdev-rev]', box).forEach((btn) => (btn.onclick = async () => {
+    const id = btn.dataset.rdevRev;
+    btn.disabled = true;
+    try {
+      const res = await fetch(`/api/remote/device/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!res.ok) await post('/api/remote', { revoke: id });
+      toast('Device revoked');
+      renderRemote();
+    } catch (e) {
+      btn.disabled = false;
+      toast(e.message || 'Could not revoke device');
+    }
+  }));
+  $$('[data-rdev-ren]', box).forEach((btn) => (btn.onclick = () => {
+    const id = btn.dataset.rdevRen;
+    const row = btn.closest('[data-rdev]');
+    if (!row || $('.rd-edit', row)) return;
+    const dev = devs.find((x) => x.id === id);
+    const info = $('.rd-info', row);
+    const acts = $('.rd-acts', row);
+    info.innerHTML = `<input type="text" class="rd-edit" value="${esc(dev?.label || '')}" maxlength="40" placeholder="Device name">`;
+    acts.innerHTML = '<button type="button" class="btn btn-accent btn-sm rd-save">Save</button><button type="button" class="btn btn-ghost btn-sm rd-cancel">Cancel</button>';
+    const inp = $('.rd-edit', row);
+    const save = async () => {
+      const label = inp.value.trim();
+      if (!label) return renderRemote();
+      await post('/api/remote', { rename: { id, label } }).catch((e) => toast(e.message));
+      toast(`Renamed to ${label}`);
+      renderRemote();
+    };
+    $('.rd-save', row).onclick = save;
+    $('.rd-cancel', row).onclick = () => renderRemote();
+    inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } else if (e.key === 'Escape') { e.preventDefault(); renderRemote(); } };
+    inp.focus(); inp.select();
+  }));
 }
 
 route();

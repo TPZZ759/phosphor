@@ -7,6 +7,7 @@
 use alass_core::{align, align_nosplit, standard_scoring, NoProgressHandler, TimeDelta, TimePoint, TimeSpan};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -52,16 +53,13 @@ fn finalize_vad_spans(raw: &[(i64, i64)], cur: Option<i64>, total_samples: usize
     merged
 }
 
-fn run_vad_slice(
+fn run_vad_with(
+    vad: &mut webrtc_vad::Vad,
     pcm: &[i16],
     sample_offset: usize,
     raw_spans: &mut Vec<(i64, i64)>,
     cur: &mut Option<i64>,
 ) {
-    let mut vad = webrtc_vad::Vad::new_with_rate_and_mode(
-        webrtc_vad::SampleRate::Rate8kHz,
-        webrtc_vad::VadMode::Aggressive,
-    );
     for (i, f) in pcm.chunks_exact(FRAME).enumerate() {
         let t = ((sample_offset + i * FRAME) * 1000 / RATE) as i64;
         let voiced = vad.is_voice_segment(f).unwrap_or(false);
@@ -76,20 +74,104 @@ fn run_vad_slice(
     }
 }
 
+#[allow(dead_code)]
 pub fn speech_spans(pcm: &[i16]) -> Vec<(i64, i64)> {
+    let mut vad = webrtc_vad::Vad::new_with_rate_and_mode(
+        webrtc_vad::SampleRate::Rate8kHz,
+        webrtc_vad::VadMode::Aggressive,
+    );
     let mut raw: Vec<(i64, i64)> = vec![];
     let mut cur: Option<i64> = None;
-    run_vad_slice(pcm, 0, &mut raw, &mut cur);
+    run_vad_with(&mut vad, pcm, 0, &mut raw, &mut cur);
     finalize_vad_spans(&raw, cur, pcm.len())
 }
 
-/// Incremental cached VAD per `(pcm_path, pcm_len)` so 5-minute re-checks only run WebRTC VAD on
-/// newly appended audio bytes.
-fn speech_spans_cached(pcm_path: &Path, bytes: &[u8]) -> (Vec<(i64, i64)>, i64) {
-    let total_samples = bytes.len() / 2;
+fn is_oneshot_pcm(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map_or(false, |n| n.starts_with(".mpvsync_"))
+}
+
+fn run_vad_from_file(
+    f: &mut std::fs::File,
+    start_sample: usize,
+    aligned_samples: usize,
+    raw_spans: &mut Vec<(i64, i64)>,
+    cur: &mut Option<i64>,
+) -> std::io::Result<()> {
+    if aligned_samples <= start_sample {
+        return Ok(());
+    }
+    f.seek(SeekFrom::Start((start_sample * 2) as u64))?;
+    // Process in ~480 KB frame-aligned chunks so even a huge delta never spikes RAM
+    const CHUNK_FRAMES: usize = 1000;
+    const CHUNK_BYTES: usize = CHUNK_FRAMES * FRAME * 2;
+    let mut byte_buf = vec![0u8; CHUNK_BYTES];
+    let mut pcm_buf: Vec<i16> = Vec::with_capacity(CHUNK_FRAMES * FRAME);
+    let mut cur_sample = start_sample;
+    let mut vad = webrtc_vad::Vad::new_with_rate_and_mode(
+        webrtc_vad::SampleRate::Rate8kHz,
+        webrtc_vad::VadMode::Aggressive,
+    );
+
+    while cur_sample < aligned_samples {
+        let want_samples = (aligned_samples - cur_sample).min(CHUNK_FRAMES * FRAME);
+        let want_bytes = want_samples * 2;
+        let mut got = 0usize;
+        while got < want_bytes {
+            let n = f.read(&mut byte_buf[got..want_bytes])?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        let got_samples = (got / 2 / FRAME) * FRAME;
+        if got_samples == 0 {
+            break;
+        }
+        pcm_buf.clear();
+        pcm_buf.extend(
+            byte_buf[..got_samples * 2]
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+        );
+        run_vad_with(&mut vad, &pcm_buf, cur_sample, raw_spans, cur);
+        cur_sample += got_samples;
+        if got < want_bytes {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Seek-based incremental cached VAD: opens `audio.pcm` and reads ONLY the 4 KB prefix hash
+/// plus newly appended trailing PCM bytes (avoiding 115 MB full-file reads every 5 minutes).
+/// One-shot `.mpvsync_*` temp files bypass `VAD_CACHE` so they never evict live session entries.
+fn speech_spans_from_file(pcm_path: &Path) -> Option<(Vec<(i64, i64)>, i64)> {
+    let mut f = std::fs::File::open(pcm_path).ok()?;
+    let file_len = f.metadata().ok()?.len() as usize;
+    let total_samples = file_len / 2;
     let aligned_samples = (total_samples / FRAME) * FRAME;
     let dur = (total_samples * 1000 / RATE) as i64;
-    let prefix_hash = fnv1a_64(&bytes[..bytes.len().min(4096)]);
+
+    if is_oneshot_pcm(pcm_path) {
+        let mut raw_spans: Vec<(i64, i64)> = vec![];
+        let mut cur_start: Option<i64> = None;
+        run_vad_from_file(&mut f, 0, aligned_samples, &mut raw_spans, &mut cur_start).ok()?;
+        return Some((finalize_vad_spans(&raw_spans, cur_start, total_samples), dur));
+    }
+
+    let prefix_want = file_len.min(4096);
+    let mut prefix = vec![0u8; prefix_want];
+    let mut prefix_got = 0usize;
+    while prefix_got < prefix_want {
+        match f.read(&mut prefix[prefix_got..prefix_want]) {
+            Ok(0) => break,
+            Ok(n) => prefix_got += n,
+            Err(_) => return None,
+        }
+    }
+    let prefix_hash = fnv1a_64(&prefix[..prefix_got]);
     let key = pcm_path.to_path_buf();
     let cache = VAD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
@@ -107,12 +189,14 @@ fn speech_spans_cached(pcm_path: &Path, bytes: &[u8]) -> (Vec<(i64, i64)>, i64) 
     };
 
     if aligned_samples > start_sample {
-        let new_bytes = &bytes[start_sample * 2..aligned_samples * 2];
-        let pcm_delta: Vec<i16> = new_bytes
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        run_vad_slice(&pcm_delta, start_sample, &mut raw_spans, &mut cur_start);
+        run_vad_from_file(
+            &mut f,
+            start_sample,
+            aligned_samples,
+            &mut raw_spans,
+            &mut cur_start,
+        )
+        .ok()?;
         let mut g = cache.lock().unwrap();
         if g.len() >= 8 && !g.contains_key(&key) {
             g.clear();
@@ -128,7 +212,18 @@ fn speech_spans_cached(pcm_path: &Path, bytes: &[u8]) -> (Vec<(i64, i64)>, i64) 
         );
     }
 
-    (finalize_vad_spans(&raw_spans, cur_start, total_samples), dur)
+    Some((finalize_vad_spans(&raw_spans, cur_start, total_samples), dur))
+}
+
+/// Canonical parsed WebVTT cue shared between `subsync` and `extsubs::sync_for_mpv` so cue
+/// indices (`deltas[idx]`) are guaranteed to match 1:1.
+#[derive(Clone, Debug)]
+pub struct VttCue {
+    pub start: i64,
+    pub end: i64,
+    pub settings: String,
+    pub body: Vec<String>,
+    pub is_sdh: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -187,41 +282,127 @@ pub fn parse_vtt(text: &str) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// Parse VTT cues matching `app.js` cue indexing (`0..orig_len`) while tagging SDH non-speech cues.
-fn parse_vtt_cues(text: &str) -> Vec<ParsedCue> {
-    let clean = text.replace('\r', "");
-    let mut out = vec![];
-    for block in clean.split("\n\n") {
-        let lines: Vec<&str> = block.split('\n').collect();
-        let Some(ti) = lines.iter().position(|l| l.contains("-->")) else {
-            continue;
-        };
-        let Some((a_s, b_s)) = lines[ti].split_once("-->") else {
-            continue;
-        };
-        let (Some(a), Some(b)) = (parse_ts_ms(a_s), parse_ts_ms(b_s)) else {
-            continue;
-        };
-        if b <= a {
+fn parse_vtt_timing_line(line: &str) -> Option<(i64, i64, String)> {
+    let (left, right) = line.split_once("-->")?;
+    let a = parse_ts_ms(left.trim().split_whitespace().last()?)?;
+    let mut r_iter = right.trim().splitn(2, |c: char| c.is_whitespace());
+    let b = parse_ts_ms(r_iter.next()?)?;
+    if b <= a {
+        return None;
+    }
+    let settings = r_iter.next().unwrap_or("").trim().to_string();
+    Some((a, b, settings))
+}
+
+fn is_vtt_block_start(lines: &[&str], idx: usize) -> bool {
+    if idx >= lines.len() {
+        return true;
+    }
+    let t = lines[idx].trim();
+    if t.starts_with("WEBVTT") || t.starts_with("NOTE") || t == "STYLE" || t == "REGION" {
+        return true;
+    }
+    if parse_vtt_timing_line(t).is_some() {
+        return true;
+    }
+    if idx + 1 < lines.len() && parse_vtt_timing_line(lines[idx + 1].trim()).is_some() {
+        return true;
+    }
+    false
+}
+
+/// Unified canonical WebVTT parser used by both `subsync` and `extsubs::sync_for_mpv`.
+/// Preserves cue settings and body lines, handles multi-paragraph cues & NOTE/STYLE/REGION blocks,
+/// and drops empty/tag-only cues identically to `app.js`.
+pub fn parse_vtt_blocks(text: &str) -> Vec<VttCue> {
+    let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text).replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = clean.lines().collect();
+    let mut out: Vec<VttCue> = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("WEBVTT") || trimmed.starts_with("NOTE") || trimmed == "STYLE" || trimmed == "REGION" {
+            i += 1;
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                if parse_vtt_timing_line(lines[i].trim()).is_some() {
+                    break;
+                }
+                i += 1;
+            }
             continue;
         }
-        let raw_txt = lines[ti + 1..].join("\n");
-        let no_tags = crate::re!(r"\{[^}]*\}")
-            .replace_all(&crate::re!(r"<[^>]+>").replace_all(&raw_txt, ""), "")
-            .trim()
-            .to_string();
-        if no_tags.is_empty() {
-            continue;
+        if let Some((a, b, settings)) = parse_vtt_timing_line(trimmed) {
+            i += 1;
+            let mut body: Vec<String> = vec![];
+            while i < lines.len() {
+                let l = lines[i];
+                if parse_vtt_timing_line(l.trim()).is_some() {
+                    if let Some(last) = body.last() {
+                        let lt = last.trim();
+                        if !lt.is_empty() && lt.chars().all(|c| c.is_ascii_digit()) {
+                            body.pop();
+                        }
+                    }
+                    break;
+                }
+                if l.trim().is_empty() {
+                    let mut j = i + 1;
+                    while j < lines.len() && lines[j].trim().is_empty() {
+                        j += 1;
+                    }
+                    i = j;
+                    if is_vtt_block_start(&lines, i) {
+                        break;
+                    }
+                    continue;
+                }
+                let line_clean = l.trim_end().to_string();
+                if !line_clean.trim().is_empty() {
+                    body.push(line_clean);
+                }
+                i += 1;
+            }
+            while body.last().map_or(false, |l| l.trim().is_empty()) {
+                body.pop();
+            }
+            if body.is_empty() {
+                continue;
+            }
+            let raw_txt = body.join("\n");
+            let no_tags = crate::re!(r"\{[^}]*\}")
+                .replace_all(&crate::re!(r"<[^>]+>").replace_all(&raw_txt, ""), "")
+                .trim()
+                .to_string();
+            if no_tags.is_empty() {
+                continue;
+            }
+            out.push(VttCue {
+                start: a,
+                end: b,
+                settings,
+                body,
+                is_sdh: is_sdh_nonspeech(&no_tags),
+            });
+        } else {
+            i += 1;
         }
-        let orig_idx = out.len();
-        out.push(ParsedCue {
-            orig_idx,
-            start: a,
-            end: b,
-            is_sdh: is_sdh_nonspeech(&no_tags),
-        });
     }
     out
+}
+
+/// Parse VTT cues matching `app.js` and `extsubs::sync_for_mpv` cue indexing (`0..orig_len`)
+/// while tagging SDH non-speech cues.
+fn parse_vtt_cues(text: &str) -> Vec<ParsedCue> {
+    parse_vtt_blocks(text)
+        .into_iter()
+        .enumerate()
+        .map(|(orig_idx, c)| ParsedCue {
+            orig_idx,
+            start: c.start,
+            end: c.end,
+            is_sdh: c.is_sdh,
+        })
+        .collect()
 }
 
 /// Fraction of subtitle time inside `[0, dur]` that overlaps detected speech.
@@ -580,10 +761,9 @@ pub fn sync(pcm_path: &Path, vtt_path: &Path) -> Value {
 
 /// `base_ms`: session start in film time (subtitles carry film time; the audio tap starts at the session start).
 pub fn sync_at(pcm_path: &Path, vtt_path: &Path, base_ms: i64) -> Value {
-    let Ok(bytes) = std::fs::read(pcm_path) else {
+    let Some((speech, dur)) = speech_spans_from_file(pcm_path) else {
         return json!({ "ready": false, "reason": "no audio yet" });
     };
-    let (speech, dur) = speech_spans_cached(pcm_path, &bytes);
     let vtt_text = std::fs::read_to_string(vtt_path).unwrap_or_default();
     let parsed = parse_vtt_cues(&vtt_text);
     sync_from_spans(&speech, dur, &parsed, base_ms)
@@ -720,5 +900,59 @@ mod tests {
             (d_mid + shift_ms).abs() <= 250,
             "expected ~-{shift_ms}ms shift, got {d_mid}"
         );
+    }
+
+    #[test]
+    fn incremental_seek_vad_caches_audio_pcm_and_bypasses_oneshot_mpvsync() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "tv_subsync_seek_test_{}_{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Build 1.5s of silence + 1.5s of silence appended later
+        let pcm_path = dir.join("audio.pcm");
+        let chunk = vec![0u8; RATE * 2]; // 1.0s at 8kHz s16le
+        std::fs::write(&pcm_path, &chunk).unwrap();
+        let (_, dur1) = speech_spans_from_file(&pcm_path).unwrap();
+        assert_eq!(dur1, 1000);
+
+        // Append another 1.0s -> seek reads only delta and updates cache pcm_len
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&pcm_path).unwrap();
+            f.write_all(&chunk).unwrap();
+        }
+        let (_, dur2) = speech_spans_from_file(&pcm_path).unwrap();
+        assert_eq!(dur2, 2000);
+        {
+            let cache = VAD_CACHE.get().unwrap().lock().unwrap();
+            assert!(cache.contains_key(&pcm_path));
+            assert!(cache[&pcm_path].pcm_len >= RATE * 2 - FRAME);
+        }
+
+        // One-shot .mpvsync_* temp file must NOT be inserted into VAD_CACHE
+        let oneshot = dir.join(".mpvsync_m_1_99.pcm");
+        std::fs::write(&oneshot, &chunk).unwrap();
+        let (_, dur_os) = speech_spans_from_file(&oneshot).unwrap();
+        assert_eq!(dur_os, 1000);
+        {
+            let cache = VAD_CACHE.get().unwrap().lock().unwrap();
+            assert!(!cache.contains_key(&oneshot), "oneshot .mpvsync_* must bypass VAD_CACHE");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_vtt_blocks_handles_settings_notes_and_multiparagraph_cues() {
+        let vtt = "\u{FEFF}WEBVTT\n\nNOTE comment block\nignored\n\n00:00:01.000 --> 00:00:04.000 align:start\nFirst paragraph\n\nSecond paragraph\n\n00:00:05.000 --> 00:00:07.000\n[MUSIC]\n\n00:00:08.000 --> 00:00:09.000\n<i></i>\n";
+        let blocks = parse_vtt_blocks(vtt);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].settings, "align:start");
+        assert_eq!(blocks[0].body, vec!["First paragraph", "Second paragraph"]);
+        assert!(!blocks[0].is_sdh);
+        assert!(blocks[1].is_sdh);
     }
 }

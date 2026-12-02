@@ -130,8 +130,41 @@ pub fn compact(mt: &str, d: &Value) -> Meta {
     }
 }
 
+fn read_meta_file(path: &std::path::Path) -> Result<HashMap<String, Meta>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
+    serde_json::from_slice::<HashMap<String, Meta>>(&bytes).map_err(|e| format!("JSON parse error: {e}"))
+}
+
 pub fn load(path: &std::path::Path) -> HashMap<String, Meta> {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let primary_exists = path.exists();
+    if primary_exists {
+        match read_meta_file(path) {
+            Ok(db) => return db,
+            Err(err) => {
+                eprintln!(
+                    "[meta] ERROR: failed to load {} ({err}) — attempting automatic .bak recovery!",
+                    path.display()
+                );
+            }
+        }
+    }
+    let bak = crate::store::bak_path(path);
+    if bak.exists() {
+        match read_meta_file(&bak) {
+            Ok(db) => {
+                eprintln!(
+                    "[meta] RECOVERED meta.json from backup {} ({} entries)",
+                    bak.display(),
+                    db.len()
+                );
+                return db;
+            }
+            Err(err) => {
+                eprintln!("[meta] ERROR: backup {} also failed to parse: {err}", bak.display());
+            }
+        }
+    }
+    HashMap::new()
 }
 
 async fn save_meta_async(app: &Arc<App>) {
@@ -256,5 +289,34 @@ mod tests {
         assert!(legacy.dd.is_empty());
         assert!(legacy.dir.is_empty());
         assert!(legacy.cast.is_empty());
+    }
+
+    #[test]
+    fn load_recovers_from_bak_when_primary_corrupt_or_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_meta_bak_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("meta.json");
+        let bak = crate::store::bak_path(&path);
+
+        let mut sample = HashMap::new();
+        sample.insert("movie:603".to_string(), Meta { t: 1000, rt: 136, va: 8.7, ..Default::default() });
+        let bytes = serde_json::to_vec(&sample).unwrap();
+
+        // Corrupt primary -> recovers from .bak
+        std::fs::write(&path, b"{truncated").unwrap();
+        std::fs::write(&bak, &bytes).unwrap();
+        let recovered = load(&path);
+        assert_eq!(recovered.get("movie:603").map(|m| m.rt), Some(136));
+
+        // Missing primary -> recovers from .bak
+        let _ = std::fs::remove_file(&path);
+        let recovered2 = load(&path);
+        assert_eq!(recovered2.get("movie:603").map(|m| m.rt), Some(136));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

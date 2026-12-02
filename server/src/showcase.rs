@@ -1628,16 +1628,7 @@ fn upgrade_to_value(rec: &UpgradeRecord) -> Value {
 }
 
 fn atomic_write_json(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, body)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path)?;
-    }
-    Ok(())
+    crate::store::atomic_write(path, body)
 }
 
 fn read_tiers_file(path: &Path) -> Option<HashMap<String, TierSnap>> {

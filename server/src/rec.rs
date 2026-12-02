@@ -3,7 +3,7 @@ use crate::app::App;
 use crate::catalog::Item;
 use crate::meta::Meta;
 use crate::tmdb::{TTL_D, TTL_H};
-use crate::util::{now_ms, s};
+use crate::util::{now_ms, s, COMPLETE_RATIO};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -168,6 +168,49 @@ pub fn my_list_cards(app: &App) -> Vec<Value> {
     }).collect()
 }
 
+fn parse_item_se(item: &Value) -> Option<(i64, i64)> {
+    let sn = item["season"].as_i64()
+        .or_else(|| item["season"].as_str().and_then(|x| x.trim().parse::<i64>().ok()));
+    let en = item["epNum"].as_i64()
+        .or_else(|| item["epNum"].as_str().and_then(|x| x.trim().parse::<i64>().ok()));
+    if let (Some(a), Some(b)) = (sn, en) {
+        if a >= 0 && b > 0 {
+            return Some((a, b));
+        }
+    }
+    let sub = s(&item["sub"]);
+    crate::re!(r"(?i)\bS(\d+)\s*:?\s*E(\d+)\b")
+        .captures(&sub)
+        .and_then(|c| Some((c[1].parse::<i64>().ok()?, c[2].parse::<i64>().ok()?)))
+        .filter(|&(a, b)| a >= 0 && b > 0)
+}
+
+fn build_show_specs(sid: i64, raw_sid: i64, sit: Option<&Item>) -> (Vec<(i64, bool)>, Vec<(i64, bool)>) {
+    let mut primary = vec![(sid, false)];
+    if raw_sid > 0 && raw_sid != sid {
+        primary.push((raw_sid, false));
+    }
+    let mut overflow: Vec<(i64, bool)> = vec![];
+    if let Some(sit) = sit {
+        if !primary.iter().any(|x| x.0 == sit.id) {
+            primary.insert(0, (sit.id, false));
+        }
+        let mut extras: Vec<(i64, bool, bool, bool, bool)> = sit.variants.iter()
+            .filter(|v| !v.cam && !primary.iter().any(|x| x.0 == v.id))
+            .map(|v| (v.id, v.sub_market, v.dv, v.uhd, v.dolby_audio))
+            .collect();
+        extras.sort_by_key(|x| (x.1, !x.2, !x.3, !x.4));
+        for (idx, (vid, sub, ..)) in extras.into_iter().enumerate() {
+            if idx < 4 {
+                primary.push((vid, sub));
+            } else if idx < 10 {
+                overflow.push((vid, sub));
+            }
+        }
+    }
+    (primary, overflow)
+}
+
 /// Super-hardened Continue Watching:
 /// - Deduplicates by canonical show (handling both `item.sid` and legacy `k=="s"` `item.id`) AND by canonical movie/TMDB id.
 /// - Merges episode lists across primary + variants so watching on a 4K / Nordic variant never drops a show from Next Up.
@@ -188,9 +231,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         if dur <= 0.0 { return false; }
         let p = pos.clamp(0.0, dur);
         let pct = p / dur;
-        if pct >= 0.92 { return true; }
-        // Long movies (>90 min): within the final 9 minutes is almost always credits
-        if eid.is_none() && dur >= 5400.0 && (dur - p) <= 540.0 && pct >= 0.87 { return true; }
+        if pct >= COMPLETE_RATIO { return true; }
         if let Some(id) = eid {
             if id > 0 {
                 if let Some(cr) = app.skips.entry(id)["credits"].as_f64() {
@@ -202,6 +243,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
     };
 
     let mut watched_eps: HashSet<i64> = HashSet::new();
+    let mut watched_se_by_sid: HashMap<i64, HashSet<(i64, i64)>> = HashMap::new();
     // Canonical series id -> (latest_t, latest_entry, latest_in_progress_entry_if_any)
     let mut shows: HashMap<i64, (i64, Value, Option<(i64, Value)>)> = HashMap::new();
     // Canonical movie key ("tmdb:..." or "m:<canonical_id>") -> (t, card)
@@ -229,6 +271,11 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
                 .or_else(|| if e["item"]["k"] == "s" { e["item"]["id"].as_i64() } else { None })
                 .unwrap_or(0);
             let sid = if raw_sid > 0 { cat.series_item(raw_sid).map(|it| it.id).unwrap_or(raw_sid) } else { 0 };
+            if fin && sid > 0 {
+                if let Some(se) = parse_item_se(&e["item"]) {
+                    watched_se_by_sid.entry(sid).or_default().insert(se);
+                }
+            }
             if sid > 0 {
                 let in_prog = !fin && d > 1.0 && (p >= 20.0 || pct >= 0.015);
                 let entry = shows.entry(sid).or_insert((0, Value::Null, None));
@@ -241,7 +288,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         }
 
         if key.starts_with("cu:") {
-            if !(d > 0.0 && p >= 20.0 && pct < 0.92) { continue; }
+            if !(d > 0.0 && p >= 20.0 && pct < COMPLETE_RATIO) { continue; }
             if dismissed.get(key).map_or(false, |&dt| dt >= t) { continue; }
             let mut it = e["item"].clone();
             if !it.is_object() { it = json!({}); }
@@ -372,22 +419,14 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
     // Resolve next unwatched episode for up to 15 most recent shows, merging episodes across primary + variants!
     need_next.sort_by_key(|x| -x.0);
     need_next.truncate(15);
-    let show_specs: Vec<Vec<(i64, bool)>> = need_next.iter().map(|(_, sid, _)| {
-        let mut specs = vec![(*sid, false)];
-        if let Some(sit) = cat.series_item(*sid) {
-            if sit.id != *sid { specs.insert(0, (sit.id, false)); }
-            let mut extras: Vec<(i64, bool, bool, bool, bool)> = sit.variants.iter()
-                .filter(|v| !v.cam && !specs.iter().any(|x| x.0 == v.id))
-                .map(|v| (v.id, v.sub_market, v.dv, v.uhd, v.dolby_audio))
-                .collect();
-            extras.sort_by_key(|x| (x.1, !x.2, !x.3, !x.4));
-            extras.truncate(4);
-            for (vid, sub, ..) in extras { specs.push((vid, sub)); }
-        }
-        specs
+    let show_specs: Vec<(Vec<(i64, bool)>, Vec<(i64, bool)>)> = need_next.iter().map(|(_, sid, e)| {
+        let raw_sid = e["item"]["sid"].as_i64()
+            .or_else(|| e["item"]["sid"].as_str().and_then(|x| x.parse().ok()))
+            .unwrap_or(0);
+        build_show_specs(*sid, raw_sid, cat.series_item(*sid))
     }).collect();
 
-    let all_infos = futures_util::future::join_all(show_specs.iter().map(|specs| {
+    let all_infos = futures_util::future::join_all(show_specs.iter().map(|(specs, _)| {
         let app = app.clone();
         async move {
             futures_util::future::join_all(
@@ -396,15 +435,23 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         }
     })).await;
 
-    for (((t, sid, e), specs), infos) in need_next.into_iter().zip(show_specs).zip(all_infos) {
+    for (((t, sid, e), (specs, overflow_specs)), infos) in need_next.into_iter().zip(show_specs).zip(all_infos) {
         // Merge canonical episodes across native EN variants; also map every variant's eid -> (sn, en) so
         // watching on a 4K/Nordic variant resolves cleanly to the next episode!
         let mut merged_en: BTreeMap<(i64, i64), (i64, String, String, i64)> = BTreeMap::new();
         let mut merged_sub: BTreeMap<(i64, i64), (i64, String, String, i64)> = BTreeMap::new();
         let mut eid_to_se: HashMap<i64, (i64, i64)> = HashMap::new();
-        let mut watched_se: HashSet<(i64, i64)> = HashSet::new();
-        for ((_, is_sub), info) in specs.iter().zip(infos.iter()) {
-            let Some(m) = info["episodes"].as_object() else { continue };
+        let mut watched_se: HashSet<(i64, i64)> = watched_se_by_sid.get(&sid).cloned().unwrap_or_default();
+        fn ingest_series_info(
+            is_sub: bool,
+            info: &Value,
+            watched_eps: &HashSet<i64>,
+            eid_to_se: &mut HashMap<i64, (i64, i64)>,
+            watched_se: &mut HashSet<(i64, i64)>,
+            merged_en: &mut BTreeMap<(i64, i64), (i64, String, String, i64)>,
+            merged_sub: &mut BTreeMap<(i64, i64), (i64, String, String, i64)>,
+        ) {
+            let Some(m) = info["episodes"].as_object() else { return };
             for (sk, list) in m {
                 let Ok(sn) = sk.parse::<i64>() else { continue };
                 for ep in list.as_array().into_iter().flatten() {
@@ -416,9 +463,24 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
                     let dur_s = crate::util::i(&ep["info"]["duration_secs"]);
                     eid_to_se.insert(eid, (sn, en));
                     if watched_eps.contains(&eid) { watched_se.insert((sn, en)); }
-                    let target = if *is_sub { &mut merged_sub } else { &mut merged_en };
+                    let target = if is_sub { &mut *merged_sub } else { &mut *merged_en };
                     target.entry((sn, en)).or_insert((eid, etitle, still, dur_s));
                 }
+            }
+        }
+        for ((_, is_sub), info) in specs.iter().zip(infos.iter()) {
+            ingest_series_info(*is_sub, info, &watched_eps, &mut eid_to_se, &mut watched_se, &mut merged_en, &mut merged_sub);
+        }
+
+        let last_eid = e["key"].as_str().and_then(|k| k.strip_prefix("e:")).and_then(|x| x.parse::<i64>().ok())
+            .or_else(|| e["item"]["id"].as_i64()).unwrap_or(0);
+        // Fallback: if primary + top variants had no episodes or didn't contain last_eid, check remaining variants!
+        if !overflow_specs.is_empty() && (merged_en.is_empty() || (last_eid > 0 && !eid_to_se.contains_key(&last_eid))) {
+            let extra_infos = futures_util::future::join_all(
+                overflow_specs.iter().map(|(vsid, _)| app.xc_info("get_series_info", "series_id", *vsid, 2 * 3_600_000))
+            ).await;
+            for ((_, is_sub), info) in overflow_specs.iter().zip(extra_infos.iter()) {
+                ingest_series_info(*is_sub, info, &watched_eps, &mut eid_to_se, &mut watched_se, &mut merged_en, &mut merged_sub);
             }
         }
         for (se, val) in merged_sub {
@@ -426,13 +488,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         }
         if merged_en.is_empty() { continue; }
 
-        let last_eid = e["key"].as_str().and_then(|k| k.strip_prefix("e:")).and_then(|x| x.parse::<i64>().ok())
-            .or_else(|| e["item"]["id"].as_i64()).unwrap_or(0);
-        let last_se = eid_to_se.get(&last_eid).copied().or_else(|| {
-            let sn = e["item"]["season"].as_i64();
-            let en = e["item"]["epNum"].as_i64();
-            match (sn, en) { (Some(a), Some(b)) => Some((a, b)), _ => None }
-        });
+        let last_se = eid_to_se.get(&last_eid).copied().or_else(|| parse_item_se(&e["item"]));
         let watching_specials = last_se.map_or(false, |(sn, _)| sn == 0);
 
         // Exclude Season 0 specials unless the user is actively watching Season 0!
@@ -448,7 +504,7 @@ pub async fn continue_watching(app: &Arc<App>) -> Vec<Value> {
         let series_it = cat.series_item(sid);
         let is_an = series_it.map_or(false, |it| crate::anime::is_anime_item(app, it));
         let skip_filler = is_an && app.state.read(|st| st["prefs"]["skipFiller"].as_bool().unwrap_or(false));
-        let show_filler = if skip_filler { series_it.and_then(|it| crate::filler::builtin_lookup(&it.title)) } else { None };
+        let show_filler = if skip_filler { series_it.and_then(|it| crate::filler::cached_lookup(app, &it.title)) } else { None };
 
         let last_pos = flat.iter().position(|x| x.2 == last_eid)
             .or_else(|| last_se.and_then(|se| flat.iter().position(|x| (x.0, x.1) == se)));
@@ -539,7 +595,7 @@ pub fn seen_set(app: &App) -> HashSet<String> {
             if !is_movie { continue; }
             let d = p["dur"].as_f64().unwrap_or(0.0);
             let pos = p["pos"].as_f64().unwrap_or(0.0);
-            let completed = d > 0.0 && (pos / d >= 0.90 || (d >= 5400.0 && (d - pos) <= 540.0 && pos / d >= 0.87));
+            let completed = d > 0.0 && pos / d >= COMPLETE_RATIO;
             if !completed { continue; }
             let direct_tm = {
                 let a = s(&p["tmdb"]);
@@ -1085,5 +1141,28 @@ mod tests {
             ..Default::default()
         };
         assert!(tv.score_meta(false, &match_film, 2026) > tv.score_meta(false, &horror_film, 2026) + 5.0);
+    }
+
+    #[test]
+    fn parse_item_se_and_variant_show_specs_include_raw_and_overflow_variants() {
+        assert_eq!(parse_item_se(&json!({ "season": 2, "epNum": 5 })), Some((2, 5)));
+        assert_eq!(parse_item_se(&json!({ "sub": "S3:E11 · Finale" })), Some((3, 11)));
+        assert_eq!(parse_item_se(&json!({ "sub": "S01E04" })), Some((1, 4)));
+        assert_eq!(parse_item_se(&json!({})), None);
+
+        let mut it = Item { k: "s", id: 100, ..Default::default() };
+        for i in 1..=7 {
+            it.variants.push(crate::catalog::Variant {
+                id: 100 + i,
+                uhd: i == 6,
+                ..Default::default()
+            });
+        }
+        // Raw sid 107 watched on variant #7 must be in primary specs, and 4K variant #6 prioritized ahead of SD variants
+        let (primary, overflow) = build_show_specs(100, 107, Some(&it));
+        assert!(primary.iter().any(|x| x.0 == 100));
+        assert!(primary.iter().any(|x| x.0 == 107));
+        assert!(primary.iter().any(|x| x.0 == 106), "4K variant must be in primary batch");
+        assert!(!overflow.is_empty(), "extra variants must remain in overflow fallback");
     }
 }

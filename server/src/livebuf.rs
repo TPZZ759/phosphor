@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::Notify;
 
 const TS_PKT: usize = 188;
@@ -24,14 +24,25 @@ const MAX_AGE_MS: i64 = 25 * 60_000; // up to 25 minutes of live rewind
 const IDLE_TIMEOUT_MS: i64 = 35_000; // release upstream 35 s after last reader / keepalive
 const NON_TS_FAIL_BYTES: usize = 32 * 1024; // fast-fail non-TS HTML/JSON/m3u8 responses
 const MAX_PMT_BYTES: usize = 4096;
+const DVR_CHANNEL_CAP: usize = 512;
 
 static PORT: AtomicU16 = AtomicU16::new(7878);
 static GEN: AtomicU64 = AtomicU64::new(0);
+static REC_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_CLOSE: AtomicI64 = AtomicI64::new(0);
 static CUR: Mutex<Option<Arc<LiveBuf>>> = Mutex::new(None);
 static REC: Mutex<Option<ActiveRec>> = Mutex::new(None);
 static LAST_REC: Mutex<Option<Value>> = Mutex::new(None);
 static FAIL_HOOK: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
+
+static LIVE_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        .pool_max_idle_per_host(0)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("livebuf HTTP client init")
+});
 
 pub fn set_port(p: u16) {
     PORT.store(p, SeqCst);
@@ -95,7 +106,8 @@ struct St {
     failing_since: Option<i64>,
     last_touch: i64,
     first_chunk_ms: i64,
-    rec_tx: Option<std::sync::mpsc::Sender<Bytes>>,
+    rec_tx: Option<std::sync::mpsc::SyncSender<Bytes>>,
+    rec_drops: u64,
 }
 
 impl St {
@@ -149,8 +161,20 @@ impl St {
         let media_ms = self.current_media_ms(ts_ms).max(self.newest_media_ms());
         let data = Bytes::from(bytes);
         if let Some(ref tx) = self.rec_tx {
-            if tx.send(data.clone()).is_err() {
-                self.rec_tx = None;
+            match tx.try_send(data.clone()) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    self.rec_drops += 1;
+                    if self.rec_drops == 1 || self.rec_drops % 50 == 0 {
+                        eprintln!(
+                            "[livebuf/dvr] writer queue full ({DVR_CHANNEL_CAP} chunks); dropped {} chunk(s)",
+                            self.rec_drops
+                        );
+                    }
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    self.rec_tx = None;
+                }
             }
         }
         self.mem += data.len();
@@ -177,7 +201,7 @@ impl St {
 
     fn attach_rec_tap(
         &mut self,
-        tx: std::sync::mpsc::Sender<Bytes>,
+        tx: std::sync::mpsc::SyncSender<Bytes>,
         retroactive_secs: f64,
         now: i64,
     ) -> Result<(Vec<u8>, Vec<Bytes>, f64), &'static str> {
@@ -190,7 +214,13 @@ impl St {
         let mut covered_secs = 0.0;
         if retro_req > 0.0 && !self.chunks.is_empty() {
             let start_seq = if retro_req >= self.buffered_secs() {
-                self.chunks.front().map(|c| c.seq)
+                // Align full retro dump to the first RAI keyframe (fallback PAT, then front)
+                self.chunks
+                    .iter()
+                    .find(|c| c.has_rai)
+                    .or_else(|| self.chunks.iter().find(|c| c.has_pat))
+                    .or_else(|| self.chunks.front())
+                    .map(|c| c.seq)
             } else {
                 self.chunk_for_back(retro_req)
             };
@@ -211,6 +241,7 @@ impl St {
             }
         }
         self.rec_tx = Some(tx);
+        self.rec_drops = 0;
         self.last_touch = now;
         Ok((hdr, chunks, (covered_secs * 10.0).round() / 10.0))
     }
@@ -770,7 +801,9 @@ impl LiveBuf {
                             }
                         }
 
-                        // Align to 188-byte MPEG-TS packet sync byte 0x47
+                        // Align to 188-byte MPEG-TS packet sync byte 0x47.
+                        // Cache timestamp once per network chunk instead of querying clock on every 188-byte packet.
+                        let chunk_now = now_ms();
                         let mut i = 0usize;
                         let mut st = self.st.lock().unwrap();
                         while carry.len().saturating_sub(i) >= TS_PKT {
@@ -794,8 +827,7 @@ impl LiveBuf {
                                 }
                             }
                             let pkt = &carry[i..i + TS_PKT];
-                            let now = now_ms();
-                            let (hp, hr) = st.inspect_pkt(pkt, now);
+                            let (hp, hr) = st.inspect_pkt(pkt, chunk_now);
                             if hp {
                                 acc_pat = true;
                             }
@@ -805,7 +837,7 @@ impl LiveBuf {
                             acc.extend_from_slice(pkt);
                             i += TS_PKT;
                             if acc.len() >= CHUNK_TARGET
-                                || (acc.len() >= TS_PKT * 20 && now - last_flush >= 250)
+                                || (acc.len() >= TS_PKT * 20 && chunk_now - last_flush >= 250)
                             {
                                 let out = std::mem::replace(
                                     &mut acc,
@@ -813,23 +845,22 @@ impl LiveBuf {
                                 );
                                 let pat_f = std::mem::replace(&mut acc_pat, false);
                                 let rai_f = std::mem::replace(&mut acc_rai, false);
-                                st.push_chunk(out, pat_f, rai_f, now);
-                                last_flush = now;
+                                st.push_chunk(out, pat_f, rai_f, chunk_now);
+                                last_flush = chunk_now;
                             }
                         }
                         if i > 0 {
                             carry.drain(..i);
                         }
-                        let now = now_ms();
-                        if !acc.is_empty() && now - last_flush >= 250 {
+                        if !acc.is_empty() && chunk_now - last_flush >= 250 {
                             let out = std::mem::replace(
                                 &mut acc,
                                 Vec::with_capacity(CHUNK_TARGET + TS_PKT * 4),
                             );
                             let pat_f = std::mem::replace(&mut acc_pat, false);
                             let rai_f = std::mem::replace(&mut acc_rai, false);
-                            st.push_chunk(out, pat_f, rai_f, now);
-                            last_flush = now;
+                            st.push_chunk(out, pat_f, rai_f, chunk_now);
+                            last_flush = chunk_now;
                         }
                         drop(st);
                         self.data.notify_waiters();
@@ -905,24 +936,20 @@ async fn wait_first_chunk(lb: &Arc<LiveBuf>, timeout_secs: u64) -> bool {
 /// channel (so pause/resume and rewind never drop the provider connection).
 pub async fn attach(url: &str, ua: &str, back_secs: f64) -> Option<String> {
     crate::spool::detach();
-    // Fast-path reuse
-    if let Some(s) = CUR
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|s| s.url == url && !s.closed.load(SeqCst))
-        .cloned()
-    {
+    // Fast-path reuse: release CUR lock BEFORE touching s.st (avoid Edition-2021 temporary guard extension).
+    let fast_reuse = {
+        CUR.lock()
+            .unwrap()
+            .as_ref()
+            .filter(|s| s.url == url && !s.closed.load(SeqCst))
+            .cloned()
+    };
+    if let Some(s) = fast_reuse {
         s.st.lock().unwrap().last_touch = now_ms();
         return Some(s.local_url(back_secs));
     }
 
-    let http = reqwest::Client::builder()
-        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-        .pool_max_idle_per_host(0)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .ok()?;
+    let http = LIVE_HTTP.clone();
     let lb = Arc::new(LiveBuf {
         gen: GEN.fetch_add(1, SeqCst) + 1,
         url: url.to_string(),
@@ -986,20 +1013,23 @@ pub fn is_recording() -> bool {
     REC.lock().unwrap().is_some()
 }
 pub fn touch() {
-    if let Some(s) = CUR.lock().unwrap().as_ref() {
+    let cur = { CUR.lock().unwrap().clone() };
+    if let Some(s) = cur {
         if !s.closed.load(SeqCst) {
             s.st.lock().unwrap().last_touch = now_ms();
         }
     }
 }
 pub fn detach() {
-    if let Some(s) = CUR.lock().unwrap().take() {
+    let old = { CUR.lock().unwrap().take() };
+    if let Some(s) = old {
         s.close();
     }
 }
 
 pub fn stats() -> Value {
-    let Some(s) = CUR.lock().unwrap().clone().filter(|s| !s.closed.load(SeqCst)) else {
+    let cur = { CUR.lock().unwrap().clone() };
+    let Some(s) = cur.filter(|s| !s.closed.load(SeqCst)) else {
         return json!(null);
     };
     let st = s.st.lock().unwrap();
@@ -1045,10 +1075,33 @@ fn sanitize_title(title: &str) -> String {
 }
 
 fn write_rec_meta(path: &FsPath, meta: &Value) {
-    let tmp = path.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec_pretty(meta) {
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if let Err(e) = crate::store::atomic_write(path, &bytes) {
+            eprintln!("[livebuf/dvr] failed to write meta {}: {e}", path.display());
+        }
+    }
+}
+
+struct RecGuard {
+    id: String,
+    lb: Arc<LiveBuf>,
+}
+
+impl Drop for RecGuard {
+    fn drop(&mut self) {
+        let cleared = {
+            let mut rec_g = REC.lock().unwrap();
+            if rec_g.as_ref().map_or(false, |r| r.id == self.id) {
+                rec_g.take();
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            let mut st = self.lb.st.lock().unwrap();
+            st.rec_tx = None;
+            st.last_touch = now_ms();
         }
     }
 }
@@ -1061,10 +1114,8 @@ pub fn start_record(data_dir: &FsPath, title: &str, retroactive_secs: f64) -> Re
     if REC.lock().unwrap().is_some() {
         return Err("A live recording is already in progress".into());
     }
-    let lb = CUR
-        .lock()
-        .unwrap()
-        .clone()
+    let cur = { CUR.lock().unwrap().clone() };
+    let lb = cur
         .filter(|s| !s.closed.load(SeqCst))
         .ok_or_else(|| "No active live channel is buffering".to_string())?;
 
@@ -1072,8 +1123,9 @@ pub fn start_record(data_dir: &FsPath, title: &str, retroactive_secs: f64) -> Re
     std::fs::create_dir_all(&rec_dir).map_err(|e| format!("Could not create recordings dir: {e}"))?;
 
     let safe = sanitize_title(title);
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let base = format!("{safe}_{stamp}");
+    let rec_seq = REC_SEQ.fetch_add(1, SeqCst);
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+    let base = format!("{safe}_{stamp}_{rec_seq}");
     let ts_name = format!("{base}.ts");
     let mkv_name = format!("{base}.mkv");
     let ts_path: PathBuf = rec_dir.join(&ts_name);
@@ -1082,7 +1134,7 @@ pub fn start_record(data_dir: &FsPath, title: &str, retroactive_secs: f64) -> Re
 
     let file = std::fs::File::create(&ts_path)
         .map_err(|e| format!("Could not create recording file: {e}"))?;
-    let (tx, rx) = std::sync::mpsc::channel::<Bytes>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Bytes>(DVR_CHANNEL_CAP);
 
     // Snapshot PAT/PMT + retroactive ring chunks + attach live channel atomically under St lock
     let (hdr, retro_chunks, retro_actual_secs) = {
@@ -1138,25 +1190,49 @@ pub fn start_record(data_dir: &FsPath, title: &str, retroactive_secs: f64) -> Re
     let t_title = clean_title.clone();
     let t_mkv_name = mkv_name.clone();
     let t_ts_name = ts_name.clone();
+    let rec_guard = RecGuard {
+        id: base.clone(),
+        lb: lb.clone(),
+    };
 
     std::thread::spawn(move || {
+        // Guard clears REC + rec_tx automatically if writer fails or exits before stop_record()
+        let _guard = rec_guard;
+        let mut write_failed = false;
         let mut w = BufWriter::with_capacity(256 * 1024, file);
-        if !hdr.is_empty() && w.write_all(&hdr).is_ok() {
-            bc.fetch_add(hdr.len() as u64, SeqCst);
+        if !hdr.is_empty() {
+            if let Err(e) = w.write_all(&hdr) {
+                eprintln!("[livebuf/dvr] header write failed: {e}");
+                write_failed = true;
+            } else {
+                bc.fetch_add(hdr.len() as u64, SeqCst);
+            }
         }
-        for c in retro_chunks {
-            if w.write_all(&c).is_ok() {
+        if !write_failed {
+            for c in retro_chunks {
+                if let Err(e) = w.write_all(&c) {
+                    eprintln!("[livebuf/dvr] retro chunk write failed: {e}");
+                    write_failed = true;
+                    break;
+                }
                 bc.fetch_add(c.len() as u64, SeqCst);
             }
         }
-        while let Ok(chunk) = rx.recv() {
-            if w.write_all(&chunk).is_err() {
-                break;
+        if !write_failed {
+            while let Ok(chunk) = rx.recv() {
+                if let Err(e) = w.write_all(&chunk) {
+                    eprintln!("[livebuf/dvr] chunk write failed: {e}");
+                    break;
+                }
+                bc.fetch_add(chunk.len() as u64, SeqCst);
             }
-            bc.fetch_add(chunk.len() as u64, SeqCst);
         }
-        let _ = w.flush();
+        if let Err(e) = w.flush() {
+            eprintln!("[livebuf/dvr] flush failed: {e}");
+        }
         drop(w);
+        drop(rx);
+        drop(_guard);
 
         let ended_ms = now_ms();
         let total_bytes = bc.load(SeqCst);
@@ -1219,7 +1295,12 @@ pub fn start_record(data_dir: &FsPath, title: &str, retroactive_secs: f64) -> Re
 
         let final_meta = if remux_ok {
             let mkv_size = std::fs::metadata(&mkv_path).map(|m| m.len()).unwrap_or(total_bytes);
-            let _ = std::fs::remove_file(&ts_path);
+            if let Err(e) = std::fs::remove_file(&ts_path) {
+                eprintln!(
+                    "[livebuf/dvr] failed to remove temp ts {}: {e}",
+                    ts_path.display()
+                );
+            }
             println!(
                 "[livebuf/dvr] saved {} ({} MB, {:.0}s)",
                 t_mkv_name,
@@ -1321,12 +1402,8 @@ pub fn record_status() -> Value {
 
 /// GET /livebuf/{gen}?back={secs}
 pub async fn serve(Path(gen): Path<u64>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let Some(lb) = CUR
-        .lock()
-        .unwrap()
-        .clone()
-        .filter(|s| s.gen == gen && !s.closed.load(SeqCst))
-    else {
+    let cur = { CUR.lock().unwrap().clone() };
+    let Some(lb) = cur.filter(|s| s.gen == gen && !s.closed.load(SeqCst)) else {
         return (StatusCode::NOT_FOUND, "gone").into_response();
     };
     let back: f64 = q
@@ -1553,14 +1630,14 @@ mod tests {
             st.push_chunk_with_limits(vec![i as u8; 32], i == 0, i % 2 == 0, 1_000 + (i as i64) * 1000, 1024 * 1024, 60_000);
         }
 
-        let (tx, rx) = std::sync::mpsc::channel::<Bytes>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Bytes>(DVR_CHANNEL_CAP);
         let (hdr, retro, covered) = st.attach_rec_tap(tx, 3.0, 7_000).unwrap();
         assert_eq!(hdr.len(), TS_PKT * 2);
         assert!(!retro.is_empty());
         assert!(covered >= 2.0 && covered <= 5.0);
 
         // Second concurrent attach must fail while tap is active
-        let (tx2, _rx2) = std::sync::mpsc::channel::<Bytes>();
+        let (tx2, _rx2) = std::sync::mpsc::sync_channel::<Bytes>(DVR_CHANNEL_CAP);
         assert!(st.attach_rec_tap(tx2, 0.0, 7_100).is_err());
 
         // Live incoming chunks forward to the recording receiver
@@ -1572,6 +1649,25 @@ mod tests {
         drop(rx);
         st.push_chunk_with_limits(vec![100u8; 32], false, false, 8_000, 1024 * 1024, 60_000);
         assert!(st.rec_tx.is_none());
+
+        // Full retro dump aligns to the first RAI keyframe rather than mid-GOP front chunk
+        let mut st_rai = St::default();
+        st_rai.push_chunk_with_limits(vec![10u8; 32], false, false, 1_000, 1024 * 1024, 60_000);
+        st_rai.push_chunk_with_limits(vec![11u8; 32], false, false, 2_000, 1024 * 1024, 60_000);
+        st_rai.push_chunk_with_limits(vec![12u8; 32], false, true, 3_000, 1024 * 1024, 60_000);
+        st_rai.push_chunk_with_limits(vec![13u8; 32], false, false, 4_000, 1024 * 1024, 60_000);
+        let (tx3, _rx3) = std::sync::mpsc::sync_channel::<Bytes>(2);
+        let (_, full_retro, _) = st_rai.attach_rec_tap(tx3, 600.0, 4_500).unwrap();
+        assert_eq!(full_retro.len(), 2, "full retro must start at first RAI chunk (seq 2)");
+        assert_eq!(full_retro[0][0], 12);
+        assert_eq!(full_retro[1][0], 13);
+
+        // Bounded sync_channel never blocks when full (drops cleanly & tracks rec_drops)
+        for k in 0..5u8 {
+            st_rai.push_chunk_with_limits(vec![k; 16], false, false, 5_000 + (k as i64) * 500, 1024 * 1024, 60_000);
+        }
+        assert!(st_rai.rec_drops >= 3);
+        assert!(st_rai.rec_tx.is_some());
 
         // Title sanitization & atomic sidecar metadata flush
         assert_eq!(sanitize_title("ESPN HD: Live Match! (4K)"), "ESPN_HD_Live_Match_4K");

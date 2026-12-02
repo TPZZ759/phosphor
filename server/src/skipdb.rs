@@ -154,10 +154,7 @@ impl SkipDb {
             Ok(b) => b,
             Err(_) => return,
         };
-        let tmp = self.file.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
-        }
+        let _ = crate::store::atomic_write(&self.file, &bytes);
     }
 
     pub fn cache_key(tmdb_id: &str, imdb_id: &str, season: i64, ep: i64) -> Option<String> {

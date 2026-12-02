@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::catalog::{Catalog, Item};
 use crate::meta::Meta;
 use crate::re;
-use crate::util::{norm, s, tmdb_img};
+use crate::util::{norm, s, tmdb_img, COMPLETE_RATIO};
 use chrono::{Datelike, NaiveDate};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -112,7 +112,7 @@ fn is_wwe_weekly(raw: &str) -> bool {
     weekly.is_match(raw) && !ple.is_match(raw)
 }
 
-fn classify_sport(clean_raw: &str, cat_name: &str) -> Option<&'static str> {
+pub(crate) fn classify_sport(clean_raw: &str, cat_name: &str) -> Option<&'static str> {
     let cu = cat_name.trim().to_uppercase();
     if cu == "EN - UFC" || cu == "SOCCER UFC" || cu == "UFC ARABIA" {
         return Some("ufc");
@@ -964,7 +964,7 @@ fn watch_info_for(cf: &CanonicalFight, snap: &StateSnap) -> WatchInfo {
 
     let (resume, duration, updated_at) = best.unwrap_or((0.0, 0.0, 0));
     let ratio = if duration > 0.0 { (resume / duration).clamp(0.0, 1.0) } else { 0.0 };
-    if ratio >= 0.92 {
+    if ratio >= COMPLETE_RATIO {
         watched = true;
     }
     WatchInfo {
@@ -1201,12 +1201,12 @@ pub fn hub(app: &App) -> Value {
 
     let mut rows: Vec<Value> = Vec::new();
 
-    // 1. Continue Watching (in-progress fight/sports replays: 0.02 < pos/dur < 0.92)
+    // 1. Continue Watching (in-progress fight/sports replays: 0.02 < pos/dur < COMPLETE_RATIO)
     let mut cont: Vec<(&CanonicalFight, WatchInfo)> = pool
         .iter()
         .filter_map(|cf| {
             let wi = watch_info_for(cf, &snap);
-            if !wi.dismissed && wi.progress > 0.02 && wi.progress < 0.92 {
+            if !wi.dismissed && wi.progress > 0.02 && wi.progress < COMPLETE_RATIO {
                 Some((cf, wi))
             } else {
                 None

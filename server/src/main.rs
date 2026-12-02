@@ -231,6 +231,7 @@ async fn main() {
         .route("/api/extsubs/whisper", get(extsubs_whisper_get).post(extsubs_whisper_post))
         .route("/api/extsubs/whisper/status", get(extsubs_whisper_status))
         .route("/api/extsubs/whisper/job/{key}", get(extsubs_whisper_job))
+        .route("/api/extsubs/whisper/cancel", post(extsubs_whisper_cancel))
         .route("/api/dvr/start", post(dvr_start)).route("/api/dvr/stop", post(dvr_stop)).route("/api/dvr/status", get(dvr_status)).route("/api/dvr/list", get(dvr_list))
         .route("/api/prespool", post(prespool_route))
         .route("/api/concierge", post(concierge_route))
@@ -246,6 +247,8 @@ async fn main() {
         .route("/api/continue", get(continue_get)).route("/api/continue/remove", post(continue_remove)).route("/api/continue/restore", post(continue_restore)).route("/api/continue/pin", post(continue_pin)).route("/api/continue/done", post(continue_done))
         .route("/api/list", post(list)).route("/api/fav", post(fav))
         .route("/api/reminders", get(reminders_get).post(reminders_post))
+        .route("/api/bookmarks", get(bookmarks_get).post(bookmarks_post))
+        .route("/api/bookmarks/{id}", delete(bookmarks_delete))
         .route("/api/probe/{kind}/{id}", get(probe)).route("/api/skips/stats", get(skips_stats)).route("/api/skips/resolve", get(skips_resolve)).route("/api/health", post(health)).route("/api/health/reset", post(health_reset)).route("/api/syshealth", get(sys_health)).route("/api/pick", post(pick)).route("/api/guide", get(guide::guide)).route("/api/tonight", get(guide::tonight)).route("/api/import/letterboxd", post(sync::letterboxd)).route("/api/import/status", get(sync::import_status)).route("/api/trakt", get(sync::trakt_info)).route("/api/trakt/connect", post(sync::trakt_connect)).route("/api/trakt/disconnect", post(sync::trakt_disconnect)).route("/api/trakt/sync", post(sync::trakt_sync)).route("/api/cast/devices", get(cast::devices)).route("/api/cast/start", post(cast::start)).route("/api/cast/control", post(cast::control)).route("/api/cast/status", get(cast::status)).route("/api/remote", get(remote::info).post(remote::set)).route("/api/remote/device/{id}", delete(remote::revoke)).route("/api/remote/events", get(remote::events)).route("/api/remote/state", post(remote::tv_state)).route("/api/remote/send", post(remote::send_local)).route("/api/ep-alts/{sid}/{season}/{n}", get(ep_alts)).route("/api/display", get(display::info)).route("/api/display/match", post(display::matcher)).route("/api/display/restore", post(display::restore_route)).route("/api/mpv", get(mpv::info)).route("/api/mpv/play", post(mpv::play)).route("/api/mpv/stop", post(mpv::stop)).route("/api/mpv/control", post(mpv::control_route)).route("/api/mpv/install", post(mpv::install)).route("/stream/{kind}/{id}", get(stream_route)).route("/spool/{gen}", get(spool::serve)).route("/livebuf/{gen}", get(livebuf::serve)).route("/api/stop", post(stop)).route("/api/streamstats", get(stream_stats))
         .layer(middleware::from_fn(localhost_guard))
         .with_state(app.clone());
@@ -287,16 +290,23 @@ async fn shutdown_route(State(app): A) -> Response {
     slot::cancel_current();
     let a = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
+        extsubs::kill_active_whisper();
         a.state.flush();
         a.tmdb.flush();
         a.skipdb.save_if_dirty(true);
+        a.stream.flush_probes();
+        a.omdb.flush();
+        a.skips.flush();
+        if !a.meta.read().unwrap().is_empty() {
+            a.save_meta_blocking();
+        }
         display::restore(&a);
     }).await;
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         shutdown_notify().notify_waiters();
         // Open browser SSE tabs (/api/remote/events) keep axum graceful_shutdown waiting;
-        // state/tmdb/skipdb/display are already flushed above, so exit cleanly after 350ms.
+        // state/tmdb/skipdb/probes/omdb/skips/meta/display are already flushed above, so exit cleanly after 350ms.
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         std::process::exit(0);
     });
@@ -314,6 +324,17 @@ async fn backup_route(State(app): A) -> Response {
 
 // ---------------------------------------------------------------- background
 async fn startup(app: Arc<App>) {
+    {
+        let data = app.data.clone();
+        let _ = tokio::task::spawn_blocking(move || extsubs::cleanup_temp_files(&data)).await;
+    }
+    // Eagerly populate serverTimezone on startup so catch-up timeshift URLs use the exact provider TZ immediately.
+    if !app.xc.base().is_empty() && !app.cfg.str("username").is_empty() {
+        let a = app.clone();
+        tokio::spawn(async move {
+            let _ = a.account(false).await;
+        });
+    }
     if catalog::Catalog::have_cache(&app.data) {
         let a = app.clone();
         match tokio::task::spawn_blocking(move || catalog::Catalog::load(&a.data)).await {
@@ -336,18 +357,20 @@ async fn after_catalog(app: Arc<App>) {
     tokio::spawn(extra_guide(app.clone()));
     *app.tri.write().unwrap() = None; app.net_idx.lock().unwrap().clear(); app.clear_sports_cache(); app.memo.expire();
     let port = app.port();
+    // Run quality-upgrade checks BEFORE check_wanted clears satisfied entries from state["wanted"],
+    // so Quality Upgrade alerts preserve `wanted: true`.
+    for u in showcase::check_upgrades(&app) {
+        let title = s(&u["alertTitle"]);
+        let body = s(&u["alertBody"]);
+        notify_all(&app, "upgrade", &title, &body, &format!("http://localhost:{port}/#/4k"),
+            json!({ "k": u["k"], "id": u["id"], "title": u["title"], "label": "View title" }));
+    }
     discover::check_wanted(&app);
     for ev in fights::check_new_ufc(&app) {
         let title = s(&ev["title"]);
         let body = if !s(&ev["matchup"]).is_empty() { s(&ev["matchup"]) } else { "New UFC replay available".into() };
         notify_all(&app, "ufc", &format!("New UFC Replay: {title}"), &body, &format!("http://localhost:{port}/#/fights"),
             json!({ "k": "m", "id": ev["id"], "title": title, "label": "Watch replay" }));
-    }
-    for u in showcase::check_upgrades(&app) {
-        let title = s(&u["alertTitle"]);
-        let body = s(&u["alertBody"]);
-        notify_all(&app, "upgrade", &title, &body, &format!("http://localhost:{port}/#/4k"),
-            json!({ "k": u["k"], "id": u["id"], "title": u["title"], "label": "View title" }));
     }
     tokio::spawn(meta::build(app.clone()));
     prewarm(app).await;
@@ -386,7 +409,7 @@ async fn prewarm(app: Arc<App>) {
 }
 fn spawn_loops(app: Arc<App>) {
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(1)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || b.state.flush()).await; } });
-    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(10)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || { b.tmdb.flush(); b.skipdb.save_if_dirty(false); }).await; } });
+    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(10)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || { b.tmdb.flush(); b.skipdb.save_if_dirty(false); b.stream.flush_probes(); }).await; } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(600)).await; if !a.stream.is_active() && !mpv::running(&a) && !livebuf::is_active() && !spool::is_connected() { prewarm(a.clone()).await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(60)).await; if a.ready() { fixtures::alerts(&a).await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(30)).await; reminders_tick(&a); } });
@@ -507,13 +530,20 @@ async fn settings_get(State(app): A) -> Response {
 }
 async fn settings_post(State(app): A, Json(b): Json<Value>) -> Response {
     if let Some(k) = b["tmdbKey"].as_str() {
-        let prev = app.cfg.str("tmdbKey"); app.cfg.set("tmdbKey", json!(k.trim()));
-        if !k.trim().is_empty() && !app.tmdb.test().await { app.cfg.set("tmdbKey", json!(prev)); return err(400, "TMDB rejected that key. Check it and try again."); }
-        app.memo.clear(); tokio::spawn(prewarm(app.clone()));
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && !app.tmdb.test_key(trimmed).await {
+            return err(400, "TMDB rejected that key. Check it and try again.");
+        }
+        app.cfg.set("tmdbKey", json!(trimmed));
+        app.memo.clear();
+        tokio::spawn(prewarm(app.clone()));
     }
     if let Some(k) = b["omdbKey"].as_str() {
-        if !k.trim().is_empty() && !extras::Omdb::test(&app, k.trim()).await { return err(400, "OMDb rejected that key. Check your email for the activation link first."); }
-        app.cfg.set("omdbKey", json!(k.trim()));
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && !extras::Omdb::test(&app, trimmed).await {
+            return err(400, "OMDb rejected that key. Check your email for the activation link first.");
+        }
+        app.cfg.set("omdbKey", json!(trimmed));
     }
     j(json!({ "ok": true, "tmdbKeySet": app.tmdb.enabled(), "omdbKeySet": !app.cfg.str("omdbKey").is_empty() }))
 }
@@ -883,6 +913,10 @@ async fn extsubs_whisper_post(State(app): A, Json(b): Json<Value>) -> Response {
         "statusUrl": format!("/api/extsubs/whisper?key={}", util::enc(&key)),
         "backend": status["backend"],
     }))
+}
+async fn extsubs_whisper_cancel() -> Response {
+    let _ = tokio::task::spawn_blocking(extsubs::kill_active_whisper).await;
+    j(json!({ "ok": true, "cancelled": true }))
 }
 async fn dvr_start(State(app): A, Json(b): Json<Value>) -> Response {
     let title = { let t = s(&b["title"]); if t.is_empty() { "Live TV".to_string() } else { t } };
@@ -1365,6 +1399,91 @@ fn cast_ids(d: &Value) -> Value {
 }
 fn split_list(v: &str) -> Vec<String> { v.split(|c| c == ',' || c == '/').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() }
 
+fn apply_ufc_spoiler_mask(out: &mut Value, title: &str, cat_name: &str, ufc_spoiler_free: bool) -> bool {
+    if !ufc_spoiler_free {
+        return false;
+    }
+    let is_ufc = fights::classify_sport(title, cat_name) == Some("ufc")
+        || fights::parse_fight(title, cat_name, None, 0).map_or(false, |f| f.sport_key == "ufc");
+    if !is_ufc {
+        return false;
+    }
+    if !s(&out["overview"]).trim().is_empty() {
+        out["overview"] = json!("Spoiler-free mode enabled — fight synopsis hidden.");
+    }
+    if !s(&out["tagline"]).trim().is_empty() {
+        out["tagline"] = json!("");
+    }
+    out["spoilerMasked"] = json!(true);
+    true
+}
+
+fn resolve_ep_progress<'a>(
+    progress: &'a Value,
+    primary_id: i64,
+    variant_ids: Option<&[i64]>,
+) -> &'a Value {
+    let mut best: Option<(i64, bool, &'a Value)> = None;
+    let mut consider = |vid: i64, is_primary: bool| {
+        if vid <= 0 {
+            return;
+        }
+        let p = &progress[format!("e:{vid}")];
+        if p.is_null() {
+            return;
+        }
+        let t = p["t"].as_i64().unwrap_or(0);
+        let replace = match best {
+            None => true,
+            Some((bt, bp, _)) => t > bt || (t == bt && is_primary && !bp),
+        };
+        if replace {
+            best = Some((t, is_primary, p));
+        }
+    };
+    consider(primary_id, true);
+    if let Some(ids) = variant_ids {
+        for &vid in ids {
+            if vid != primary_id {
+                consider(vid, false);
+            }
+        }
+    }
+    best.map(|(_, _, v)| v).unwrap_or(&Value::Null)
+}
+
+fn compute_next_up(
+    playable: &[Value],
+    progress: &Value,
+    ep_var_ids: &HashMap<(i64, i64), Vec<i64>>,
+) -> Value {
+    let mut next_up = Value::Null;
+    let mut last_t = 0i64;
+    for (ix, e) in playable.iter().enumerate() {
+        let eid = e["id"].as_i64().unwrap_or(0);
+        let sn = e["season"].as_i64().unwrap_or(0);
+        let raw_n = e["rawN"].as_i64().unwrap_or_else(|| e["n"].as_i64().unwrap_or(0));
+        let p = resolve_ep_progress(progress, eid, ep_var_ids.get(&(sn, raw_n)).map(|v| v.as_slice()));
+        if let Some(t) = p["t"].as_i64() {
+            if t > last_t {
+                last_t = t;
+                let dur = p["dur"].as_f64().unwrap_or(0.0);
+                let pos = p["pos"].as_f64().unwrap_or(0.0);
+                let completed = dur > 0.0 && (pos / dur) >= util::COMPLETE_RATIO;
+                next_up = if completed {
+                    playable.get(ix + 1).cloned().unwrap_or(Value::Null)
+                } else {
+                    e.clone()
+                };
+            }
+        }
+    }
+    if next_up.is_null() {
+        next_up = playable.first().cloned().unwrap_or(Value::Null);
+    }
+    next_up
+}
+
 async fn movie_detail(State(app): A, Path(id): Path<i64>) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
     let cat = app.catalog(); let Some(it) = cat.movie(id).cloned() else { return err(404, "not found") };
@@ -1424,7 +1543,15 @@ async fn movie_detail(State(app): A, Path(id): Path<i64>) -> Response {
     out["trailer"] = json!(trailer_of(d.as_ref(), &{ let t = it.trailer.clone(); if t.is_empty() { s(&i["youtube_trailer"]) } else { t } }));
     out["tagline"] = json!(s(&dd["tagline"])); out["best"] = variants.first().map(|v| v["id"].clone()).unwrap_or(json!(it.id)); out["variants"] = json!(variants);
     out["castIds"] = cast_ids(&dd); out["scores"] = extras::Omdb::ratings(&app, &imdb).await;
-    let (watched, in_list, resume, my) = app.state.read(|st| (st["watched"].get(format!("movie:{}", tm.clone().unwrap_or_default())).is_some(), st["list"].get(format!("m:{}", it.id)).is_some(), st["progress"][format!("m:{}", it.id)]["pos"].as_f64().unwrap_or(0.0), tm.as_ref().and_then(|t| st["ratings"][format!("movie:{t}")]["v"].as_i64()).unwrap_or(0)));
+    let (watched, in_list, resume, my, ufc_spoiler_free) = app.state.read(|st| (
+        st["watched"].get(format!("movie:{}", tm.clone().unwrap_or_default())).is_some(),
+        st["list"].get(format!("m:{}", it.id)).is_some(),
+        st["progress"][format!("m:{}", it.id)]["pos"].as_f64().unwrap_or(0.0),
+        tm.as_ref().and_then(|t| st["ratings"][format!("movie:{t}")]["v"].as_i64()).unwrap_or(0),
+        st["prefs"]["ufcSpoilerFree"].as_bool().unwrap_or(false),
+    ));
+    let movie_cat_name = cat.cat_name("movie", &it.cat);
+    apply_ufc_spoiler_mask(&mut out, &it.title, &movie_cat_name, ufc_spoiler_free);
     out["watched"] = json!(watched); out["inList"] = json!(in_list); out["tmdb"] = json!(it.tmdb); out["imdb"] = json!(imdb); out["myRating"] = json!(my); out["resume"] = json!(resume); out["similar"] = json!(similar);
     out["extSub"] = json!(extsubs::cached_vtt(&app, &format!("m:{}", it.id)));
     let m_meta = app.meta_of(&it);
@@ -1586,17 +1713,8 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
         let eps: Vec<Value> = raw_eps.into_iter().map(|(e, ep_cat_name)| {
             let eid = util::i(&e["id"]); let ekey = format!("e:{eid}");
             let raw_ep_num = util::i(&e["episode_num"]);
-            // Check canonical progress key first, then any variant episode ID for this (season, raw_ep_num)
-            let p = if !progress[&ekey].is_null() {
-                &progress[&ekey]
-            } else {
-                ep_var_ids.get(&(sn, raw_ep_num))
-                    .and_then(|ids| ids.iter().find_map(|&vid| {
-                        let k = format!("e:{vid}");
-                        (!progress[&k].is_null()).then_some(&progress[&k])
-                    }))
-                    .unwrap_or(&Value::Null)
-            };
+            // Check canonical progress key and any variant episode IDs for this (season, raw_ep_num)
+            let p = resolve_ep_progress(&progress, eid, ep_var_ids.get(&(sn, raw_ep_num)).map(|v| v.as_slice()));
             let abs_ep = if sn > 0 {
                 running_seq += 1;
                 let a = if sequential_abs {
@@ -1727,12 +1845,7 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
     let playable: Vec<Value> = if is_anime {
         flat.iter().filter(|e| e["dub"] != "no" && (!skip_filler || e["filler"] != "filler")).cloned().collect()
     } else { flat.clone() };
-    let mut next_up = Value::Null; let mut last_t = 0;
-    for (ix, e) in playable.iter().enumerate() {
-        let p = &progress[format!("e:{}", e["id"])];
-        if let Some(t) = p["t"].as_i64() { if t > last_t { last_t = t; let dur = p["dur"].as_f64().unwrap_or(1.0); next_up = if p["pos"].as_f64().unwrap_or(0.0) / dur > 0.94 { playable.get(ix + 1).cloned().unwrap_or(Value::Null) } else { e.clone() }; } }
-    }
-    if next_up.is_null() { next_up = playable.first().cloned().unwrap_or(Value::Null); }
+    let next_up = compute_next_up(&playable, &progress, &ep_var_ids);
     let cleared_new = app.state.with(|st| {
         st["newEps"].as_object_mut().and_then(|m| m.remove(&sid)).is_some()
     });
@@ -1872,7 +1985,7 @@ pub(crate) async fn progress(State(app): A, Json(b): Json<Value>) -> Response {
         }
     });
     if b["historyKind"].is_string() { app.memo.remove_prefix("foryou"); app.memo.remove_prefix("dna"); }
-    if d > 0.0 && p / d > 0.9 { sync::finished(&app, &key, &b["item"], &b["tmdb"]); app.memo.remove_prefix("dna"); app.memo.remove_prefix("radar"); }
+    if d > 0.0 && p / d >= util::COMPLETE_RATIO { sync::finished(&app, &key, &b["item"], &b["tmdb"]); app.memo.remove_prefix("dna"); app.memo.remove_prefix("radar"); }
     app.state.save(); j(json!({ "ok": true }))
 }
 async fn list(State(app): A, Json(b): Json<Value>) -> Response {
@@ -1886,6 +1999,244 @@ async fn fav(State(app): A, Json(b): Json<Value>) -> Response {
     let key = s(&b["key"]);
     app.state.with(|st| if b["on"].as_bool().unwrap_or(false) { st["favs"][&key] = json!({ "item": b["item"], "t": now_ms() }); } else if let Some(m) = st["favs"].as_object_mut() { m.remove(&key); });
     app.state.save(); j(json!({ "ok": true }))
+}
+
+// ---------------------------------------------------------------- shared scene bookmarks
+const MAX_BOOKMARKS_PER_KEY: usize = 30;
+const MAX_BOOKMARKS_TOTAL: usize = 200;
+const MAX_BOOKMARK_LABEL_CHARS: usize = 120;
+const MAX_BOOKMARK_ID_CHARS: usize = 64;
+const MAX_BOOKMARK_KEY_CHARS: usize = 64;
+
+fn is_valid_bookmark_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_BOOKMARK_KEY_CHARS
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
+fn fmt_bookmark_time(secs: i64) -> String {
+    let s = secs.max(0);
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    let r = s % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{r:02}")
+    } else {
+        format!("{m}:{r:02}")
+    }
+}
+
+/// Sanitize one bookmark to metadata-only fields (`id`, `t`, `label`, `created`), stripping base64 thumbs.
+fn sanitize_bookmark_entry(raw: &Value, fallback_now: i64, seq: usize) -> Option<Value> {
+    let t_f = raw["t"].as_f64().or_else(|| raw["pos"].as_f64())?;
+    if !t_f.is_finite() || t_f < 0.0 {
+        return None;
+    }
+    let t = t_f.round() as i64;
+    let raw_id = s(&raw["id"]).trim().to_string();
+    let id = if !raw_id.is_empty()
+        && raw_id.len() <= MAX_BOOKMARK_ID_CHARS
+        && raw_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+    {
+        raw_id
+    } else {
+        format!("bm_{:x}_{t}_{seq}", fallback_now)
+    };
+    let raw_label = s(&raw["label"]).trim().to_string();
+    let label: String = if raw_label.is_empty() || raw_label.starts_with("data:") {
+        format!("Scene at {}", fmt_bookmark_time(t))
+    } else {
+        raw_label.chars().take(MAX_BOOKMARK_LABEL_CHARS).collect()
+    };
+    let created = raw["created"].as_i64().filter(|&x| x > 0).unwrap_or(fallback_now);
+    Some(json!({ "id": id, "t": t, "label": label, "created": created }))
+}
+
+fn trim_per_key_bookmarks(arr: &mut Vec<Value>) {
+    if arr.len() > MAX_BOOKMARKS_PER_KEY {
+        // Keep the newest MAX_BOOKMARKS_PER_KEY entries by `created`, then sort by timestamp `t`.
+        arr.sort_by(|a, b| b["created"].as_i64().unwrap_or(0).cmp(&a["created"].as_i64().unwrap_or(0)));
+        arr.truncate(MAX_BOOKMARKS_PER_KEY);
+    }
+    arr.sort_by_key(|x| x["t"].as_i64().unwrap_or(0));
+}
+
+fn enforce_bookmarks_cap(map: &mut serde_json::Map<String, Value>, preferred_key: Option<&str>) {
+    map.retain(|_, v| v.as_array().map_or(false, |a| !a.is_empty()));
+    for v in map.values_mut() {
+        if let Some(arr) = v.as_array_mut() {
+            trim_per_key_bookmarks(arr);
+        }
+    }
+    let mut total: usize = map.values().filter_map(|v| v.as_array()).map(|a| a.len()).sum();
+    while total > MAX_BOOKMARKS_TOTAL {
+        // Prefer evicting oldest bookmark from non-preferred keys first; fall back to preferred key if needed.
+        let mut victim: Option<(String, usize, i64)> = None;
+        for pass in 0..2 {
+            for (k, v) in map.iter() {
+                if pass == 0 && preferred_key == Some(k.as_str()) {
+                    continue;
+                }
+                if let Some(arr) = v.as_array() {
+                    for (idx, bm) in arr.iter().enumerate() {
+                        let c = bm["created"].as_i64().unwrap_or(0);
+                        if victim.as_ref().map_or(true, |cur| c < cur.2) {
+                            victim = Some((k.clone(), idx, c));
+                        }
+                    }
+                }
+            }
+            if victim.is_some() {
+                break;
+            }
+        }
+        let Some((vk, vidx, _)) = victim else { break };
+        if let Some(arr) = map.get_mut(&vk).and_then(|v| v.as_array_mut()) {
+            if vidx < arr.len() {
+                arr.remove(vidx);
+                total -= 1;
+            }
+            if arr.is_empty() {
+                map.remove(&vk);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn apply_bookmarks_post(st: &mut Value, b: &Value, now: i64) -> Result<Value, &'static str> {
+    let key = s(&b["key"]).trim().to_string();
+    if !is_valid_bookmark_key(&key) {
+        return Err("invalid media key");
+    }
+    if !st["bookmarks"].is_object() {
+        st["bookmarks"] = json!({});
+    }
+    let map = st["bookmarks"].as_object_mut().unwrap();
+    if let Some(raw_list) = b.get("bookmarks").and_then(|v| v.as_array()) {
+        // Bulk sync mode (used by Web Theater Dock saveBookmarks)
+        let mut clean: Vec<Value> = Vec::new();
+        for (idx, raw) in raw_list.iter().enumerate() {
+            let Some(bm) = sanitize_bookmark_entry(raw, now, idx) else { continue };
+            let id = s(&bm["id"]);
+            let t = bm["t"].as_i64().unwrap_or(0);
+            clean.retain(|x| s(&x["id"]) != id && (x["t"].as_i64().unwrap_or(-10) - t).abs() > 2);
+            clean.push(bm);
+        }
+        trim_per_key_bookmarks(&mut clean);
+        if clean.is_empty() {
+            map.remove(&key);
+        } else {
+            map.insert(key.clone(), Value::Array(clean));
+        }
+        enforce_bookmarks_cap(map, Some(&key));
+        let final_list = map.get(&key).cloned().unwrap_or_else(|| json!([]));
+        Ok(json!({ "ok": true, "key": key, "bookmarks": final_list }))
+    } else {
+        // Single bookmark upsert mode (used by mpv tv_osd.lua, Phone Remote, or direct API)
+        let Some(bm) = sanitize_bookmark_entry(b, now, 0) else {
+            return Err("missing or invalid timestamp t");
+        };
+        let id = s(&bm["id"]);
+        let t = bm["t"].as_i64().unwrap_or(0);
+        let entry = map.entry(key.clone()).or_insert_with(|| json!([]));
+        if !entry.is_array() {
+            *entry = json!([]);
+        }
+        let arr = entry.as_array_mut().unwrap();
+        arr.retain(|x| s(&x["id"]) != id && (x["t"].as_i64().unwrap_or(-10) - t).abs() > 2);
+        arr.push(bm.clone());
+        trim_per_key_bookmarks(arr);
+        enforce_bookmarks_cap(map, Some(&key));
+        let final_list = map.get(&key).cloned().unwrap_or_else(|| json!([]));
+        Ok(json!({ "ok": true, "key": key, "bookmark": bm, "bookmarks": final_list }))
+    }
+}
+
+fn apply_bookmarks_delete(st: &mut Value, id: &str, key_filter: Option<&str>) -> (bool, Option<String>) {
+    let Some(map) = st["bookmarks"].as_object_mut() else {
+        return (false, None);
+    };
+    let mut deleted = false;
+    let mut matched_key: Option<String> = None;
+    let keys: Vec<String> = if let Some(k) = key_filter {
+        vec![k.to_string()]
+    } else {
+        map.keys().cloned().collect()
+    };
+    for k in keys {
+        let mut remove_key = false;
+        if let Some(arr) = map.get_mut(&k).and_then(|v| v.as_array_mut()) {
+            let before = arr.len();
+            arr.retain(|x| s(&x["id"]) != id);
+            if arr.len() < before {
+                deleted = true;
+                if matched_key.is_none() {
+                    matched_key = Some(k.clone());
+                }
+            }
+            if arr.is_empty() {
+                remove_key = true;
+            }
+        }
+        if remove_key {
+            map.remove(&k);
+        }
+    }
+    (deleted, matched_key)
+}
+
+async fn bookmarks_get(State(app): A, Query(q): Q) -> Response {
+    if let Some(key) = q.get("key").map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        if !is_valid_bookmark_key(key) {
+            return err(400, "invalid media key");
+        }
+        let list = app.state.read(|st| {
+            st["bookmarks"]
+                .get(key)
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+        });
+        return j(json!({ "ok": true, "key": key, "bookmarks": list }));
+    }
+    let (obj, total) = app.state.read(|st| {
+        let m = st["bookmarks"].as_object().cloned().unwrap_or_default();
+        let tot: usize = m.values().filter_map(|v| v.as_array()).map(|a| a.len()).sum();
+        (Value::Object(m), tot)
+    });
+    j(json!({ "ok": true, "bookmarks": obj, "total": total }))
+}
+
+async fn bookmarks_post(State(app): A, Json(b): Json<Value>) -> Response {
+    let now = now_ms();
+    let res = app.state.with(|st| apply_bookmarks_post(st, &b, now));
+    match res {
+        Ok(v) => {
+            app.state.save();
+            j(v)
+        }
+        Err(msg) => err(400, msg),
+    }
+}
+
+async fn bookmarks_delete(State(app): A, Path(id): Path<String>, Query(q): Q) -> Response {
+    let id = id.trim().to_string();
+    if id.is_empty() || id.len() > MAX_BOOKMARK_ID_CHARS {
+        return err(400, "invalid bookmark id");
+    }
+    let key_filter = q.get("key").map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+    if let Some(ref k) = key_filter {
+        if !is_valid_bookmark_key(k) {
+            return err(400, "invalid media key");
+        }
+    }
+    let (deleted, matched_key) = app.state.with(|st| apply_bookmarks_delete(st, &id, key_filter.as_deref()));
+    if deleted {
+        app.state.save();
+    }
+    j(json!({ "ok": true, "deleted": deleted, "id": id, "key": matched_key }))
 }
 
 // ---------------------------------------------------------------- playback
@@ -3047,5 +3398,156 @@ mod quality_tests {
         assert!(r4.contains("200"), "expected 200 for valid same-origin request, got: {r4}");
 
         srv.abort();
+    }
+
+    #[test]
+    fn ufc_spoiler_mask_hides_ufc_plot_and_ignores_non_ufc() {
+        let mut ufc = json!({
+            "overview": "Alex Pereira defeated Jamahal Hill via first-round knockout.",
+            "tagline": "KO in round 1",
+        });
+        // Disabled -> untouched
+        assert!(!apply_ufc_spoiler_mask(&mut ufc, "UFC 300: Pereira vs. Hill", "EN - UFC", false));
+        assert!(ufc["overview"].as_str().unwrap().contains("knockout"));
+
+        // Enabled on UFC replay -> masked
+        assert!(apply_ufc_spoiler_mask(&mut ufc, "UFC 300: Pereira vs. Hill", "EN - UFC", true));
+        assert!(!ufc["overview"].as_str().unwrap().contains("knockout"));
+        assert!(ufc["overview"].as_str().unwrap().contains("Spoiler-free"));
+        assert_eq!(ufc["tagline"], json!(""));
+        assert_eq!(ufc["spoilerMasked"], json!(true));
+
+        // Enabled on regular movie -> untouched
+        let mut movie = json!({
+            "overview": "A dramatic thriller about a heist.",
+            "tagline": "No one escapes.",
+        });
+        assert!(!apply_ufc_spoiler_mask(&mut movie, "Heat", "EN - ACTION", true));
+        assert_eq!(movie["overview"], json!("A dramatic thriller about a heist."));
+        assert!(movie.get("spoilerMasked").is_none());
+    }
+
+    #[test]
+    fn compute_next_up_uses_variant_progress_complete_ratio_and_zero_dur_guard() {
+        let playable = vec![
+            json!({ "id": 1001, "season": 1, "n": 1, "rawN": 1 }),
+            json!({ "id": 1002, "season": 1, "n": 2, "rawN": 2 }),
+            json!({ "id": 1003, "season": 1, "n": 3, "rawN": 3 }),
+        ];
+        let mut ep_var_ids: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+        ep_var_ids.insert((1, 1), vec![1001, 2001]);
+        ep_var_ids.insert((1, 2), vec![1002, 2002]);
+        ep_var_ids.insert((1, 3), vec![1003, 2003]);
+
+        // 1. Watched S01E02 on 4K variant ID 2002 at exactly COMPLETE_RATIO (0.90) -> advances to S01E03
+        let prog_variant_done = json!({
+            "e:1001": { "pos": 1000.0, "dur": 1000.0, "t": 100 },
+            "e:2002": { "pos": 900.0, "dur": 1000.0, "t": 200 },
+        });
+        let next = compute_next_up(&playable, &prog_variant_done, &ep_var_ids);
+        assert_eq!(next["id"].as_i64(), Some(1003));
+
+        // 2. Watched S01E02 variant at 0.89 (just below COMPLETE_RATIO) -> stays on S01E02
+        let prog_variant_mid = json!({
+            "e:2002": { "pos": 890.0, "dur": 1000.0, "t": 200 },
+        });
+        let next_mid = compute_next_up(&playable, &prog_variant_mid, &ep_var_ids);
+        assert_eq!(next_mid["id"].as_i64(), Some(1002));
+
+        // 3. Zero duration guard (dur == 0.0 must never divide-by-zero / treat as completed)
+        let prog_zero_dur = json!({
+            "e:2002": { "pos": 120.0, "dur": 0.0, "t": 300 },
+        });
+        let next_zero = compute_next_up(&playable, &prog_zero_dur, &ep_var_ids);
+        assert_eq!(next_zero["id"].as_i64(), Some(1002));
+    }
+
+    #[test]
+    fn bookmarks_crud_strips_thumbs_dedupes_and_enforces_200_cap() {
+        let mut st = json!({});
+
+        // Reject invalid keys
+        assert!(apply_bookmarks_post(&mut st, &json!({ "key": "../evil", "t": 10 }), 1000).is_err());
+        assert!(apply_bookmarks_post(&mut st, &json!({ "key": "", "t": 10 }), 1000).is_err());
+
+        // Single add strips base64 thumb and keeps metadata only
+        let r1 = apply_bookmarks_post(
+            &mut st,
+            &json!({
+                "key": "m:123",
+                "id": "bm1",
+                "t": 125.4,
+                "label": "Epic opening",
+                "thumb": "data:image/jpeg;base64,AAAA_GIANT_PAYLOAD",
+                "created": 1000
+            }),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(r1["bookmark"]["id"], json!("bm1"));
+        assert_eq!(r1["bookmark"]["t"], json!(125));
+        assert!(r1["bookmark"].get("thumb").is_none());
+        assert!(st["bookmarks"]["m:123"][0].get("thumb").is_none());
+
+        // Bulk sync replaces list cleanly and strips thumbs
+        let r2 = apply_bookmarks_post(
+            &mut st,
+            &json!({
+                "key": "e:456",
+                "bookmarks": [
+                    { "id": "b1", "t": 300, "label": "Plot twist", "thumb": "data:image/jpeg;base64,ZZZ", "created": 2000 },
+                    { "id": "b2", "t": 60, "label": "Intro", "created": 2001 }
+                ]
+            }),
+            2001,
+        )
+        .unwrap();
+        let arr = r2["bookmarks"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["t"], json!(60)); // sorted ascending by timestamp
+        assert_eq!(arr[1]["t"], json!(300));
+        assert!(arr[1].get("thumb").is_none());
+
+        // Delete by id without key filter finds and removes bookmark across keys
+        let (deleted, mkey) = apply_bookmarks_delete(&mut st, "b1", None);
+        assert!(deleted);
+        assert_eq!(mkey.as_deref(), Some("e:456"));
+        assert_eq!(st["bookmarks"]["e:456"].as_array().unwrap().len(), 1);
+
+        // Enforce 200 total bookmark cap across many keys
+        let mut big_st = json!({});
+        for k in 0..15 {
+            let key = format!("m:{k}");
+            let bms: Vec<Value> = (0..20)
+                .map(|j| json!({ "id": format!("b_{k}_{j}"), "t": j * 10, "label": "Scene", "created": (k * 100 + j) as i64 }))
+                .collect();
+            apply_bookmarks_post(&mut big_st, &json!({ "key": key, "bookmarks": bms }), 9999).unwrap();
+        }
+        let total: usize = big_st["bookmarks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|v| v.as_array())
+            .map(|a| a.len())
+            .sum();
+        assert_eq!(total, MAX_BOOKMARKS_TOTAL);
+        assert!(big_st["bookmarks"].get("m:14").is_some(), "most recently updated key preserved");
+    }
+
+    #[tokio::test]
+    async fn whisper_cancel_route_returns_ok_and_tmdb_test_key_does_not_mutate_config() {
+        let resp = extsubs_whisper_cancel().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let dir = std::env::temp_dir().join(format!("tv_rs_test_tmdb_{}", now_ms()));
+        let cfg_path = dir.join("config.json");
+        let cfg = Arc::new(store::Config::load(cfg_path.clone()));
+        cfg.set("tmdbKey", json!("existing-good-key"));
+        let http = reqwest::Client::new();
+        let tmdb = tmdb::Tmdb::new(cfg.clone(), http, dir.join("tmdb-cache.json"));
+        // Rejecting an empty candidate key must not touch persisted config
+        assert!(!tmdb.test_key("   ").await);
+        assert_eq!(cfg.str("tmdbKey"), "existing-good-key");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

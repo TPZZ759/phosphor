@@ -1,9 +1,30 @@
-' Starts the Phosphor server (hidden) if it isn't running, then opens the app window.
-' Respects data\deploying, avoids spawning duplicates if phosphor-server.exe is already starting,
-' and logs to unified data\server-rs.log.
+' Starts the Phosphor server via tv-watchdog.vbs if it isn't running, then opens the app window.
+' Delegates all server startup, locking, log rotation, and crash-loop protection to tv-watchdog.vbs.
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 dir = fso.GetParentFolderName(WScript.ScriptFullName)
+watchdog = dir & "\tv-watchdog.vbs"
+port = ReadPort()
+baseUrl = "http://127.0.0.1:" & port
+
+Function ReadPort()
+  ReadPort = 7878
+  cfgPath = dir & "\config.json"
+  If Not fso.FileExists(cfgPath) Then Exit Function
+  On Error Resume Next
+  Set ts = fso.OpenTextFile(cfgPath, 1, False)
+  txt = ts.ReadAll
+  ts.Close
+  Set re = New RegExp
+  re.Pattern = """port""\s*:\s*(\d+)"
+  re.IgnoreCase = True
+  Set m = re.Execute(txt)
+  If m.Count > 0 Then
+    p = CLng(m(0).SubMatches(0))
+    If p >= 1 And p <= 65535 Then ReadPort = p
+  End If
+  On Error GoTo 0
+End Function
 
 Function IsDeploying()
   IsDeploying = False
@@ -19,19 +40,11 @@ Function Up()
   On Error Resume Next
   Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
   http.setTimeouts 1000, 1000, 1500, 1500
-  http.open "GET", "http://127.0.0.1:7878/api/status", False
+  http.open "GET", baseUrl & "/api/status", False
   http.send
   If Err.Number = 0 Then
     If http.status = 200 Or http.status = 503 Then Up = True
   End If
-  On Error GoTo 0
-End Function
-
-Function ServerProcessExists()
-  ServerProcessExists = False
-  On Error Resume Next
-  Set wmi = GetObject("winmgmts:\\.\root\cimv2")
-  If wmi.ExecQuery("select * from Win32_Process where Name='phosphor-server.exe'").Count > 0 Then ServerProcessExists = True
   On Error GoTo 0
 End Function
 
@@ -42,28 +55,13 @@ Do While IsDeploying() And waited < 15
   waited = waited + 1
 Loop
 
-running = Up()
-
-If Not running Then
-  If ServerProcessExists() Then
-    ' Server is already starting up: wait up to 10s instead of spawning a duplicate
-    For i = 1 To 10
-      WScript.Sleep 1000
-      If Up() Then
-        running = True
-        Exit For
-      End If
-      If Not ServerProcessExists() Then Exit For
-    Next
-  End If
-
-  If Not running And Not IsDeploying() And Not ServerProcessExists() Then
+If Not Up() And Not IsDeploying() Then
+  If fso.FileExists(watchdog) Then
+    wscriptExe = sh.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\wscript.exe"
     sh.CurrentDirectory = dir
-    If fso.FileExists(dir & "\phosphor-server.exe") Then
-      sh.Run "cmd /c """ & dir & "\phosphor-server.exe"" >> data\server-rs.log 2>&1", 0, False
-    End If
-    ' Wait up to 10s for the newly started server to answer before opening the window
-    For i = 1 To 20
+    sh.Run """" & wscriptExe & """ """ & watchdog & """", 0, False
+    ' Wait up to 15s for the server started by tv-watchdog.vbs to answer before opening the window
+    For i = 1 To 30
       WScript.Sleep 500
       If Up() Then Exit For
     Next
@@ -73,7 +71,7 @@ End If
 edge = sh.ExpandEnvironmentStrings("%ProgramFiles(x86)%") & "\Microsoft\Edge\Application\msedge.exe"
 If Not fso.FileExists(edge) Then edge = sh.ExpandEnvironmentStrings("%ProgramFiles%") & "\Microsoft\Edge\Application\msedge.exe"
 If fso.FileExists(edge) Then
-  sh.Run """" & edge & """ --app=http://127.0.0.1:7878 --start-maximized", 1, False
+  sh.Run """" & edge & """ --app=" & baseUrl & " --start-maximized", 1, False
 Else
-  sh.Run "http://127.0.0.1:7878", 1, False
+  sh.Run baseUrl, 1, False
 End If
