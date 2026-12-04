@@ -74,7 +74,13 @@ pub fn latest_report(data_dir: &Path) -> Value {
 pub fn parse_log_health(log_text: &str) -> Value {
     let all_lines: Vec<&str> = log_text.lines().collect();
     let start = all_lines.len().saturating_sub(LOG_TAIL_LINES);
-    let tail = &all_lines[start..];
+    let mut tail = &all_lines[start..];
+    if let Some(boot_idx) = tail
+        .iter()
+        .rposition(|l| l.contains("TV running at http://") || l.contains("Phosphor running at http://"))
+    {
+        tail = &tail[boot_idx..];
+    }
 
     let mut slot_509_count: u64 = 0;
     let mut stall_count: u64 = 0;
@@ -290,6 +296,11 @@ fn read_log_tail(data_dir: &Path) -> String {
     text.into_owned()
 }
 
+fn lens_cache_key(kind: &str, id: &str) -> String {
+    let prefix = if matches!(kind, "s" | "tv" | "series") { "s" } else { "m" };
+    format!("{prefix}:{}", id.trim())
+}
+
 fn is_playback_idle(app: &App) -> bool {
     !app.stream.is_active()
         && !crate::spool::is_connected()
@@ -411,14 +422,14 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
         let mut pop_list: Vec<(f64, &'static str, String)> = Vec::new();
         for it in cat.en_series_items() {
             let id_str = it.id.to_string();
-            let lens_key = format!("series:{id_str}");
+            let lens_key = lens_cache_key("series", &id_str);
             if app.lens.cached_lens(&lens_key).is_none() {
                 pop_list.push((item_popularity_score(&db, it), "series", id_str));
             }
         }
         for it in cat.en_movie_items() {
             let id_str = it.id.to_string();
-            let lens_key = format!("movie:{id_str}");
+            let lens_key = lens_cache_key("movie", &id_str);
             if app.lens.cached_lens(&lens_key).is_none() {
                 pop_list.push((item_popularity_score(&db, it), "movie", id_str));
             }
@@ -475,7 +486,7 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
                 continue;
             }
             let id_str = raw_id.to_string();
-            let lens_key = format!("{kind}:{id_str}");
+            let lens_key = lens_cache_key(kind, &id_str);
             if app.lens.cached_lens(&lens_key).is_none() && seen_lens.insert((kind, id_str.clone()))
             {
                 lens_queue.push((kind, id_str));
@@ -502,7 +513,7 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
                 break;
             }
             let _ = crate::lens::analyze(&app, kind, &id, false).await;
-            let lens_key = format!("{kind}:{id}");
+            let lens_key = lens_cache_key(kind, &id);
             if app.lens.cached_lens(&lens_key).is_some() {
                 newly_analyzed_lens += 1;
             }
@@ -648,5 +659,15 @@ mod tests {
         assert!(warned.iter().any(|r| r["area"] == "provider-slots"));
         assert!(warned.iter().any(|r| r["area"] == "whisper-gpu"));
         assert!(warned.iter().any(|r| r["area"] == "enrichment"));
+    }
+
+    #[test]
+    fn parse_log_health_scopes_to_latest_boot_and_lens_key_matches_lens_cache() {
+        let log = "WARN slot: provider said 509 on old build\nprovider said 509 again\nTV running at http://localhost:7878\n[scene] ep=7 source=rust-gpu-av hw=cuda\n";
+        let health = parse_log_health(log);
+        assert_eq!(health["slot509Count"], json!(0));
+        assert_eq!(health["sceneAnalyzedLines"], json!(1));
+        assert_eq!(lens_cache_key("series", "42"), "s:42");
+        assert_eq!(lens_cache_key("movie", "9"), "m:9");
     }
 }
