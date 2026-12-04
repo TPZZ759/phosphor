@@ -250,6 +250,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
     let platform = get("platform").trim().to_string();
     let status = get("status").trim().to_lowercase();
     let uhd_only = get("uhd") == "1";
+    let high_substance = get("highSubstance") == "1";
     let kws: Vec<i64> = get("kw").split(',').filter_map(|x| x.trim().parse().ok()).collect();
     let langs: Vec<&str> = if lang == "nordic" { vec!["sv", "da", "no", "nb", "fi", "is"] } else { vec![lang.as_str()] };
     let seen = if get("unwatched") == "1" { Some(watched_set(app)) } else { None };
@@ -318,6 +319,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
         }
         let has_uhd = (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd);
         if uhd_only && !has_uhd { continue; }
+        if high_substance && !crate::anime::is_high_substance_item(app, it, Some(m)) { continue; }
         if !kws.is_empty() && !kws.iter().any(|k| m.kw.contains(k)) { continue; }
         if let Some(seen) = &seen { if seen.contains(&tkey) { continue; } }
         if !hide.is_empty() && hidden_by(&hide, &m.g, &m.l, &cat.cat_name(if is_tv { "series" } else { "movie" }, &it.cat), &m.kw, &su) { continue; }

@@ -191,7 +191,11 @@ function poster(it) {
   const k = remember(it);
   const img = it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy" onerror="this.remove()">` : '';
   const dur = it.k === 's' ? (it.seasons ? `${it.seasons}S` : '') : (it.runtime ? runtime(it.runtime) : '');
-  const subParts = [...(it.docTopics?.slice(0, 1) || it.genres?.slice(0, 2) || []), ...(it.platforms?.slice(0, 1) || [])];
+  const isAnimeCard = !!it.isAnime;
+  const subParts = isAnimeCard && (it.studio || it.demographic || it.sourceMat || it.sourceMaterial)
+    ? [it.studio, it.demographic, it.sourceMat || it.sourceMaterial, ...(it.genres?.slice(0, 1) || [])].filter(Boolean)
+    : [...(it.docTopics?.slice(0, 1) || it.genres?.slice(0, 2) || []), ...(it.platforms?.slice(0, 1) || [])];
+  const subScore = typeof it.substanceScore === 'number' ? it.substanceScore : (typeof it.substance === 'number' ? it.substance : null);
   const topLeft = it.dubStatus === 'yes'
     ? '<span class="badge-dub" title="Confirmed English dubbed audio">DUB</span>'
     : (it.isDoc && location.hash.indexOf('#/docs') !== 0 ? '<span class="badge-doc" title="Documentary">DOC</span>' : '');
@@ -201,7 +205,7 @@ function poster(it) {
     <div class="fallback">${esc(it.title)}</div>${img}
     ${topLeft}${qBadge}${upgBadge}${it.k === 'x' ? `<span class="badge-ext">${it.wanted ? '🔔 Alert set' : it.release && new Date(it.release) > Date.now() ? new Date(it.release).toLocaleDateString([], { day: 'numeric', month: 'short' }) : 'Not in library'}</span>` : ''}
     <div class="cap"><div class="cap-title">${esc(it.title)}</div>
-      <div class="cap-meta">${it.year ? `<span>${it.year}</span>` : ''}${it.rating ? `<span class="star" title="${it.votes ? `${it.votes.toLocaleString()} votes` : ''}">★ ${(+it.rating).toFixed(1)}</span>` : ''}${dur ? `<span>${esc(dur)}</span>` : ''}</div>
+      <div class="cap-meta">${it.year ? `<span>${it.year}</span>` : ''}${it.rating ? `<span class="star" title="${it.votes ? `${it.votes.toLocaleString()} votes` : ''}">★ ${(+it.rating).toFixed(1)}</span>` : ''}${dur ? `<span>${esc(dur)}</span>` : ''}${subScore !== null ? `<span class="badge-sub" title="Mind Lens Substance Score">🧠 ${Math.round(subScore)}</span>` : ''}</div>
       ${subParts.length ? `<div class="cap-sub">${esc(subParts.join(' · '))}</div>` : ''}
       ${it.tmdb ? `<div class="rate"><button data-rate="1" data-key="${k}" title="I like this" aria-label="Like">${I.up}</button><button data-rate="-1" data-key="${k}" title="Not for me (hide it)" aria-label="Not for me">${I.down}</button></div>` : ''}</div>
   </div>`;
@@ -211,11 +215,14 @@ function richCard(it) {
   const k = remember(it);
   const img = it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy" onerror="this.remove()">` : '';
   const typeLabel = it.isDoc ? (it.k === 's' ? 'Docuseries' : 'Documentary') : it.isAnime ? (it.k === 's' ? 'Anime Series' : 'Anime Film') : (it.k === 's' ? 'Series' : 'Movie');
+  const subScore = typeof it.substanceScore === 'number' ? it.substanceScore : (typeof it.substance === 'number' ? it.substance : null);
+  const srcMat = it.sourceMat || it.sourceMaterial || '';
   const dataBits = [
     it.rating ? `<span class="star">★ ${(+it.rating).toFixed(1)}${it.votes ? ` <span class="votes">(${fmtVotes(it.votes)})</span>` : ''}</span>` : '',
     it.scores?.imdb ? `<span class="rc-sc">IMDb ${esc(it.scores.imdb)}</span>` : '',
     it.scores?.rt ? `<span class="rc-sc">${parseInt(it.scores.rt, 10) >= 60 ? '🍅' : '🤢'} ${esc(it.scores.rt)}</span>` : '',
     it.probedKbps ? `<span class="rc-sc">${Math.round(it.probedKbps / 1000)} Mbps${it.probedHdr ? ` · ${esc(it.probedHdr)}` : ''}</span>` : '',
+    subScore !== null ? `<span class="rc-sc badge-sub" title="Mind Lens Substance Score">🧠 Substance ${Math.round(subScore)}</span>` : '',
     it.k === 's' && it.seasons ? `<span>${it.seasons} season${it.seasons === 1 ? '' : 's'}${it.status ? ` · ${esc(it.status)}` : ''}</span>` : (it.runtime ? `<span>${runtime(it.runtime)}</span>` : ''),
     it.country ? `<span>${esc(countryName(it.country))}</span>` : '',
     it.lang ? `<span>${esc(langName(it.lang) || it.lang.toUpperCase())}</span>` : '',
@@ -223,6 +230,9 @@ function richCard(it) {
   ].filter(Boolean).join('');
   const tags = [
     ...(it.upgradeBadge ? [`<span class="rc-tag topic">${esc(it.upgradeBadge)}</span>`] : []),
+    ...(it.studio ? [`<span class="rc-tag plat">${esc(it.studio)}</span>`] : []),
+    ...(it.demographic ? [`<span class="rc-tag topic">${esc(it.demographic)}</span>`] : []),
+    ...(srcMat ? [`<span class="rc-tag">${esc(srcMat)}</span>`] : []),
     ...(it.docTopics || []).map((t) => `<span class="rc-tag topic">${esc(t)}</span>`),
     ...(it.genres || []).filter((g) => !(it.isDoc && g === 'Documentary')).slice(0, 5).map((g) => `<span class="rc-tag">${esc(g)}</span>`),
     ...(it.platforms || []).slice(0, 3).map((p) => `<span class="rc-tag plat">${esc(p)}</span>`),
@@ -642,6 +652,7 @@ async function pageBrowse(kind) {
   const hubBar = `<div class="hub-bar">
     <a class="chip on" href="#/browse?kind=${bk}">Explore &amp; Filter All ${kind === 'movies' ? 'Movies' : 'Series'} →</a>
     <a class="chip sm" href="#/browse?kind=${bk}&uhd=1">4K Only</a>
+    <a class="chip sm" href="#/browse?kind=${bk}&highSubstance=1">🧠 High-Substance</a>
     ${quickGenres.map(([id, lab]) => `<a class="chip sm" href="#/browse?kind=${bk}&g=${id}">${esc(lab)}</a>`).join('')}
     ${quickPlats.map(([slug, lab]) => `<a class="chip sm" href="#/browse?kind=${bk}&platform=${slug}">${esc(lab)}</a>`).join('')}
     <button class="btn btn-ghost btn-sm" data-surprise="${bk}" style="margin-left:auto">🎲 Pick for me</button>
@@ -870,7 +881,16 @@ async function pageDocs() {
   drawBody();
 }
 
-let animeState = { mode: 'curated', kind: 'all', g: '', q: '', decade: '', rmin: '', platform: '', status: '', dub: '', noFiller: false, uhd: false, unwatched: false, sort: 'popular' };
+let animeState = { mode: 'curated', kind: 'all', g: '', q: '', decade: '', rmin: '', platform: '', status: '', dub: '', noFiller: false, uhd: false, unwatched: false, highSubstance: false, sort: 'popular' };
+function isHighSubstanceItem(it) {
+  if (!it) return false;
+  if (it.isBrainrot || it.brainrot) return false;
+  const br = typeof it.brainrotRisk === 'number' ? it.brainrotRisk : (typeof it.brainrot === 'number' ? it.brainrot : null);
+  if (br !== null && br >= 60) return false;
+  const sub = typeof it.substanceScore === 'number' ? it.substanceScore : (typeof it.substance === 'number' ? it.substance : null);
+  if (sub !== null && sub < 55) return false;
+  return true;
+}
 async function pageAnime() {
   const my = routeGen;
   const d = await apiCached('/api/anime', 120000).catch(() => ({}));
@@ -881,7 +901,8 @@ async function pageAnime() {
       <div class="banner">${I.info}<span><b>Server update queued.</b> Once the update swaps in, press <b>Ctrl+R</b> to load everything.</span></div></div>`;
     return;
   }
-  const heroItems = d.hero || [];
+  const rawHero = d.hero || [];
+  const heroItems = animeState.highSubstance ? (rawHero.filter(isHighSubstanceItem).length ? rawHero.filter(isHighSubstanceItem) : rawHero) : rawHero;
   const gCnt = d.genres || {};
   const anGenres = [['', 'All genres'], ['10759', 'Action & Shonen'], ['10765', 'Fantasy & Sci-Fi'], ['18', 'Drama'], ['35', 'Comedy'], ['9648', 'Mystery'], ['80', 'Crime & Dark']];
   const platList = (d.platforms || []).length
@@ -893,6 +914,11 @@ async function pageAnime() {
   const vmode = getViewMode();
   const totalCnt = d.counts?.total ?? ((d.counts?.series || 0) + (d.counts?.movies || 0));
   const skipMatched = d.skipStats?.matched || 0;
+  const sceneAnalyzed = d.sceneStats?.analyzedCount ?? 0;
+  const lensAnalyzed = d.lensStats?.analyzedCount ?? 0;
+  const sceneLensLabel = (sceneAnalyzed > 0 || lensAnalyzed > 0)
+    ? `⚡ GPU Scene-Skip (${sceneAnalyzed.toLocaleString()}) · Lens (${lensAnalyzed.toLocaleString()})`
+    : (skipMatched > 0 ? '⚡ GPU Scene-Skip & Lens' : '');
   view.innerHTML = heroHTML(heroItems) + `<div class="rows">
     <div class="anime-bar">
       <div class="anime-bar-row">
@@ -902,8 +928,9 @@ async function pageAnime() {
           <button class="chip ${animeState.mode === 'grid' && animeState.kind === 'tv' ? 'on' : ''}" data-amode="tv">Series <span class="chip-cnt">${d.counts?.series || 0}</span></button>
           <button class="chip ${animeState.mode === 'grid' && animeState.kind === 'movie' ? 'on' : ''}" data-amode="movie">Movies <span class="chip-cnt">${d.counts?.movies || 0}</span></button>
         </div>
+        <button type="button" class="chip substance-pill ${animeState.highSubstance ? 'on' : ''}" id="aHighSub" title="Filter for high-substance anime and hide repetitive brainrot">🧠 High-Substance / No Brainrot</button>
         <input type="search" class="explore-search" id="aQuery" placeholder="Search anime by title, plot, genre…" value="${esc(animeState.q)}">
-        ${skipMatched > 0 ? `<span class="pill plat" title="AniSkip + IntroDB + TheIntroDB auto-skip active for OP, Recap & ED">⚡ Auto-Skip Active</span>` : ''}
+        ${sceneLensLabel ? `<span class="pill plat gpu-scene" title="Live GPU Scene-Skip &amp; Mind Lens coverage">${esc(sceneLensLabel)}</span>` : ''}
         <button class="btn btn-ghost btn-sm" data-surprise="anime">🎲 Pick anime</button>
         ${viewToggleHTML(vmode)}
       </div>
@@ -941,11 +968,13 @@ async function pageAnime() {
     if (animeState.uhd) q.set('uhd', '1');
     if (animeState.unwatched) q.set('unwatched', '1');
     if (animeState.noFiller) q.set('noFiller', '1');
+    if (animeState.highSubstance) q.set('highSubstance', '1');
     return q;
   };
   const syncActive = () => {
     $$('[data-amode]').forEach((b) => b.classList.toggle('on', b.dataset.amode === 'curated' ? animeState.mode === 'curated' : (animeState.mode === 'grid' && animeState.kind === b.dataset.amode)));
     $$('[data-ag]').forEach((b) => b.classList.toggle('on', animeState.mode === 'grid' && animeState.g === b.dataset.ag));
+    if ($('#aHighSub')) $('#aHighSub').classList.toggle('on', !!animeState.highSubstance);
   };
   const grid = createCatalogGrid({
     bodySel: '#animeBody', metaId: 'animeMeta', itemsId: 'animeItems', sentinelSel: '#animeMore',
@@ -966,7 +995,10 @@ async function pageAnime() {
     const body = $('#animeBody'); if (!body) return;
     if (animeState.mode === 'curated') {
       grid.pause();
-      body.innerHTML = (d.rows || []).map(renderRow).join('') || '<div class="empty">No anime found in your library yet.</div>';
+      const rows = animeState.highSubstance
+        ? (d.rows || []).map((r) => ({ ...r, items: (r.items || []).filter(isHighSubstanceItem) })).filter((r) => r.items.length)
+        : (d.rows || []);
+      body.innerHTML = rows.map(renderRow).join('') || '<div class="empty">No anime found in your library yet.</div>';
       wireRows();
       return;
     }
@@ -979,6 +1011,19 @@ async function pageAnime() {
     syncActive(); drawBody();
   }));
   $$('[data-ag]').forEach((b) => (b.onclick = () => { animeState.mode = 'grid'; animeState.g = b.dataset.ag; syncActive(); drawBody(); }));
+  $('#aHighSub').onclick = () => {
+    animeState.highSubstance = !animeState.highSubstance;
+    animeState.mode = 'grid';
+    syncActive();
+    const curHero = $('.hero', view);
+    if (curHero) {
+      const filteredHero = animeState.highSubstance ? (rawHero.filter(isHighSubstanceItem).length ? rawHero.filter(isHighSubstanceItem) : rawHero) : rawHero;
+      stopHero();
+      curHero.outerHTML = heroHTML(filteredHero);
+      wireHero(filteredHero, (i, h) => h.k === 'm' ? 'Acclaimed Anime Film' : h.year >= 2024 ? `New & Trending Anime · ${h.year}` : `#${i + 1} Trending Anime`);
+    }
+    drawBody();
+  };
   $('#aQuery').oninput = debounce((e) => { animeState.q = e.target.value; if (animeState.q.trim() || animeState.mode === 'grid') { animeState.mode = 'grid'; syncActive(); drawBody(); } }, 220);
   $('#aPlat').onchange = (e) => { animeState.platform = e.target.value; animeState.mode = 'grid'; syncActive(); drawBody(); };
   $('#aStatus').onchange = (e) => { animeState.status = e.target.value; animeState.mode = 'grid'; syncActive(); drawBody(); };
@@ -989,7 +1034,7 @@ async function pageAnime() {
   $('#aUhd').onchange = (e) => { animeState.uhd = e.target.checked; animeState.mode = 'grid'; syncActive(); drawBody(); };
   $('#aUnw').onchange = (e) => { animeState.unwatched = e.target.checked; animeState.mode = 'grid'; syncActive(); drawBody(); };
   $('#aSort').onchange = (e) => { animeState.sort = e.target.value; animeState.mode = 'grid'; syncActive(); drawBody(); };
-  $('#aReset').onclick = () => { animeState = { mode: 'curated', kind: 'all', g: '', q: '', decade: '', rmin: '', platform: '', status: '', dub: '', noFiller: false, uhd: false, unwatched: false, sort: 'popular' }; pageAnime(); };
+  $('#aReset').onclick = () => { animeState = { mode: 'curated', kind: 'all', g: '', q: '', decade: '', rmin: '', platform: '', status: '', dub: '', noFiller: false, uhd: false, unwatched: false, highSubstance: false, sort: 'popular' }; pageAnime(); };
   grid.wireViewToggle(view);
   drawBody();
 }
@@ -1939,6 +1984,7 @@ async function pageBrowseAll(qs) {
         ${sel('fSort', SORTS_DEEP, p.sort)}
         <label class="tog"><input type="checkbox" id="fUnw" ${p.unwatched === '1' ? 'checked' : ''}> Unwatched</label>
         <label class="tog"><input type="checkbox" id="fUhd" ${p.uhd === '1' ? 'checked' : ''}> 4K only</label>
+        <label class="tog"><input type="checkbox" id="fHighSub" ${p.highSubstance === '1' ? 'checked' : ''}> 🧠 High-Substance / No Brainrot</label>
         ${(p.kind === 'movie' || p.kind === 'tv') ? '<button class="btn btn-ghost btn-sm" id="fSave">Save as row</button>' : ''}
         <button class="btn btn-ghost btn-sm" id="fReset">Reset</button></div>
       ${saved.filter((r) => r.kind === p.kind).length ? `<div class="saved-rows">Saved rows: ${saved.filter((r) => r.kind === p.kind).map((r) => `<span class="chip sm saved"><a href="#/browse?${new URLSearchParams({ ...r.params, kind: r.kind })}">${esc(r.name)}</a><button data-unsave="${r.id}" title="Remove">×</button></span>`).join('')}</div>` : ''}
@@ -1960,6 +2006,7 @@ async function pageBrowseAll(qs) {
     if ($('#fStatus')?.value) q.status = $('#fStatus').value;
     if ($('#fLang')?.value) q.lang = $('#fLang').value;
     if ($('#fUnw').checked) q.unwatched = '1'; if ($('#fUhd').checked) q.uhd = '1';
+    if ($('#fHighSub')?.checked) q.highSubstance = '1';
     return q;
   };
   let curQ = params();
@@ -1992,7 +2039,7 @@ async function pageBrowseAll(qs) {
   $$('[data-bt]').forEach((b) => (b.onclick = () => { const id = b.dataset.bt; tsel.has(id) ? tsel.delete(id) : tsel.add(id); b.classList.toggle('on'); go(params()); }));
   if ($('#fGmode')) $('#fGmode').onclick = () => { gmodeAll = !gmodeAll; $('#fGmode').classList.toggle('on', gmodeAll); $('#fGmode').textContent = `Match: ${gmodeAll ? 'ALL genres' : 'ANY genre'}`; go(params()); };
   $('#fQuery').oninput = debounce(() => go(params()), 220);
-  for (const id of ['fPlat', 'fCountry', 'fDecade', 'fRating', 'fVotes', 'fRuntime', 'fStatus', 'fLang', 'fSort', 'fUnw', 'fUhd']) if ($('#' + id)) $('#' + id).onchange = () => go(params());
+  for (const id of ['fPlat', 'fCountry', 'fDecade', 'fRating', 'fVotes', 'fRuntime', 'fStatus', 'fLang', 'fSort', 'fUnw', 'fUhd', 'fHighSub']) if ($('#' + id)) $('#' + id).onchange = () => go(params());
   grid.wireViewToggle(view);
   $('#fReset').onclick = () => { location.hash = `#/browse?kind=${p.kind}`; };
   if ($('#fSave')) $('#fSave').onclick = async () => {
@@ -2794,6 +2841,128 @@ window.addEventListener('popstate', () => {
 });
 const PLAYER_STATE = { open: false };
 
+const LENS_CACHE = new Map();
+async function fetchLens(k, id, force = false) {
+  const key = `${k}:${id}`;
+  if (!force && LENS_CACHE.has(key)) return LENS_CACHE.get(key);
+  const res = await api(`/api/lens/${encodeURIComponent(k)}/${encodeURIComponent(id)}${force ? '?force=1' : ''}`);
+  if (res && !res.error) LENS_CACHE.set(key, res);
+  return res;
+}
+function lensFramingCls(risk) {
+  const r = String(risk || 'low').toLowerCase();
+  if (/elev|high/.test(r)) return 'elevated';
+  if (/mod|med/.test(r)) return 'moderate';
+  return 'low';
+}
+function lensStanceInfo(stance) {
+  const s = String(stance || '').toLowerCase();
+  if (s === 'critical_examination' || s === 'educational') return { cls: 'stance-critical', label: 'Critical Examination' };
+  if (s === 'commercial_incentive' || s === 'persuasion_risk') return { cls: 'stance-commercial', label: s === 'persuasion_risk' ? 'Persuasion Risk' : 'Commercial Incentive' };
+  return { cls: 'stance-implicit', label: 'Implicit Framing' };
+}
+function renderMindLensHtml(lens) {
+  const clamp100 = (v) => Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  const subScore = clamp100(lens.substanceScore ?? lens.substance ?? 0);
+  const brScore = clamp100(lens.brainrotRisk ?? lens.brainrot ?? 0);
+  const framingRaw = lens.manipulationLevel || lens.framingRisk || (Number(lens.manipulationRisk) >= 55 ? 'Elevated' : Number(lens.manipulationRisk) >= 32 ? 'Moderate' : 'Low');
+  const framing = framingRaw ? String(framingRaw).replace(/^./, (c) => c.toUpperCase()) : 'Low';
+  const framingCls = lensFramingCls(framing);
+  const framingPct = clamp100(lens.manipulationRisk ?? (framingCls === 'elevated' ? 85 : framingCls === 'moderate' ? 52 : 18));
+  const tierRaw = String(lens.tier || lens.engine || (lens.aiEnriched ? 'ai' : 'rust'));
+  const isAi = /ai|llm|gemini|enriched/i.test(tierRaw);
+  const tierLabel = lens.tierLabel || (isAi ? 'AI Enriched' : 'Rust Evidence Engine');
+  const srcObj = !Array.isArray(lens.sources) && lens.sources && typeof lens.sources === 'object' ? lens.sources : null;
+  const sources = Array.isArray(lens.sources)
+    ? lens.sources
+    : [
+        srcObj?.tmdb ? 'TMDB' : null,
+        srcObj?.anilist ? 'AniList' : null,
+        (srcObj?.wikipediaUrl || srcObj?.wikipediaTitle) ? 'Wikipedia' : null,
+        srcObj?.filler ? 'Filler Guide' : null,
+      ].filter(Boolean);
+  const verdict = lens.verdict || lens.headline || 'Evidence Briefing Ready';
+  const summary = lens.summary || '';
+  const studyBullets = Array.isArray(lens.humanNatureValue) ? lens.humanNatureValue
+    : Array.isArray(lens.humanNature) ? lens.humanNature
+    : Array.isArray(lens.humanNatureBullets) ? lens.humanNatureBullets
+    : Array.isArray(lens.studyValue) ? lens.studyValue : [];
+  const signals = Array.isArray(lens.signals) ? lens.signals
+    : Array.isArray(lens.framingSignals) ? lens.framingSignals
+    : Array.isArray(lens.subtext) ? lens.subtext : [];
+  const prod = lens.productionContext || lens.production || {};
+  const studios = Array.isArray(prod.studios) ? prod.studios : Array.isArray(lens.studios) ? lens.studios : (prod.studio ? [prod.studio] : []);
+  const demographic = prod.demographic || lens.demographic || '';
+  const sourceMat = prod.sourceMaterial || prod.sourceMat || lens.sourceMaterial || lens.sourceMat || '';
+  const fillerPct = prod.fillerPct ?? lens.fillerPct;
+  const prodBits = [
+    studios.length ? `<span><b>Studio${studios.length > 1 ? 's' : ''}:</b> ${esc(studios.join(', '))}</span>` : '',
+    demographic ? `<span><b>Demographic:</b> ${esc(demographic)}</span>` : '',
+    sourceMat ? `<span><b>Source:</b> ${esc(sourceMat)}</span>` : '',
+    typeof fillerPct === 'number' ? `<span><b>Filler:</b> ${Math.round(fillerPct)}%</span>` : '',
+  ].filter(Boolean);
+  const questions = (Array.isArray(lens.questions) ? lens.questions
+    : Array.isArray(lens.criticalQuestions) ? lens.criticalQuestions : []).slice(0, 3);
+
+  return `<div class="ml-hd">
+      <div class="ml-hd-l">
+        <span class="ml-title">🧠 Mind Lens · Pre-Watch Briefing</span>
+        <span class="ml-verdict">${esc(verdict)}</span>
+      </div>
+      <div class="ml-hd-r">
+        <span class="ml-tier ${isAi ? 'ai' : 'rust'}">${esc(tierLabel)}</span>
+        ${sources.map((src) => `<span class="ml-src">${esc(src)}</span>`).join('')}
+        <button type="button" class="btn btn-ghost btn-sm" id="dLensRefresh" title="Re-run Mind Lens analysis">↻ Refresh</button>
+      </div>
+    </div>
+    <div class="ml-gauges">
+      <div class="ml-gauge">
+        <div class="ml-g-top"><span>Substance Score</span><b>${subScore}<span>/100</span></b></div>
+        <div class="ml-bar"><i class="sub" style="width:${subScore}%"></i></div>
+      </div>
+      <div class="ml-gauge">
+        <div class="ml-g-top"><span>Brainrot Risk</span><b>${brScore}<span>/100</span></b></div>
+        <div class="ml-bar"><i class="br" style="width:${brScore}%"></i></div>
+      </div>
+      <div class="ml-gauge">
+        <div class="ml-g-top"><span>Framing Risk</span><b class="ml-fr ${framingCls}">${esc(framing)}</b></div>
+        <div class="ml-bar"><i class="fr ${framingCls}" style="width:${framingPct}%"></i></div>
+      </div>
+    </div>
+    ${summary ? `<p class="ml-summary">${esc(summary)}</p>` : ''}
+    ${studyBullets.length ? `<div class="ml-block"><h5>Human Nature Study Value</h5><ul class="ml-bullets">${studyBullets.map((b) => `<li>${esc(typeof b === 'string' ? b : (b.text || b.point || ''))}</li>`).join('')}</ul></div>` : ''}
+    ${signals.length ? `<div class="ml-block"><h5>Framing, Subtext &amp; Hidden Incentives (What &amp; Why)</h5><div class="ml-signals">${signals.map((sig) => {
+      const st = lensStanceInfo(sig.stance);
+      const evs = Array.isArray(sig.evidence) ? sig.evidence : sig.evidence ? [sig.evidence] : [];
+      return `<div class="ml-sig ${st.cls}">
+        <div class="ml-sig-hd"><span class="ml-sig-stance">${esc(st.label)}</span>${sig.title || sig.label ? `<b>${esc(sig.title || sig.label)}</b>` : ''}</div>
+        ${sig.what ? `<div class="ml-sig-row"><span>What:</span> ${esc(sig.what)}</div>` : ''}
+        ${sig.why ? `<div class="ml-sig-row"><span>Why:</span> ${esc(sig.why)}</div>` : ''}
+        ${evs.length ? `<div class="ml-evs">${evs.map((ev) => `<span class="ml-ev">${esc(ev)}</span>`).join('')}</div>` : ''}
+      </div>`;
+    }).join('')}</div></div>` : ''}
+    ${prodBits.length ? `<div class="ml-block"><h5>Production Context</h5><div class="ml-prod">${prodBits.join('')}</div></div>` : ''}
+    ${questions.length ? `<div class="ml-block"><h5>Critical Questions to Watch For</h5><ol class="ml-qs">${questions.map((q) => `<li>${esc(q)}</li>`).join('')}</ol></div>` : ''}`;
+}
+function renderMindLensCompactHtml(lens) {
+  const subScore = Math.max(0, Math.min(100, Math.round(Number(lens.substanceScore ?? lens.substance ?? 0))));
+  const brScore = Math.max(0, Math.min(100, Math.round(Number(lens.brainrotRisk ?? lens.brainrot ?? 0))));
+  const framing = String(lens.framingRisk || 'Low');
+  const framingCls = lensFramingCls(framing);
+  const sigs = Array.isArray(lens.signals) ? lens.signals : Array.isArray(lens.framingSignals) ? lens.framingSignals : [];
+  const topSig = sigs[0];
+  const topText = topSig ? [topSig.title || topSig.label, topSig.what || topSig.why].filter(Boolean).join(': ') : (lens.summary || '');
+  return `<div class="ml-compact">
+    <div class="ml-c-hd"><b>🧠 Mind Lens</b><span class="ml-c-verd">${esc(lens.verdict || lens.headline || 'Briefing')}</span></div>
+    <div class="ml-c-pills">
+      <span class="ml-c-pill sub">Substance ${subScore}/100</span>
+      <span class="ml-c-pill br">Brainrot ${brScore}/100</span>
+      <span class="ml-c-pill fr ${framingCls}">Framing: ${esc(framing)}</span>
+    </div>
+    ${topText ? `<div class="ml-c-sig">${esc(topText)}</div>` : ''}
+  </div>`;
+}
+
 async function openDetail(it) {
   if (!it) return;
   if (it.k === 'e') return resumeItem(it);
@@ -2857,11 +3026,28 @@ async function openDetail(it) {
         ${d.network ? `<div><b>Network:</b> ${esc(d.network)}${d.status ? ` · ${esc(d.status)}` : ''}</div>` : ''}
         ${!isSeries && d.variants?.length > 1 ? `<div><b>Versions:</b><div class="versions">${d.variants.map((v, i) => `<button class="chip ${i ? '' : 'on'}" data-variant="${v.id}" title="${esc(v.cat)}">${esc(v.label)}</button>`).join('')}</div></div>` : ''}
       </div></div>
+    <div class="sheet-section"><div id="dLens" class="mind-lens-panel"><div class="ml-hd"><div class="ml-hd-l"><span class="ml-title">🧠 Mind Lens · Pre-Watch Briefing</span><span class="muted">Analyzing narrative framing, incentives &amp; substance…</span></div></div><div class="skel" style="height:52px;border-radius:10px"></div></div></div>
     ${isSeries ? `<div class="sheet-section"><h3><span>Episodes <button class="btn btn-ghost btn-sm" id="seasonWatched" style="margin-left:10px">Mark season watched</button></span> ${d.seasons.length > 1 ? `<select class="sel" id="seasonSel">${d.seasons.map((s) => `<option value="${s.n}">${esc(s.name)}</option>`).join('')}</select>` : ''}</h3>${airBanner}<div class="episodes" id="eps"></div></div>` : ''}
     ${d.similar?.length ? `<div class="sheet-section"><h3>More Like This</h3><div class="more-grid">${d.similar.slice(0, 12).map(poster).join('')}</div></div>` : ''}
   </div>`, { sameModal: true });
 
   let variant = d.best ?? d.id;
+  const loadLens = async (force = false) => {
+    const box = $('#dLens', modal); if (!box) return;
+    if (force) box.innerHTML = `<div class="ml-hd"><div class="ml-hd-l"><span class="ml-title">🧠 Mind Lens · Pre-Watch Briefing</span><span class="muted">Refreshing analysis…</span></div></div><div class="skel" style="height:52px;border-radius:10px"></div>`;
+    try {
+      const lens = await fetchLens(d.k, d.id, force);
+      if (modal.hidden || myModal !== modalGen || !box.isConnected) return;
+      if (!lens || lens.error) throw new Error(lens?.error || 'Unavailable');
+      box.innerHTML = renderMindLensHtml(lens);
+      $('#dLensRefresh', box)?.addEventListener('click', () => loadLens(true));
+    } catch {
+      if (modal.hidden || myModal !== modalGen || !box.isConnected) return;
+      box.innerHTML = `<div class="ml-hd"><div class="ml-hd-l"><span class="ml-title">🧠 Mind Lens · Pre-Watch Briefing</span><span class="muted">Briefing unavailable for this title yet.</span></div><div class="ml-hd-r"><button type="button" class="btn btn-ghost btn-sm" id="dLensRefresh">↻ Retry</button></div></div>`;
+      $('#dLensRefresh', box)?.addEventListener('click', () => loadLens(true));
+    }
+  };
+  loadLens(false);
   $$('[data-variant]', modal).forEach((b) => (b.onclick = () => { variant = +b.dataset.variant; $$('[data-variant]', modal).forEach((x) => x.classList.toggle('on', x === b)); }));
   if ($('#dCamWatch')) $('#dCamWatch').onclick = async () => {
     await post('/api/wanted', { mt: isSeries ? 'tv' : 'movie', tmdb: d.tmdb, on: true, title: d.title, poster: d.poster || '', year: d.year || null }).catch(() => {});
@@ -3044,7 +3230,7 @@ function playMovie(d, id, resume) {
   Player.open({
     kind: 'movie', id, ext: v.ext || '', title: d.title, sub: [d.year, d.runtime ? runtime(d.runtime) : ''].filter(Boolean).join(' · '),
     resume: resume || 0, duration: d.duration || 0, isAnime: !!d.isAnime,
-    progressKey: `m:${d.id}`, tmdb: d.tmdb, imdb: d.imdb || '', extSub: d.extSub || null, historyKind: 'm', historyTitle: d.title,
+    progressKey: `m:${d.id}`, key: `m:${d.id}`, tmdb: d.tmdb, imdb: d.imdb || '', extSub: d.extSub || null, historyKind: 'm', historyTitle: d.title,
     item: { k: 'm', id: d.id, title: d.title, year: d.year, poster: d.poster, backdrop: d.backdrop },
     label: v.label, cat: v.cat || '', catId: v.catId || '', subMarket: !!v.subMarket,
     uhd: !!v.uhd, dv: !!v.dv, hdr: !!v.hdr,
@@ -3058,12 +3244,12 @@ function playEpisode(d, flat, ep, resume, extra = {}) {
   const nxt = flat.slice(idx + 1).find((x) => (!d.isAnime || x.dub !== 'no') && (!d.isAnime || !d.skipFiller || x.filler !== 'filler')) || null;
   const prv = idx > 0 ? [...flat.slice(0, idx)].reverse().find((x) => (!d.isAnime || x.dub !== 'no') && (!d.isAnime || !d.skipFiller || x.filler !== 'filler')) || null : null;
   Player.open({
-    kind: 'series', id: ep.id, ext: ep.ext, sid: d.id, season: ep.season, epn: ep.n, rawN: ep.rawN ?? ep.n, abs: ep.abs || 0, title: d.title, sub: `S${ep.season}:E${ep.n} · ${ep.title}`,
+    kind: 'series', id: ep.id, ext: ep.ext, sid: d.id, season: ep.season, epn: ep.n, epNum: ep.n, rawN: ep.rawN ?? ep.n, abs: ep.abs || 0, title: d.title, seriesTitle: d.title, sub: `S${ep.season}:E${ep.n} · ${ep.title}`,
     resume: resume || 0, duration: ep.duration || 0, isAnime: !!d.isAnime, allowSubOnly: !!extra.allowSubOnly,
-    progressKey: `e:${ep.id}`, tmdb: d.tmdb, imdb: d.imdb || '', extSub: ep.extSub || null, historyKind: 's', historyTitle: d.title,
+    progressKey: `e:${ep.id}`, key: `e:${ep.id}`, tmdb: d.tmdb, imdb: d.imdb || '', extSub: ep.extSub || null, historyKind: 's', historyTitle: d.title,
     item: { k: 'e', id: ep.id, sid: d.id, title: d.title, sub: `S${ep.season}:E${ep.n} · ${ep.title}`, backdrop: ep.still || d.backdrop, poster: d.poster },
     prev: prv ? { label: `S${prv.season}:E${prv.n} · ${prv.title}`, go: () => playEpisode(d, flat, prv, 0) } : null,
-    next: nxt ? { id: nxt.id, ext: nxt.ext || '', sid: d.id, season: nxt.season, epn: nxt.n, rawN: nxt.rawN ?? nxt.n, label: `S${nxt.season}:E${nxt.n} · ${nxt.title}`, still: nxt.still, go: () => playEpisode(d, flat, nxt, nxt.progress < 0.94 ? nxt.resume : 0) } : null,
+    next: nxt ? { id: nxt.id, ext: nxt.ext || '', sid: d.id, season: nxt.season, epn: nxt.n, epNum: nxt.n, rawN: nxt.rawN ?? nxt.n, label: `S${nxt.season}:E${nxt.n} · ${nxt.title}`, still: nxt.still, go: () => playEpisode(d, flat, nxt, nxt.progress < 0.94 ? nxt.resume : 0) } : null,
     detail: d, flatEps: flat, epObj: ep,
   });
 }
@@ -3143,7 +3329,8 @@ const Player = (() => {
   let wheelAcc = 0; let wheelResetTimer = null; let lastPosStateAt = 0;
   let wheelMode = localGet('wheelMode', 'dock'); // 'dock' (scroll Theater Panel on VOD; vol on .vol-wrap / Shift+Scroll) or 'vol'
   let wakeControls = () => {};
-  let prespoolSent = false;
+  let prespoolSent = false; let nextSubPrewarmed = false;
+  let scenePollTimers = []; let gpuSceneExact = false;
   let dvrRec = null; let dvrTimer = null;
   let aiSubBusy = false; let aiSubPoll = null;
   let castVolTimer = null;
@@ -3861,7 +4048,15 @@ const Player = (() => {
             } catch {}
           });
         }
-        const res = await fetch(src({ t: targetSec, mse: true }), { signal: myCtrl.signal });
+        let res = await fetch(src({ t: targetSec, mse: true }), { signal: myCtrl.signal });
+        let transientTries = 0;
+        while (!res.ok && (res.status === 409 || res.status === 502 || res.status === 503) && transientTries < 1) {
+          if (myCtrl.signal.aborted || fg !== fetchGen || o !== me) return;
+          transientTries++;
+          await new Promise((ok) => setTimeout(ok, 1400));
+          if (myCtrl.signal.aborted || fg !== fetchGen || o !== me) return;
+          res = await fetch(src({ t: targetSec, mse: true }), { signal: myCtrl.signal });
+        }
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
         const reader = res.body.getReader();
 
@@ -4347,10 +4542,11 @@ const Player = (() => {
       const subObj = i >= 0 ? probe?.subs?.find((s) => s.i === i) : null;
       const subVal = i === -3 ? 'ext' : i >= 0 ? (subObj?.lang || 'on') : 'off';
       const subForced = !!(subObj && (subObj.forced || /signs|songs|forced/i.test(subObj.title || '')));
+      const subMode = i === -3 ? (o?.extSubIsAi ? 'ai' : 'ext') : i >= 0 ? (subForced ? 'forced' : 'embedded') : 'off';
       const curAud = probe?.audio?.[audio];
       const audioIsEn = !curAud || !curAud.lang || curAud.lang === 'und' || isEnAudioTrack(curAud);
       if (o?.kind === 'series' && o.sid) {
-        saveSeriesLang(o.sid, { sub: subVal, subForced });
+        saveSeriesLang(o.sid, { sub: subVal, subForced, subMode });
         // Keep global default clean when watching anime or non-English audio series
         if (!o.isAnime && audioIsEn) localSet('subs', subVal);
       } else if (audioIsEn || subVal === 'off') {
@@ -4369,8 +4565,12 @@ const Player = (() => {
     if (!text) { b?.remove(); return; }
     if (!b) {
       b = document.createElement('div'); b.className = 'ai-sub-badge';
-      b.innerHTML = '<span class="ai-sub-spin"></span><span class="ai-sub-txt"></span><button type="button" class="ai-sub-x" title="Hide status" aria-label="Hide">×</button>';
-      $('.ai-sub-x', b).onclick = () => b.remove();
+      b.innerHTML = '<span class="ai-sub-spin"></span><span class="ai-sub-txt"></span><button type="button" class="ai-sub-x" title="Cancel AI Subtitles" aria-label="Cancel">×</button>';
+      $('.ai-sub-x', b).onclick = () => {
+        clearAiSubJob();
+        post('/api/extsubs/whisper/cancel', {}).catch(() => {});
+        showOsd('AI Subtitles cancelled');
+      };
       brStackHost().appendChild(b);
     }
     const t = $('.ai-sub-txt', b);
@@ -4380,21 +4580,24 @@ const Player = (() => {
     clearInterval(aiSubPoll); aiSubPoll = null; aiSubBusy = false;
     setAiSubBadge(null);
   }
-  async function generateAiSubs() {
+  async function generateAiSubs(opts = {}) {
     if (!o || o.live) return;
+    const isAuto = !!opts?.auto;
     const ss = $('#pSubs', el); if (ss) ss.value = String(subSel);
-    if (aiSubBusy) return toast('AI subtitles are already generating on your GPU…');
+    if (aiSubBusy) { if (!isAuto) toast('AI subtitles are already generating on your GPU…'); return; }
     const me = o;
-    const key = o.progressKey || `${o.kind}:${o.id}`;
+    const key = o.key || o.progressKey || `${o.kind}:${o.id}`;
     aiSubBusy = true;
     setAiSubBadge('✨ Generating AI Subtitles (Local GPU)…');
     const finish = (vttUrl, cues) => {
       clearAiSubJob();
       if (o !== me || !vttUrl) return;
       o.extSub = vttUrl;
+      o.extSubIsAi = true;
       o.extSubLabel = 'English (AI · Local GPU)';
       applyTracks(null, 'ext');
-      setSubs(-3);
+      setSubs(-3, { auto: isAuto });
+      if (o.kind === 'series' && o.sid && !isAuto) saveSeriesLang(o.sid, { sub: 'ext', subForced: false, subMode: 'ai' });
       if ($('#pSubs', el)) $('#pSubs', el).value = '-3';
       toast(`✨ AI subtitles ready${cues ? ` (${cues} lines)` : ''}`);
       if (isDockOpen() && dockTab === 'stream') renderDockBody();
@@ -4414,22 +4617,29 @@ const Player = (() => {
       const startedAt = Date.now();
       aiSubPoll = setInterval(async () => {
         if (o !== me || Date.now() - startedAt > 600e3) return clearAiSubJob();
-        const st = await api(statusUrl).catch(() => null);
-        if (!st || o !== me) return;
-        if (st.error || st.status === 'error' || st.status === 'failed') {
+        const j = await api(statusUrl).catch(() => null);
+        if (!j || o !== me) return;
+        if (j.status === 'cancelled') {
           clearAiSubJob();
-          return toast(st.error || 'AI subtitle generation failed');
+          return showOsd('AI Subtitles cancelled');
         }
-        if (st.vttUrl && (st.done || st.ready || st.status === 'done')) {
-          return finish(st.vttUrl, st.cues);
+        if (j.error || j.status === 'error' || j.status === 'failed') {
+          clearAiSubJob();
+          return toast(j.error || 'AI subtitle error');
         }
-        const pct = Number.isFinite(st.progress) ? ` ${Math.round(st.progress)}%` : Number.isFinite(st.pct) ? ` ${Math.round(st.pct)}%` : '';
-        const stage = st.stage || st.message || 'Transcribing on your GPU';
-        setAiSubBadge(`✨ AI Subtitles: ${stage}${pct}…`);
+        if (j.vttUrl && (j.done || j.ready || j.status === 'done')) {
+          return finish(j.vttUrl, j.cues);
+        }
+        const pct = Number.isFinite(j.progress) ? Math.round(j.progress) : Number.isFinite(j.pct) ? Math.round(j.pct) : null;
+        const baseStage = j.stage || j.message || `AI Subtitles: ${pct ?? 0}%`;
+        const stageText = j.stage
+          ? `${j.stage}${pct !== null && !String(j.stage).includes('%') ? ` (${pct}%)` : ''}`
+          : (pct !== null ? `AI Subtitles: ${pct}%` : (j.message || 'Transcribing on Local GPU'));
+        setAiSubBadge(`✨ ${stageText || baseStage}`);
       }, 2000);
     } catch (err) {
       clearAiSubJob();
-      toast(err.status === 404 ? 'Local GPU AI subtitles require the updated server' : (err.message || 'Could not start AI subtitle generation'));
+      if (!isAuto) toast(err.status === 404 ? 'Local GPU AI subtitles require the updated server' : (err.message || 'Could not start AI subtitle generation'));
     }
   }
   async function openExtSubsPicker() {
@@ -4449,7 +4659,7 @@ const Player = (() => {
     const res = await api(`/api/extsubs/search?${pq}`).catch(() => ({ results: [] }));
     if (!m.isConnected) return;
     const list = res.results || [];
-    const aiBtnHtml = '<button type="button" id="esAiGen"><span>✨ Generate AI Subtitles (Local GPU)<small>Whisper on your GPU · works offline</small></span></button>';
+    const aiBtnHtml = '<button type="button" id="esAiGen"><span>✨ Generate AI Subtitles (Local GPU)<small>Whisper on your Local GPU · works offline</small></span></button>';
     if (!list.length) {
       m.innerHTML = '<b>Online English subtitles</b><div class="muted">No English subtitles found online for this title.</div>' + aiBtnHtml;
     } else {
@@ -4464,6 +4674,7 @@ const Player = (() => {
           if (o.kind === 'series' && o.season != null && o.epn != null) { fetchBody.s = +o.season; fetchBody.e = +o.epn; }
           const r = await post('/api/extsubs/fetch', fetchBody);
           o.extSub = r.vttUrl;
+          o.extSubIsAi = false;
           o.extSubLabel = 'English (Downloaded)';
           m.remove();
           applyTracks(null, 'ext');
@@ -4609,7 +4820,7 @@ const Player = (() => {
         ['Dropped frames', q.totalVideoFrames ? `${q.droppedVideoFrames} of ${q.totalVideoFrames}` : '…'],
         ['Sound', a ? (ch >= 6 && SURROUND_OUT ? `5.1 surround (from ${(a.codec || '').toUpperCase()} ${ch >= 8 ? '7.1' : '5.1'})` : ch >= 6 ? `Stereo mix of ${(a.codec || '').toUpperCase()} ${ch >= 8 ? '7.1' : '5.1'} (your output is stereo)` : `Stereo (from ${(a.codec || '').toUpperCase()}${ch === 1 ? ' mono' : ''})`) : o.live ? 'Stereo' : '…'],
         ['Delivery', `${cur().tx ? 'Converted (compatibility mode)' : 'Original stream, untouched'}${mseActive ? ' · MSE' : ''}${cur().label || o.label ? ` · ${esc(cur().label || o.label)}` : ''}`],
-        ...(o.kind === 'series' ? [['Skip data', probe?.skipSource ? `${esc(probe.skipSource)}${SKIPS.some((x) => x.uncertain) ? ' (manual — cuts conflict)' : ''}${SKIPS.some((x) => x.kind === 'ending') ? ' · C-part preserved' : ''}` : 'None']] : []),
+        ...(o.kind === 'series' ? [['Skip data', `${gpuSceneExact ? '<span class="pill gpu-scene">⚡ GPU Scene-Exact</span> ' : ''}${probe?.skipSource ? `${esc(probe.skipSource)}${SKIPS.some((x) => x.uncertain) ? ' (manual — cuts conflict)' : ''}${SKIPS.some((x) => x.kind === 'ending') ? ' · C-part preserved' : ''}` : (gpuSceneExact ? 'Active' : 'None')}`]] : []),
       ];
       box.innerHTML = `<b>Playback info</b><button class="stats-x" aria-label="Close">×</button>` + rows.map(([k, v]) => `<div><span>${k}</span><span>${v}</span></div>`).join('');
       $('.stats-x', box).onclick = () => toggleStats();
@@ -4800,7 +5011,7 @@ const Player = (() => {
       const emb = probe?.subs || [];
       ss.hidden = false;
       ss.innerHTML = '<option value="-1">Subtitles off</option>'
-        + (o?.extSub ? `<option value="-3">${esc(o.extSubLabel || 'English (Downloaded)')}</option>` : '')
+        + (o?.extSub ? `<option value="-3">${esc(o.extSubLabel || (o.extSubIsAi ? 'English (AI · Local GPU)' : 'English (Downloaded)'))}</option>` : '')
         + emb.map((s) => `<option value="${s.i}">${esc(langName(s.lang) || `Track ${s.i + 1}`)}${s.forced ? ' (forced)' : ''}${s.title && !/^(english|eng)$/i.test(s.title) ? ` · ${esc(s.title.slice(0, 24))}` : ''}</option>`).join('')
         + '<option value="-2">🔍 Find English subtitles online…</option>'
         + '<option value="-4">✨ Generate AI Subtitles (Local GPU)</option>';
@@ -4810,22 +5021,23 @@ const Player = (() => {
         if (casting) return;
         setSubs(+ss.value);
       };
-      const hasSeriesSub = !!(slang && slang.sub !== undefined);
-      const pref = keepSub ?? (hasSeriesSub ? slang.sub : localGet('subs', 'off'));
+      const hasSeriesSub = !!(slang && (slang.sub !== undefined || slang.subMode !== undefined));
+      const pref = keepSub ?? (hasSeriesSub ? (slang.subMode || slang.sub) : localGet('subs', 'off'));
       const curAud = probe?.audio?.[audio]; const audioIsEn = isEnAudioTrack(curAud);
       const enSub = emb.find((s) => /^en/i.test(s.lang) && !s.forced) || emb.find((s) => /^en/i.test(s.lang));
       const signsSub = emb.find((s) => /^en/i.test(s.lang) && (s.forced || /signs|songs|forced/i.test(s.title || '')));
       let pick = -1;
-      if (pref === 'ext' && o?.extSub) pick = -3;
+      if ((pref === 'ext' || pref === 'ai') && o?.extSub) pick = -3;
       else if (pref !== 'off') {
-        const wantForced = keepSub == null && hasSeriesSub && !!slang.subForced;
+        const wantForced = pref === 'forced' || (keepSub == null && hasSeriesSub && !!slang.subForced);
+        const matchLang = (pref === 'embedded' || pref === 'forced') ? 'en' : pref;
         const matchTrack = wantForced
-          ? (emb.find((s) => langMatches(s.lang, pref) && (s.forced || /signs|songs|forced/i.test(s.title || '')))
-            || emb.find((s) => langMatches(s.lang, pref)))
-          : (emb.find((s) => langMatches(s.lang, pref) && !s.forced)
-            || emb.find((s) => langMatches(s.lang, pref)));
+          ? (emb.find((s) => langMatches(s.lang, matchLang) && (s.forced || /signs|songs|forced/i.test(s.title || '')))
+            || emb.find((s) => langMatches(s.lang, matchLang)))
+          : (emb.find((s) => langMatches(s.lang, matchLang) && !s.forced)
+            || emb.find((s) => langMatches(s.lang, matchLang)));
         pick = (matchTrack || enSub)?.i ?? (o?.extSub ? -3 : -1);
-      } else if (!(hasSeriesSub && slang.sub === 'off')) {
+      } else if (!(hasSeriesSub && (slang.sub === 'off' || slang.subMode === 'off'))) {
         if (curAud && !audioIsEn && curAud.lang && curAud.lang !== 'und' && (enSub || o?.extSub)) pick = enSub ? enSub.i : -3;
         else if (o?.isAnime && audioIsEn && signsSub) pick = signsSub.i;
       }
@@ -5881,7 +6093,10 @@ const Player = (() => {
       <div class="pd-card">
         <div class="pd-card-hd">
           <h4>${rawCh.length ? `Chapters (${rawCh.length})` : 'Timeline & Segments'}</h4>
-          ${skipSrcLabel ? `<span class="pill">${esc(skipSrcLabel)}</span>` : ''}
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            ${gpuSceneExact || /scene|rust-gpu/i.test(probe?.skipSource || '') ? '<span class="pill gpu-scene">⚡ GPU Scene-Exact</span>' : ''}
+            ${skipSrcLabel ? `<span class="pill">${esc(skipSrcLabel)}</span>` : ''}
+          </div>
         </div>
         ${isSeries ? `<div class="pd-autoskip-row">
           <span class="muted">Auto-Skip:</span>
@@ -6013,7 +6228,7 @@ const Player = (() => {
           <div class="pd-card-hd"><h4>Subtitle Studio</h4><span class="muted">Offset: ${userShift > 0 ? '+' : ''}${(userShift / 1000).toFixed(2)}s${syncedOnce ? ' · Auto-synced' : ''}</span></div>
           ${o.kind === 'series' && o.sid && getSeriesLang(o.sid) ? (() => {
             const sl = getSeriesLang(o.sid);
-            const parts = [sl.audioLang ? `Audio: ${langName(sl.audioLang) || sl.audioLang.toUpperCase()}` : '', sl.sub !== undefined ? `Subs: ${sl.sub === 'off' ? 'Off' : sl.sub === 'ext' ? 'Online' : (langName(sl.sub) || sl.sub.toUpperCase())}` : ''].filter(Boolean).join(' · ');
+            const parts = [sl.audioLang ? `Audio: ${langName(sl.audioLang) || sl.audioLang.toUpperCase()}` : '', (sl.subMode || sl.sub !== undefined) ? `Subs: ${(sl.subMode === 'ai') ? 'AI (Local GPU)' : (sl.subMode === 'ext' || sl.sub === 'ext') ? 'Online' : (sl.subMode === 'forced') ? 'Forced' : (sl.subMode === 'embedded') ? 'English' : (sl.sub === 'off' || sl.subMode === 'off') ? 'Off' : (langName(sl.sub) || sl.sub.toUpperCase())}` : ''].filter(Boolean).join(' · ');
             return parts ? `<div class="pd-slang-bar"><span>Series memory: <b>${esc(parts)}</b></span><button type="button" class="pd-mini-act" id="pdSlangClr">Reset to global</button></div>` : '';
           })() : ''}
           <div class="pd-pill-wrap">
@@ -6210,6 +6425,7 @@ const Player = (() => {
             ${d.network ? `<div><b>Network:</b> ${esc(d.network)}${d.status ? ` · ${esc(d.status)}` : ''}</div>` : ''}
             ${d.platforms?.length ? `<div><b>Available on:</b> ${esc(d.platforms.join(', '))}</div>` : ''}
           </div>
+          ${canLibrary ? '<div id="pdLensCompact" style="margin-top:12px"></div>' : ''}
           ${d.trailer ? `<div style="margin-top:14px"><button type="button" class="btn btn-ghost btn-sm" id="pdTrailer">${I.film}<span>Watch Trailer Here</span></button><div id="pdTrailerHost"></div></div>` : ''}
         </div>
       </div>
@@ -6226,6 +6442,22 @@ const Player = (() => {
       </div>
     </div>`;
     wireFadeImgs(body);
+    if (canLibrary) {
+      const lHost = $('#pdLensCompact', body);
+      const lk = isSeries ? 's' : 'm';
+      const lid = d.id || o.sid || o.id;
+      if (lHost && lid) {
+        const cachedL = LENS_CACHE.get(`${lk}:${lid}`);
+        if (cachedL) {
+          lHost.innerHTML = renderMindLensCompactHtml(cachedL);
+        } else {
+          fetchLens(lk, lid, false).then((lens) => {
+            if (o !== me || dockTab !== 'info' || !lHost.isConnected || !lens || lens.error) return;
+            lHost.innerHTML = renderMindLensCompactHtml(lens);
+          }).catch(() => {});
+        }
+      }
+    }
 
     if (canLibrary && $('#pdList', body)) $('#pdList', body).onclick = async (ev) => {
       d.inList = !d.inList; await post('/api/list', { key: listKey, on: d.inList, item: cardObj }).catch(() => {});
@@ -6386,6 +6618,22 @@ const Player = (() => {
         </section>` : (cwPending ? '' : (!sim.length ? '<div class="pd-empty">No recommendations available yet.</div>' : ''))}</div>`;
 
       wireFadeImgs(body);
+    if (canLibrary) {
+      const lHost = $('#pdLensCompact', body);
+      const lk = isSeries ? 's' : 'm';
+      const lid = d.id || o.sid || o.id;
+      if (lHost && lid) {
+        const cachedL = LENS_CACHE.get(`${lk}:${lid}`);
+        if (cachedL) {
+          lHost.innerHTML = renderMindLensCompactHtml(cachedL);
+        } else {
+          fetchLens(lk, lid, false).then((lens) => {
+            if (o !== me || dockTab !== 'info' || !lHost.isConnected || !lens || lens.error) return;
+            lHost.innerHTML = renderMindLensCompactHtml(lens);
+          }).catch(() => {});
+        }
+      }
+    }
       renderDockPreviewBox();
       $$('[data-pdsim-id]', body).forEach((b) => (b.onclick = () => openDockPreview({ k: b.dataset.pdsimK, id: +b.dataset.pdsimId })));
       $$('[data-pdcw]', body).forEach((b) => (b.onclick = () => {
@@ -6418,6 +6666,70 @@ const Player = (() => {
     drawContent(d, cw, false);
   }
 
+  function clearScenePolls(keepBadge = false) {
+    for (const id of scenePollTimers) clearTimeout(id);
+    scenePollTimers = [];
+    if (!keepBadge) gpuSceneExact = false;
+  }
+  function scheduleScenePoll(opts) {
+    clearScenePolls(true);
+    if (!o || o !== opts || o.kind !== 'series' || o.live || o.catchup) return;
+    const me = o;
+    const state = { stopped: false };
+    for (const ms of [4000, 11000, 22000]) {
+      const tid = setTimeout(async () => {
+        if (state.stopped || !o || o !== me) return;
+        const r = await api(`/api/skips/live/${encodeURIComponent(me.id)}${me.isAnime ? '?anime=1' : ''}`).catch(() => null);
+        if (state.stopped || !o || o !== me || !r) return;
+        const isDone = r.stage === 'done' || (r.ready && !r.analyzing);
+        const hasSegs = !!(
+          (Array.isArray(r.skips) && r.skips.length)
+          || r.op || r.ed || r.intro || r.recap || r.ending
+          || typeof r.credits === 'number' || typeof r.creditsEnd === 'number'
+        );
+        if (hasSegs || r.ready || isDone) {
+          let changed = false;
+          const nextSkips = [];
+          if (Array.isArray(r.skips) && r.skips.length) {
+            for (const x of r.skips) nextSkips.push({ ...x });
+          } else {
+            const opArr = Array.isArray(r.op) ? r.op : Array.isArray(r.intro) ? r.intro : null;
+            if (opArr && opArr.length >= 2) nextSkips.push({ s: Math.max(0, opArr[0]), e: opArr[1], title: 'Intro', kind: 'intro', auto: true });
+            if (Array.isArray(r.recap) && r.recap.length >= 2) nextSkips.unshift({ s: Math.max(0, r.recap[0]), e: r.recap[1], title: 'Recap', kind: 'recap', auto: !me.isAnime });
+            const edArr = Array.isArray(r.ed) ? r.ed : Array.isArray(r.ending) ? r.ending : null;
+            if (edArr && edArr.length >= 2) nextSkips.push({ s: Math.max(0, edArr[0]), e: edArr[1], title: 'Ending', kind: 'ending', auto: true });
+          }
+          if (nextSkips.length && JSON.stringify(SKIPS) !== JSON.stringify(nextSkips)) {
+            SKIPS = nextSkips;
+            changed = true;
+          }
+          if (typeof r.credits === 'number' && r.credits !== credits) { credits = r.credits; changed = true; }
+          if (typeof r.creditsEnd === 'number' && r.creditsEnd !== creditsEnd) { creditsEnd = r.creditsEnd; changed = true; }
+          if (typeof r.creditsMixed === 'boolean' && r.creditsMixed !== creditsMixed) { creditsMixed = r.creditsMixed; changed = true; }
+          if (typeof r.hasPostCredits === 'boolean' && r.hasPostCredits !== hasPostCredits) { hasPostCredits = r.hasPostCredits; changed = true; }
+          const wasExact = gpuSceneExact;
+          if (r.ready || isDone || r.source || r.hwAccel) {
+            gpuSceneExact = true;
+            if (r.source && probe) probe.skipSource = r.source;
+          }
+          if (changed || gpuSceneExact !== wasExact) {
+            renderSeekMarkers();
+            syncChaptersBadge();
+            if (isDockOpen() && dockTab === 'chapters') {
+              const bd = $('#pdBody', el);
+              if (bd) renderDockChapters(bd);
+            }
+          }
+        }
+        if (isDone) {
+          state.stopped = true;
+          clearScenePolls(true);
+        }
+      }, ms);
+      scenePollTimers.push(tid);
+    }
+  }
+
   async function open(opts) {
     const my = ++openGen;
     try { document.activeElement?.blur?.(); } catch {}
@@ -6428,7 +6740,7 @@ const Player = (() => {
     miniFloat = false;
     if (o) await close(true);
     if (my !== openGen) return;
-    o = opts; credits = null; creditsEnd = null; creditsMixed = false; hasPostCredits = false; skipped = new Set(); userDismissed = new Set(); creditsDismissed = false; clearUndoSkip(); stalls = []; watchedSecs = 0; watchedAt = 0; offset = opts.resume > 5 ? opts.resume : 0; duration = opts.duration || 0; audio = 0; probe = null; historySent = false; nextShown = false; prespoolSent = false;
+    o = opts; credits = null; creditsEnd = null; creditsMixed = false; hasPostCredits = false; skipped = new Set(); userDismissed = new Set(); creditsDismissed = false; clearUndoSkip(); stalls = []; watchedSecs = 0; watchedAt = 0; offset = opts.resume > 5 ? opts.resume : 0; duration = opts.duration || 0; audio = 0; probe = null; historySent = false; nextShown = false; prespoolSent = false; nextSubPrewarmed = false; clearScenePolls();
     subSel = -1; subTrack = null; clearInterval(subTimer); clearAiSubJob(); clearDvrTimer(); dvrRec = null;
     mseFailed = false; mseActive = false; mseTarget = offset; mseSessionStart = offset; mseMaxAhead = 240;
     spoolAheadSecs = 0; spoolEof = false; clearInterval(vodPollTimer); clearTimeout(spinDelayTimer); spinDelayTimer = null;
@@ -6564,9 +6876,20 @@ const Player = (() => {
         if (o.imdb) pq.set('imdb', o.imdb);
         if (o.isAnime) pq.set('anime', '1');
       }
-      const p0 = await api(`/api/probe/${o.kind}/${o.id}?${pq}`).catch(() => null);
+      const itemKey = o.key || o.progressKey || `${o.kind}:${o.id}`;
+      const [p0, cachedSub] = await Promise.all([
+        api(`/api/probe/${o.kind}/${o.id}?${pq}`).catch(() => null),
+        api(`/api/extsubs/cached/${encodeURIComponent(itemKey)}`).catch(() => null),
+      ]);
       if (!o || o !== opts) return;
       probe = p0;
+      const slang = (o.kind === 'series' && o.sid) ? getSeriesLang(o.sid) : null;
+      const subMode = slang?.subMode || (slang?.sub === 'off' ? 'off' : slang?.sub === 'ext' ? 'ext' : slang?.subForced ? 'forced' : null);
+      if (cachedSub?.cached && cachedSub.vttUrl && subMode !== 'off') {
+        o.extSub = cachedSub.vttUrl;
+        o.extSubIsAi = !!cachedSub.isAi;
+        o.extSubLabel = cachedSub.isAi ? 'English (AI · Local GPU)' : 'English (Cached)';
+      }
       // English-audio safety gate: if a cross-market 4K copy ever lacks English audio, prefer native-EN 4K first
       if (!o.isAnime && cur().subMarket && probe?.audio?.length > 0 && probe?.hasEnAudio === false) {
         let nx = attempts.findIndex((a, idx) => idx > ai && !a.tx && !a.alt && !a.subMarket && is4kVariant(a));
@@ -6605,7 +6928,40 @@ const Player = (() => {
         if (!proceed || !o || o !== opts) return;
       }
       if (probe?.duration) duration = probe.duration;
-      applyTracks(null, null);
+      const hasEmbEn = !!(probe?.subs || []).some((s) => /^en/i.test(s.lang || ''));
+      const autoAttachCached = !!(cachedSub?.cached && cachedSub.vttUrl && subMode !== 'off' && (subMode === 'ext' || subMode === 'ai' || !hasEmbEn));
+      applyTracks(null, autoAttachCached ? 'ext' : null);
+      const curAudNow = probe?.audio?.[audio];
+      const hasJpAudio = (probe?.audio || []).some((a) => /^ja|^jpn/i.test(a.lang || ''));
+      const activeJpAudio = /^ja|^jpn/i.test(curAudNow?.lang || '') || (probe?.hasEnAudio === false && hasJpAudio);
+      if (!hasEmbEn && !o.extSub && (subMode === 'ext' || subMode === 'ai' || (o.isAnime && activeJpAudio && subMode !== 'off'))) {
+        post('/api/extsubs/auto', {
+          key: itemKey,
+          mt: o.kind === 'series' ? 'tv' : 'movie',
+          tmdb: o.tmdb ? String(o.tmdb) : '',
+          imdb: o.imdb || '',
+          season: o.season,
+          ep: o.epNum ?? o.epn,
+          title: o.seriesTitle || o.title || '',
+          fps: probe?.pic?.fps || o.fps || undefined,
+        }).then((r) => {
+          if (!o || o !== opts || !r) return;
+          if (r.ok && r.vttUrl) {
+            o.extSub = r.vttUrl;
+            o.extSubIsAi = !!r.isAi;
+            o.extSubLabel = r.isAi ? 'English (AI · Local GPU)' : 'English (Auto)';
+            applyTracks(null, 'ext');
+            setSubs(-3, { auto: true });
+            if ($('#pSubs', el)) $('#pSubs', el).value = '-3';
+            toast(r.isAi ? '✨ Loaded AI English subtitles' : 'Loaded English subtitles automatically');
+            if (isDockOpen() && dockTab === 'stream') renderDockBody();
+            setTimeout(() => { if (o === opts) checkSync(); }, 3500);
+          } else if (r.whisperAvailable && !aiSubBusy && (subMode === 'ai' || (o.isAnime && !o.aiTried))) {
+            o.aiTried = true;
+            generateAiSubs({ auto: true });
+          }
+        }).catch(() => {});
+      }
       if (offset > 5) toast(`Resuming from ${fmtTime(offset)}`);
       SKIPS = (probe?.skips || []).map((x) => ({ ...x }));
       if (!SKIPS.length && Array.isArray(probe?.intro)) {
@@ -6618,6 +6974,7 @@ const Player = (() => {
       creditsEnd = typeof probe?.creditsEnd === 'number' ? probe.creditsEnd : null;
       creditsMixed = !!probe?.creditsMixed;
       hasPostCredits = !!probe?.hasPostCredits;
+      if (/scene|rust-gpu/i.test(probe?.skipSource || '')) gpuSceneExact = true;
       renderSeekMarkers();
       const ql = qLabel(probe?.pic, probe?.audio); if (ql) $('#pSub').insertAdjacentHTML('beforeend', ` <span class="qbadge">${esc(ql)}</span>`);
       if (proRule(probe?.pic) && (await proInfo()).available) { renderSources(); setMediaSession(); if (await toPro()) return; }
@@ -6659,6 +7016,7 @@ const Player = (() => {
       }
     }
     load({ target: offset });
+    if (o.kind === 'series' && !o.live && !o.catchup) scheduleScenePoll(opts);
     saveTimer = setInterval(save, 10000);
     if (!o.live && !o.catchup) {
       const pollVodSpool = () => {
@@ -6999,9 +7357,26 @@ const Player = (() => {
         }
         if (o.next && !nextShown && !creditsDismissed && p >= nextAt && p > 60) showNextUp();
       }
-      if (!o.catchup && !prespoolSent && o.next?.id && duration > 60 && (p >= duration * 0.85 || (credits && credits > duration * 0.55 && p >= credits - 15))) {
+      if (!o.catchup && !prespoolSent && o.next?.id && duration > 60 && ((p / duration >= 0.80) || ((duration - p) <= 240) || (credits && credits > duration * 0.55 && p >= credits - 15))) {
         prespoolSent = true;
-        post('/api/prespool', { kind: 'series', id: o.next.id, ext: o.next.ext || '', sid: o.next.sid || o.sid, season: o.next.season, epn: o.next.epn, rawN: o.next.rawN }).catch(() => {});
+        post('/api/prespool', { kind: 'series', id: o.next.id, ext: o.next.ext || '', sid: o.sid, season: o.next.season, epn: o.next.epNum ?? o.next.epn, rawN: o.next.rawN }).catch(() => {});
+      }
+      if (!o.catchup && !nextSubPrewarmed && o.next?.id && duration > 60 && (p / duration >= 0.80)) {
+        const slang = (o.kind === 'series' && o.sid) ? getSeriesLang(o.sid) : null;
+        const subMode = slang?.subMode || (slang?.sub === 'off' ? 'off' : slang?.sub === 'ext' ? 'ext' : null);
+        if (subMode === 'ext' || subMode === 'ai' || (o.isAnime && subMode !== 'off')) {
+          nextSubPrewarmed = true;
+          post('/api/extsubs/auto', {
+            key: `e:${o.next.id}`,
+            mt: 'tv',
+            tmdb: o.tmdb ? String(o.tmdb) : '',
+            imdb: o.imdb || '',
+            season: o.next.season,
+            ep: o.next.epNum ?? o.next.epn,
+            title: o.seriesTitle || o.title || '',
+            fps: probe?.pic?.fps || o.fps || undefined,
+          }).catch(() => {});
+        }
       }
       const now = Date.now();
       if (now - lastPosStateAt > 4000 && navigator.mediaSession?.setPositionState) {
@@ -7475,6 +7850,7 @@ const Player = (() => {
   async function close(switching = false) {
     if (!o) return;
     Mse.destroy();
+    clearScenePolls();
     clearAiSubJob(); clearDvrTimer(); dvrRec = null; clearTimeout(castVolTimer);
     clearInterval(livePollTimer); clearInterval(vodPollTimer); vodPollTimer = null; clearTimeout(spinDelayTimer); spinDelayTimer = null; clearTimeout(liveEpgTimer); clearTimeout(liveBannerTimer);
     clearInterval(dockStatsTimer); dockStatsTimer = null;
@@ -7495,7 +7871,7 @@ const Player = (() => {
     stallAt = 0; started = false; clearTimeout(stallTimer2);
     if (video) { video.removeAttribute('src'); video.load(); }
     o = null; clearTimeout(stallTimer2); stallAt = 0;
-    await post('/api/stop', { pg: PAGE_ID }).catch(() => {});
+    await post('/api/stop', { pg: PAGE_ID, keepPre: !!switching }).catch(() => {});
     if (!switching) {
       invalidateCache('/api/home', '/api/anime', '/api/docs', '/api/mylist');
       post('/api/display/restore', {}).catch(() => {});
@@ -8012,7 +8388,16 @@ async function openSettings() {
       <div class="sub-preview-box" id="setSubPrev">${subPreviewHTML(localGet('subsize', 'md'), localGet('subLum', 'comfort'), localGet('subBg', 'shadow'), localGet('subOffset', '0'))}</div>
     </div>
     <h4>Picture & display</h4><div id="dispBox"><p>…</p></div>
+    <h4>Mind Lens · Optional Local / Cloud AI <span id="lensCfgPill">${s.geminiKeySet || s.llmEndpoint ? '<span class="ok">· Saved</span>' : ''}</span></h4>
+    <p>Optional enrichment for pre-watch briefings. Runs 100% locally on your Rust Evidence Engine even with nothing set here.</p>
+    <div class="lens-cfg-grid">
+      <div class="field"><input id="llmEndpoint" type="text" value="${esc(s.llmEndpoint || '')}" placeholder="Local OpenAI-compatible endpoint (e.g. http://127.0.0.1:11434/v1)" autocomplete="off"></div>
+      <div class="field"><input id="llmModel" type="text" value="${esc(s.llmModel || '')}" placeholder="Model name (e.g. qwen2.5:14b)" autocomplete="off"></div>
+      <div class="field"><input id="geminiKey" type="password" placeholder="${s.geminiKeySet ? 'Gemini key saved. Paste a new one to replace it' : 'Optional Gemini API key'}" autocomplete="off">
+        <button class="btn btn-accent btn-sm" id="saveLensCfg" style="height:42px">Save</button></div>
+    </div>
     <h4>System & network health</h4><div id="sysHealthBox"><p>…</p></div>
+    <h4>Daily Autonomous Health &amp; Improvement Loop</h4><div id="dailyHealthBox"><p>…</p></div>
     <h4>Phone remote</h4><div id="remoteBox"><p>…</p></div>
     <h4>Import & sync</h4>
     <p><b>Letterboxd</b>: on <a href="https://letterboxd.com/settings/data/" target="_blank" rel="noopener">letterboxd.com/settings/data</a> choose <i>Export your data</i>, then pick the .zip here. Watched films, ratings (3½★+ = like, 2★ or less = dislike) and your watchlist come across.</p>
@@ -8057,7 +8442,25 @@ async function openSettings() {
   $$('[data-set-slum]', modal).forEach((b) => (b.onclick = () => { localSet('subLum', b.dataset.setSlum); refreshSubSet(); }));
   $$('[data-set-sbg]', modal).forEach((b) => (b.onclick = () => { localSet('subBg', b.dataset.setSbg); refreshSubSet(); }));
   if ($('#setSubOff', modal)) $('#setSubOff', modal).oninput = (e) => { localSet('subOffset', String(e.target.value)); refreshSubSet(); };
-  renderRemote(); renderTrakt(); renderDisplay(prefs); renderSysHealth();
+  renderRemote(); renderTrakt(); renderDisplay(prefs); renderSysHealth(); renderDailyHealth();
+  $('#saveLensCfg').onclick = async () => {
+    const btn = $('#saveLensCfg');
+    const llmEndpoint = $('#llmEndpoint').value.trim();
+    const llmModel = $('#llmModel').value.trim();
+    const geminiKey = $('#geminiKey').value.trim();
+    btn.textContent = 'Saving…';
+    try {
+      const body = { llmEndpoint, llmModel };
+      if (geminiKey) body.geminiKey = geminiKey;
+      await post('/api/settings', body);
+      if (geminiKey) $('#geminiKey').value = '';
+      if (geminiKey) $('#geminiKey').placeholder = 'Gemini key saved. Paste a new one to replace it';
+      if ($('#lensCfgPill')) $('#lensCfgPill').innerHTML = (geminiKey || llmEndpoint || s.geminiKeySet) ? '<span class="ok">· Saved</span>' : '';
+      LENS_CACHE.clear();
+      toast('Mind Lens AI settings saved');
+    } catch (e) { toast(e.message || 'Could not save Mind Lens settings'); }
+    btn.textContent = 'Save';
+  };
   api('/api/account?fresh=1').then((acct) => {
     ACCOUNT = { ...acct, _t: Date.now() };
     updateSubPill();
@@ -8459,12 +8862,12 @@ async function renderDisplay(prefs) {
     ${t && max >= t.hz * 1.5 ? `<p class="tip">Your screen runs at ${t.hz} Hz. Setting Windows to <b>${max} Hz</b> (Settings › System › Display › Advanced display › refresh rate) makes menus smoother, and ${max % 24 === 0 ? '24, 30 and 60 fps then play without any switching' : 'more videos play without switching'}.</p>` : ''}
     <p class="tip"><b>OLED True Black tip:</b> Windows 11 lifts near-blacks on SDR video whenever desktop HDR is on. Keep <b>OLED True Black</b> checked above (and leave NVIDIA <i>RTX HDR</i> off if blacks look grey); in the NVIDIA App you can still enable <b>RTX Video Super Resolution</b> (quality 4) for crisp 1080p→4K upscaling.</p>
     <h4 style="margin-top:18px">Pro player (mpv · OLED tuned)</h4>
-    <p>Plays straight to your OLED with infinite contrast (0-nit blacks), grain-free 10-bit PQ HDR / Dolby Vision, pure gamma 2.2 SDR, intro auto-skip, auto-next episode, and GPU upscaling. ${m.available ? '<span class="ok">Installed.</span>' : 'Not installed yet.'}</p>
+    <p>Plays straight to your OLED with infinite contrast (0-nit blacks), grain-free 10-bit PQ HDR / Dolby Vision, pure gamma 2.2 SDR, intro auto-skip, auto-next episode, and Local GPU upscaling. ${m.available ? '<span class="ok">Installed.</span>' : 'Not installed yet.'}</p>
     ${m.available ? `<div class="field"><select id="proSel">${[['hdr4k', 'Use mpv for all 4K HDR & Dolby Vision titles (recommended)'], ['dv', 'Use mpv for Dolby Vision titles only'], ['all', 'Use mpv for all films and episodes'], ['never', 'Only when I press P']].map(([v, l]) => `<option value="${v}" ${(prefs.pro || localGet('pro', 'hdr4k')) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="field" style="margin-top:8px"><select id="shaderSel">${[['auto', 'GPU Shaders: Auto (Anime4K for Anime + FSRCNNX for 1080p films)'], ['anime', 'GPU Shaders: Anime4K for Anime only'], ['anime_hq', 'GPU Shaders: Anime4K HQ (VL) for Anime'], ['off', 'GPU Shaders: Off (Ctrl+1/2/3 still toggles live in mpv)']].map(([v, l]) => `<option value="${v}" ${(prefs.mpvShaders || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="field" style="margin-top:8px"><select id="peakSel">${[['auto', 'OLED Peak Brightness: Auto (from Windows HDR EDID)'], ['400', 'OLED Peak: 400 nits (TrueBlack 400)'], ['600', 'OLED Peak: 600 nits'], ['800', 'OLED Peak: 800 nits'], ['1000', 'OLED Peak: 1000 nits (Peak 1000)']].map(([v, l]) => `<option value="${v}" ${peak === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="hide-grid" style="margin-top:10px">
-        ${tog('optMpvVsr', !!prefs.mpvVsr, 'RTX Video Super Resolution in mpv (upscales 1080p/720p & live TV on your GPU)')}
+        ${tog('optMpvVsr', !!prefs.mpvVsr, 'RTX Video Super Resolution in mpv (upscales 1080p/720p & live TV on Local GPU)')}
         ${tog('optMpvAnimeSharp', prefs.mpvAnimeSharp !== false, 'Crisp anime upscaling in mpv (ewa_lanczossharp + light sharpen)')}
       </div>`
       : `<div class="btns"><button class="btn btn-accent btn-sm" id="proInstall">Install mpv (free, via winget)</button><span class="muted" id="proSt"></span></div>`}`;
@@ -8522,6 +8925,55 @@ async function renderSysHealth() {
   $('#btnRestoreDisp', box).onclick = async () => { await post('/api/display/restore', {}).catch(() => {}); toast('Display restore requested'); renderSysHealth(); };
   $('#btnResetHealth', box).onclick = async () => { await post('/api/health/reset', {}).catch(() => {}); toast('Stream health history reset'); renderSysHealth(); };
   $('#btnRefreshHealth', box).onclick = () => renderSysHealth();
+}
+
+async function renderDailyHealth() {
+  const box = $('#dailyHealthBox'); if (!box) return;
+  const dh = await api('/api/health/daily').catch(() => null);
+  if (!box.isConnected) return;
+  if (!dh) {
+    box.innerHTML = '<p class="muted">Daily health loop telemetry activates once the server endpoint is available.</p><div class="btns" style="margin-top:10px"><button class="btn btn-ghost btn-sm" id="btnRunDailyHealth">Run Daily Check Now</button></div>';
+  } else {
+    const rawTs = dh.lastRunAt || dh.lastRun || dh.updatedAt;
+    const lastStr = rawTs ? new Date(rawTs > 1e12 ? rawTs : rawTs * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'Never run yet';
+    const lh = dh.logHealth || {};
+    const ws = dh.whisper || {};
+    const enr = dh.enrichment || {};
+    const stats = enr.stats || {};
+    const e509 = lh.slot509Count ?? dh.errors509 ?? dh.http509 ?? dh.counts?.errors509 ?? 0;
+    const stalls24 = lh.stallCount ?? dh.stalls ?? dh.stalls24h ?? dh.counts?.stalls ?? 0;
+    const errs24 = lh.errorCount ?? dh.errors ?? dh.errors24h ?? dh.counts?.errors ?? 0;
+    const whisperCudaOn = !!(ws.cuda ?? dh.whisperCuda);
+    const whisperAvailOn = !!(ws.available ?? dh.whisperAvailable);
+    const whisperOk = whisperCudaOn ? `CUDA GPU Ready (${ws.model || 'large-v3-turbo'})` : whisperAvailOn ? 'Available (CPU)' : (dh.whisperHealth || 'Unavailable');
+    const anilistCov = stats.anilistEnrichedCount ?? dh.anilistCount ?? dh.anilistCoverage ?? 0;
+    const lensCov = stats.analyzedCount ?? dh.lensCount ?? dh.lensCoverage ?? 0;
+    const recs = Array.isArray(dh.recommendations) ? dh.recommendations : [];
+    box.innerHTML = `<div class="stat">
+      <span>Last run</span><b>${esc(lastStr)}</b>
+      <span>24h provider 509 / stalls / errors</span><b class="${(e509 > 0 || errs24 > 3) ? 'warn-txt' : 'ok'}">${e509} × 509 · ${stalls24} stalls · ${errs24} errors</b>
+      <span>Whisper CUDA health</span><b class="${whisperCudaOn ? 'ok' : ''}">${esc(String(whisperOk))}</b>
+      <span>Enrichment coverage</span><b>${anilistCov.toLocaleString()} AniList · ${lensCov.toLocaleString()} Mind Lens</b>
+    </div>
+    ${recs.length ? `<ul class="dh-recs">${recs.map((r) => `<li>${esc(typeof r === 'string' ? r : ([r.title, r.detail || r.message].filter(Boolean).join(': ')))}</li>`).join('')}</ul>` : '<p class="muted" style="margin-top:8px">No open optimization recommendations.</p>'}
+    <div class="btns" style="margin-top:12px">
+      <button class="btn btn-accent btn-sm" id="btnRunDailyHealth">Run Daily Check Now</button>
+    </div>`;
+  }
+  $('#btnRunDailyHealth', box)?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Running check…';
+    try {
+      await post('/api/health/daily/run', {});
+      toast('Daily health check completed');
+      await renderDailyHealth();
+    } catch (e) {
+      toast(e.message || 'Daily health check failed');
+      btn.disabled = false;
+      btn.textContent = 'Run Daily Check Now';
+    }
+  });
 }
 
 async function renderRemote() {

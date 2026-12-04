@@ -429,6 +429,150 @@ pub fn series_dub_summary(app: &App, sid: i64) -> (&'static str, usize, usize) {
     app.dubs.eval_series(&sids, &ep_list)
 }
 
+fn attach_lens_fields(app: &App, it: &Item, c: &mut Value) {
+    let title = s(&c["title"]);
+    if let Some(al) = app.lens.cached_anilist(&title) {
+        let studio = s(&al["studio"]);
+        if !studio.is_empty() { c["studio"] = json!(studio); }
+        let demographic = s(&al["demographic"]);
+        if !demographic.is_empty() { c["demographic"] = json!(demographic); }
+        let source_mat = s(&al["sourceMat"]);
+        if !source_mat.is_empty() { c["sourceMat"] = json!(source_mat); }
+        if al["prestigeStudio"].as_bool().unwrap_or(false) {
+            c["prestigeStudio"] = json!(true);
+        }
+        if let Some(tags) = al["tags"].as_array() {
+            let top_tags: Vec<String> = tags
+                .iter()
+                .filter_map(|t| {
+                    let n = s(&t["name"]);
+                    if n.is_empty() { None } else { Some(n) }
+                })
+                .take(3)
+                .collect();
+            if !top_tags.is_empty() {
+                c["anilistTags"] = json!(top_tags);
+            }
+        }
+    }
+    if let Some(lens) = app.lens.cached_lens(&format!("{}:{}", it.k, it.id)) {
+        if let Some(score) = lens["substanceScore"].as_i64() {
+            c["substanceScore"] = json!(score);
+        }
+        if let Some(risk) = lens["brainrotRisk"].as_i64() {
+            c["brainrotRisk"] = json!(risk);
+        }
+        let verdict = s(&lens["verdict"]);
+        if !verdict.is_empty() {
+            c["lensVerdict"] = json!(verdict);
+        }
+    }
+}
+
+fn is_east_asian_anime(app: &App, it: &Item, m: Option<&Meta>) -> bool {
+    if let Some(meta) = m {
+        let is_anim = meta.g.contains(&16);
+        let is_ea = matches!(meta.l.as_str(), "ja" | "ko" | "zh")
+            || meta.oc.iter().any(|c| matches!(c.as_str(), "JP" | "KR" | "CN"));
+        if is_anim && is_ea {
+            return true;
+        }
+        if !meta.l.is_empty() && !is_ea {
+            return false;
+        }
+        if !meta.g.is_empty() && !is_anim {
+            return false;
+        }
+    }
+    let cat = app.catalog();
+    let cat_name = cat.cat_name(if it.k == "s" { "series" } else { "movie" }, &it.cat).to_uppercase();
+    is_anime_pre_meta_fallback(&cat_name, &it.origin, &it.genre)
+}
+
+fn eval_high_substance(
+    it: &Item,
+    m: Option<&Meta>,
+    is_cam: bool,
+    lens: impl FnOnce() -> Option<Value>,
+    anime_and_al: impl FnOnce() -> (bool, Option<Value>),
+    filler_pct: impl FnOnce() -> Option<f64>,
+) -> bool {
+    if is_cam {
+        return false;
+    }
+    let is_doc = m.is_some_and(|meta| meta.g.contains(&99));
+    if !is_doc {
+        if let Some(meta) = m {
+            if meta.g.iter().any(|&g| matches!(g, 10764 | 10767 | 10766)) {
+                return false;
+            }
+        }
+        if crate::re!(r"(?i)\b(reality|talk)\b").is_match(&it.genre) {
+            return false;
+        }
+    }
+    if !m.map_or(it.rating >= 7.5, |meta| meta.va >= 7.4 && meta.vc >= 50) {
+        return false;
+    }
+    if let Some(l) = lens() {
+        let score = l["substanceScore"].as_i64().unwrap_or(0);
+        let risk = l["brainrotRisk"].as_i64().unwrap_or(100);
+        if score < 65 || risk > 42 {
+            return false;
+        }
+    }
+    let (is_anime, al_opt) = anime_and_al();
+    if is_anime {
+        if let Some(al) = al_opt {
+            if al["isAdult"].as_bool().unwrap_or(false) {
+                return false;
+            }
+            if let Some(tags) = al["tags"].as_array() {
+                let tag_rank = |name: &str| -> i64 {
+                    tags.iter()
+                        .filter(|t| s(&t["name"]).eq_ignore_ascii_case(name))
+                        .filter_map(|t| t["rank"].as_i64())
+                        .max()
+                        .unwrap_or(0)
+                };
+                let fanservice = tag_rank("Ecchi") >= 60 || tag_rank("Harem") >= 60;
+                let deep = tag_rank("Philosophy") >= 60
+                    || tag_rank("Psychological") >= 60
+                    || tag_rank("Tragedy") >= 60
+                    || tag_rank("Politics") >= 60;
+                if fanservice && !deep {
+                    return false;
+                }
+            }
+        }
+    }
+    if it.k == "s" {
+        if let Some(pct) = filler_pct() {
+            if pct > 22.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// True for curated, high-substance movies/series (excludes CAMs, Reality/Talk/Soap unless Documentary,
+/// low-rated/unvetted entries, high-brainrot Mind Lens hits, adult/pure-fanservice anime, and heavy filler).
+pub fn is_high_substance_item(app: &App, it: &Item, m: Option<&Meta>) -> bool {
+    eval_high_substance(
+        it,
+        m,
+        crate::showcase::is_cam_only(app, it),
+        || app.lens.cached_lens(&format!("{}:{}", it.k, it.id)),
+        || {
+            let is_anime = is_east_asian_anime(app, it, m);
+            let al = if is_anime { app.lens.cached_anilist(&it.title) } else { None };
+            (is_anime, al)
+        },
+        || if it.k == "s" { crate::filler::cached_lookup(app, &it.title).map(|sf| sf.filler_pct()) } else { None },
+    )
+}
+
 fn anime_card_with(app: &App, it: &Item, tm: Option<&Value>, tv_dubs: &HashMap<i64, (&'static str, usize, usize)>) -> Value {
     let mut c = match tm { Some(t) => app.card(it, Some(t)), None => app.card_meta(it) };
     c["isAnime"] = json!(true);
@@ -445,6 +589,7 @@ fn anime_card_with(app: &App, it: &Item, tm: Option<&Value>, tv_dubs: &HashMap<i
             c["fillerPct"] = json!(sf.filler_pct().round() as i64);
         }
     }
+    attach_lens_fields(app, it, &mut c);
     c
 }
 
@@ -591,6 +736,9 @@ pub async fn page(app: Arc<App>) -> Value {
             nf_picks,
             shonen_picks,
             dark_picks,
+            psych_picks,
+            prestige_picks,
+            zero_filler_picks,
             fantasy_picks,
             no_filler_picks,
             short_binge_picks,
@@ -623,6 +771,7 @@ pub async fn page(app: Arc<App>) -> Value {
                         if let Some(sf) = crate::filler::cached_lookup(&app, &s(&c["title"])) {
                             c["fillerPct"] = json!(sf.filler_pct().round() as i64);
                         }
+                        attach_lens_fields(&app, it, &mut c);
                         Some(c)
                     }).collect()
                 };
@@ -635,6 +784,7 @@ pub async fn page(app: Arc<App>) -> Value {
                         if ds == "no" { return None; }
                         c["isAnime"] = json!(true);
                         c["dubStatus"] = json!(ds);
+                        attach_lens_fields(&app, it, &mut c);
                         Some(c)
                     }).collect()
                 };
@@ -670,6 +820,47 @@ pub async fn page(app: Arc<App>) -> Value {
                 .into_iter().take(40).collect();
             let dark_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| has_kw_or_genre_with(&db, it, &[80, 9648], crate::re!(r"(?i)demon|vampire|blood|death|dark|curse|ghoul|psycho|assassin|revenge|monster|titan|chainsaw|berserk|parasyte|hell|cyberpunk|vinland"))).collect(), "rating")
                 .into_iter().take(40).collect();
+
+            let psych_re = crate::re!(r"(?i)psychological|philosophy|existential|dystopia|conspiracy|human nature|moral|ethics|revenge|\bwar\b");
+            let psych_tag_re = crate::re!(r"(?i)psychological|philosophy|politics|tragedy|ethics|anti-hero");
+            let psych_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().chain(mv_refs.iter().copied()).filter(|it| {
+                let m = meta_ref(&db, it);
+                let lens_hit = app.lens.cached_lens(&format!("{}:{}", it.k, it.id))
+                    .is_some_and(|l| l["substanceScore"].as_i64().unwrap_or(0) >= 72);
+                if lens_hit { return true; }
+                let va_ok = m.map_or(it.rating >= 7.7, |m| m.va >= 7.7);
+                if !va_ok { return false; }
+                let al_hit = app.lens.cached_anilist(&it.title).is_some_and(|al| {
+                    let demo = s(&al["demographic"]);
+                    demo.eq_ignore_ascii_case("seinen")
+                        || demo.eq_ignore_ascii_case("josei")
+                        || al["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| psych_tag_re.is_match(&s(&t["name"]))))
+                });
+                al_hit || has_kw_or_genre_with(&db, it, &[], psych_re) || m.is_some_and(|m| psych_re.is_match(&m.ot))
+            }).collect(), "rating").into_iter().take(40).collect();
+
+            let prestige_title_re = crate::re!(r"(?i)ghost in the shell|cowboy bebop|fullmetal alchemist|hunter x hunter|steins;gate|violet evergarden|frieren|vinland saga|mob psycho|ghibli|miyazaki|satoshi kon|mamoru hosoda|makoto shinkai|naoki urasawa|masaaki yuasa|attack on titan|death note|\bmonster\b|mushishi|march comes in like a lion|ping pong|odd taxi|pluto|\borb\b");
+            let prestige_auteur_re = crate::re!(r"(?i)ghibli|miyazaki|satoshi kon|mamoru hosoda|makoto shinkai|naoki urasawa|masaaki yuasa|madhouse|kyoto animation|wit studio|mappa|bones|science saru");
+            let prestige_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().chain(mv_refs.iter().copied()).filter(|it| {
+                let m = meta_ref(&db, it);
+                let va_ok = m.map_or(it.rating >= 7.6, |m| m.va >= 7.6);
+                if !va_ok { return false; }
+                let al_prestige = app.lens.cached_anilist(&it.title)
+                    .is_some_and(|al| al["prestigeStudio"].as_bool().unwrap_or(false));
+                if al_prestige { return true; }
+                prestige_title_re.is_match(&it.title)
+                    || m.is_some_and(|m| prestige_title_re.is_match(&m.ot) || m.dir.iter().any(|d| prestige_title_re.is_match(d)) || prestige_auteur_re.is_match(&m.ov))
+                    || prestige_auteur_re.is_match(&it.plot)
+            }).collect(), "rating").into_iter().take(40).collect();
+
+            let zero_filler_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| {
+                let m = meta_ref(&db, it);
+                let va_ok = m.map_or(it.rating >= 7.8, |m| m.va >= 7.8);
+                let strict_filler = va_ok && crate::filler::cached_lookup(&app, &it.title).is_some_and(|sf| sf.filler_pct() <= 5.0);
+                let short_quality = m.is_some_and(|m| m.st.eq_ignore_ascii_case("Ended") && m.ns > 0 && m.ns <= 2 && m.va >= 7.8 && m.vc >= 100)
+                    && is_high_substance_item(&app, it, m);
+                strict_filler || short_quality
+            }).collect(), "rating").into_iter().take(40).collect();
             let fantasy_picks: Vec<&Item> = sort_meta_with(&db, tv_refs.iter().copied().filter(|it| has_kw_or_genre_with(&db, it, &[10765], crate::re!(r"(?i)reincarnat|another world|isekai|dungeon|magic|guild|level|rpg|mecha|gundam|cyber|future|space|elf|slime"))).collect(), "popular")
                 .into_iter().take(40).collect();
 
@@ -728,6 +919,9 @@ pub async fn page(app: Arc<App>) -> Value {
                 nf_picks,
                 shonen_picks,
                 dark_picks,
+                psych_picks,
+                prestige_picks,
+                zero_filler_picks,
                 fantasy_picks,
                 no_filler_picks,
                 short_binge_picks,
@@ -812,6 +1006,18 @@ pub async fn page(app: Arc<App>) -> Value {
         if !shonen.is_empty() { rows.push(json!({ "id": "an-shonen", "title": "Shonen & Battle Classics", "items": shonen })); }
         let dark: Vec<Value> = dark_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
         if !dark.is_empty() { rows.push(json!({ "id": "an-dark", "title": "Dark Fantasy & Seinen", "items": dark })); }
+        let psych: Vec<Value> = psych_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !psych.is_empty() {
+            rows.push(json!({ "id": "an-psych", "title": "Psychological & Human Nature Masterpieces", "sub": "Deep character studies, ethics, power, philosophy & existential themes", "items": psych }));
+        }
+        let prestige: Vec<Value> = prestige_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !prestige.is_empty() {
+            rows.push(json!({ "id": "an-prestige", "title": "Prestige Animation Studios & Auteurs", "sub": "Craft-first classics from Madhouse, Kyoto Animation, Wit, MAPPA, Bones, Ghibli & Science SARU", "items": prestige }));
+        }
+        let zero_filler: Vec<Value> = zero_filler_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
+        if !zero_filler.is_empty() {
+            rows.push(json!({ "id": "an-zero-filler", "title": "Zero-Filler & Tightly Paced Binge", "sub": "Strictly < 5% filler or tightly written multi-award arcs · zero wasted episodes", "items": zero_filler }));
+        }
         let fantasy: Vec<Value> = fantasy_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
         if !fantasy.is_empty() { rows.push(json!({ "id": "an-fantasy", "title": "Isekai, Magic & Sci-Fi", "items": fantasy })); }
         let no_filler: Vec<Value> = no_filler_picks.into_iter().map(|x| anime_card_with(&app, x, None, &tv_dubs)).collect();
@@ -858,7 +1064,9 @@ pub async fn page(app: Arc<App>) -> Value {
             "genres": Value::Object(g_map),
             "platforms": plat_vec.into_iter().map(|(n, c)| json!({ "name": n, "count": c })).collect::<Vec<_>>(),
             "dubStats": dub_stats(&app),
-            "skipStats": app.skipdb.stats()
+            "skipStats": app.skipdb.stats(),
+            "sceneStats": json!({ "analyzedCount": app.scene.count() }),
+            "lensStats": app.lens.stats()
         })
     })
     .await
@@ -1125,6 +1333,8 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
     let verified_only = dub_mode == "verified";
     let include_sub_only = dub_mode == "all" || get("sub") == "1";
     let no_filler = get("noFiller") == "1" || get("nofiller") == "1";
+    let high_substance = get("highSubstance") == "1";
+    let studio_f = get("studio").trim().to_lowercase();
     let sort = get("sort");
     let seen = if unwatched { Some(crate::discover::watched_set(app)) } else { None };
     let cat = app.catalog();
@@ -1148,6 +1358,12 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
                 }
             }
             let m = meta_ref(&db, it);
+            if high_substance && !is_high_substance_item(app, it, m) { continue; }
+            if !studio_f.is_empty() {
+                let studio_ok = app.lens.cached_anilist(&it.title)
+                    .is_some_and(|al| s(&al["studio"]).to_lowercase().contains(&studio_f));
+                if !studio_ok { continue; }
+            }
             let yr = m.map(|m| m.year()).filter(|&y| y > 0).or(it.year).unwrap_or(0);
             if y1 > 0 && yr < y1 { continue; }
             if y2 < 9999 && (yr == 0 || yr > y2) { continue; }
@@ -1413,5 +1629,83 @@ mod tests {
         assert!(!is_playback_idle_flags(false, false, false, true, false, false));
         assert!(!is_playback_idle_flags(false, false, false, false, true, false));
         assert!(!is_playback_idle_flags(false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn high_substance_filters_cams_and_reality_talk_and_keeps_quality_animation_drama() {
+        let mut drama_anim = Item { k: "s", id: 1, title: "Monster".into(), rating: 8.6, ..Default::default() };
+        let good_meta = Meta { g: vec![16, 18, 9648], l: "ja".into(), va: 8.5, vc: 800, ..Default::default() };
+
+        // Keeps high-rated Animation/Drama
+        assert!(eval_high_substance(&drama_anim, Some(&good_meta), false, || None, || (true, None), || None));
+
+        // Filters out CAM-only items
+        drama_anim.cam = true;
+        assert!(!eval_high_substance(&drama_anim, Some(&good_meta), true, || None, || (true, None), || None));
+        drama_anim.cam = false;
+
+        // Filters out Reality (10764), Talk (10767), Soap (10766) and Reality/Talk genre strings
+        let reality_meta = Meta { g: vec![10764], va: 8.0, vc: 200, ..Default::default() };
+        assert!(!eval_high_substance(&drama_anim, Some(&reality_meta), false, || None, || (false, None), || None));
+        let talk_meta = Meta { g: vec![10767], va: 8.2, vc: 300, ..Default::default() };
+        assert!(!eval_high_substance(&drama_anim, Some(&talk_meta), false, || None, || (false, None), || None));
+        let soap_meta = Meta { g: vec![10766], va: 8.0, vc: 200, ..Default::default() };
+        assert!(!eval_high_substance(&drama_anim, Some(&soap_meta), false, || None, || (false, None), || None));
+
+        let mut talk_genre_it = drama_anim.clone();
+        talk_genre_it.genre = "Talk Show, Comedy".into();
+        let plain_meta = Meta { g: vec![35], va: 8.1, vc: 200, ..Default::default() };
+        assert!(!eval_high_substance(&talk_genre_it, Some(&plain_meta), false, || None, || (false, None), || None));
+
+        // Documentary (99) overrides Reality/Talk exclusion
+        let doc_reality_meta = Meta { g: vec![99, 10764], va: 8.1, vc: 200, ..Default::default() };
+        assert!(eval_high_substance(&talk_genre_it, Some(&doc_reality_meta), false, || None, || (false, None), || None));
+
+        // Mind Lens brainrot / low substance check
+        assert!(!eval_high_substance(
+            &drama_anim,
+            Some(&good_meta),
+            false,
+            || Some(json!({ "substanceScore": 60, "brainrotRisk": 20 })),
+            || (true, None),
+            || None,
+        ));
+        assert!(!eval_high_substance(
+            &drama_anim,
+            Some(&good_meta),
+            false,
+            || Some(json!({ "substanceScore": 80, "brainrotRisk": 55 })),
+            || (true, None),
+            || None,
+        ));
+
+        // AniList adult & pure fanservice check vs philosophical pairing
+        assert!(!eval_high_substance(
+            &drama_anim,
+            Some(&good_meta),
+            false,
+            || None,
+            || (true, Some(json!({ "isAdult": true, "tags": [] }))),
+            || None,
+        ));
+        assert!(!eval_high_substance(
+            &drama_anim,
+            Some(&good_meta),
+            false,
+            || None,
+            || (true, Some(json!({ "isAdult": false, "tags": [{ "name": "Ecchi", "rank": 75 }] }))),
+            || None,
+        ));
+        assert!(eval_high_substance(
+            &drama_anim,
+            Some(&good_meta),
+            false,
+            || None,
+            || (true, Some(json!({ "isAdult": false, "tags": [{ "name": "Ecchi", "rank": 70 }, { "name": "Psychological", "rank": 85 }] }))),
+            || None,
+        ));
+
+        // High filler series (> 22%) filtered out
+        assert!(!eval_high_substance(&drama_anim, Some(&good_meta), false, || None, || (true, None), || Some(41.0)));
     }
 }

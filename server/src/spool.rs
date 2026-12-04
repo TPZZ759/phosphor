@@ -31,6 +31,7 @@ const BLOCK: u64 = 1 << 20;
 const MEM_CAP: u64 = 2048 << 20; // 2 GiB gigabit RAM cache (whole episodes/1080p films fit 100% in RAM)
 const BEHIND: u64 = 256 << 20; // 256 MiB kept behind playhead for instant rewinds
 const PRIME_BYTES: u64 = 4 << 20; // fast 4 MiB header prime before first reader attaches
+const PRE_PRIME_BYTES: u64 = 32 << 20; // warm 32 MiB head prime when pre-spooling the next episode
 const REUSE_GAP: u64 = 8 << 20; // stream through up to 8 MiB rather than reconnecting; jump directly on larger seeks
 const PIN_EDGE_BLOCKS: u64 = 8; // pin first 8 MiB + last 8 MiB (MKV Cues / MP4 moov-at-EOF never evicted)
 const READER_GAP_GRACE_MS: i64 = 5_000; // keep warm TCP socket across ffprobe -> mpv HDR settle
@@ -163,7 +164,8 @@ struct St {
     readers: HashMap<u64, Reader>,
     next_reader: u64,
     bitrate: f64, // bytes per second (file size / duration), once known
-    prime: bool,  // fetch the start of the file (up to PRIME_BYTES or EOF) before first reader joins
+    prime: bool,  // fetch the start of the file (up to prime_bytes or EOF) before first reader joins
+    prime_bytes: u64,
     refilling: bool, // high/low-water hysteresis: fill to cap_high, stay closed until ahead < cap_low
     connected: bool,
     upstream_pos: u64,
@@ -271,7 +273,8 @@ impl St {
             return None;
         }
         if self.prime {
-            let prime_goal = PRIME_BYTES.min(total);
+            let goal_base = if self.prime_bytes > 0 { self.prime_bytes } else { PRIME_BYTES };
+            let prime_goal = goal_base.min(total);
             let f = self.frontier(0);
             if f < prime_goal {
                 return Some(f);
@@ -738,7 +741,8 @@ impl Spool {
                         st.store(p, &chunk);
                         st.upstream_pos += chunk.len() as u64;
                         if st.prime {
-                            let goal = st.total.map_or(PRIME_BYTES, |tot| PRIME_BYTES.min(tot));
+                            let goal_base = if st.prime_bytes > 0 { st.prime_bytes } else { PRIME_BYTES };
+                            let goal = st.total.map_or(goal_base, |tot| goal_base.min(tot));
                             if st.frontier(0) >= goal {
                                 st.prime = false;
                             }
@@ -995,6 +999,12 @@ pub async fn attach(url: &str, ua: &str) -> Option<String> {
     };
     if let Some(sp) = promoted {
         sp.is_pre.store(false, SeqCst);
+        {
+            let mut st = sp.st.lock().unwrap();
+            st.prime = false;
+            st.refilling = true;
+            st.no_readers_since = 0;
+        }
         let old_cur = CUR.lock().unwrap().replace(sp.clone());
         if let Some(old) = old_cur {
             old.close();
@@ -1014,6 +1024,7 @@ pub async fn attach(url: &str, ua: &str) -> Option<String> {
         ua: ua.to_string(),
         st: Mutex::new(St {
             prime: true,
+            prime_bytes: PRIME_BYTES,
             refilling: true,
             ..Default::default()
         }),
@@ -1099,6 +1110,7 @@ pub async fn pre_spool_next(url: &str, ua: &str) -> bool {
         ua: ua.to_string(),
         st: Mutex::new(St {
             prime: true,
+            prime_bytes: PRE_PRIME_BYTES,
             refilling: true,
             ..Default::default()
         }),
@@ -1122,7 +1134,7 @@ pub async fn pre_spool_next(url: &str, ua: &str) -> bool {
     if let Some(old) = old_pre {
         old.close();
     }
-    println!("[spool] pre-spooling next episode (first 24 MB)");
+    println!("[spool] pre-spooling next episode (first 32 MB)");
     tokio::spawn(sp.clone().run());
     if wait_for_total(&sp, 15).await {
         true
@@ -1181,6 +1193,36 @@ pub fn detach() {
     if let Some(s) = old_pre {
         s.close();
     }
+}
+
+/// Tear down ONLY the currently playing `CUR` spool while preserving any pre-spooled `PRE` next
+/// episode intact for instantaneous `<1 ms` promotion during auto-next episode switching!
+pub fn detach_cur_keep_pre() {
+    let old_cur = CUR.lock().unwrap().take();
+    if let Some(s) = old_cur {
+        s.close();
+    }
+}
+
+/// True when `PRE` currently holds a valid (non-closed) pre-spooled episode.
+pub fn has_pre() -> bool {
+    PRE.lock().unwrap().as_ref().is_some_and(|s| !s.closed.load(SeqCst))
+}
+
+/// Metadata snapshot of the currently active spool: `(gen, local_url, total_bytes, is_eof)`.
+pub fn active_meta() -> Option<(u64, String, u64, bool)> {
+    let s = CUR.lock().unwrap().clone().filter(|s| !s.closed.load(SeqCst))?;
+    let st = s.st.lock().unwrap();
+    let total = st.total.filter(|&t| t > 0)?;
+    Some((s.gen, s.local_url(), total, st.is_eof()))
+}
+
+/// Metadata snapshot by provider URL (checks both `CUR` and `PRE`): `(gen, local_url, total_bytes, frontier0, is_eof)`.
+pub fn meta_for(url: &str) -> Option<(u64, String, u64, u64, bool)> {
+    let s = find_active_by_url(url)?;
+    let st = s.st.lock().unwrap();
+    let total = st.total.filter(|&t| t > 0)?;
+    Some((s.gen, s.local_url(), total, st.frontier(0), st.is_eof()))
 }
 
 /// Detach ONLY the spool matching `url`, leaving any pre-spooled next episode intact.
@@ -1361,13 +1403,13 @@ pub async fn serve(Path(gen): Path<u64>, headers: HeaderMap) -> Response {
                     r.pos = pos;
                     r.waiting = Some(pos);
                 }
-                // The provider has been unreachable for a long time: give up so the player can report it
-                if st.failing_since.map_or(false, |t| now_ms() - t > 45_000) {
+                // The upstream has been failing/stalled (e.g. HTTP 509): give up so readers don't hang indefinitely
+                if st.failing_since.is_some_and(|t| crate::util::now_ms() - t > 18_000) {
                     drop(st);
                     return Some((
                         Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
-                            "provider unreachable",
+                            "spool upstream stalled",
                         )),
                         (g, end + 1),
                     ));
@@ -1577,5 +1619,48 @@ mod tests {
         assert_eq!(ep.cap_high(), 1200 * BLOCK);
         ep.readers.insert(1, Reader { pos: 0, served: 1024, waiting: None });
         assert_eq!(ep.target(), Some(0));
+    }
+
+    #[test]
+    fn detach_cur_keep_pre_preserves_prespooled_next_episode() {
+        let http = build_http_client().unwrap();
+        let make = |u: &str, is_pre: bool| {
+            Arc::new(Spool {
+                gen: GEN.fetch_add(1, SeqCst) + 1,
+                url: u.to_string(),
+                ua: "test".into(),
+                st: Mutex::new(St {
+                    total: Some(64 << 20),
+                    prime: true,
+                    prime_bytes: if is_pre { PRE_PRIME_BYTES } else { PRIME_BYTES },
+                    refilling: true,
+                    ..Default::default()
+                }),
+                data: Notify::new(),
+                demand: Notify::new(),
+                close_notify: Notify::new(),
+                closed: AtomicBool::new(false),
+                is_pre: AtomicBool::new(is_pre),
+                http: http.clone(),
+            })
+        };
+        let ep1 = make("http://example.invalid/ep1.mkv", false);
+        let ep2 = make("http://example.invalid/ep2.mkv", true);
+        *CUR.lock().unwrap() = Some(ep1.clone());
+        *PRE.lock().unwrap() = Some(ep2.clone());
+
+        assert!(has_pre());
+        assert_eq!(ep2.st.lock().unwrap().target(), Some(0));
+
+        // Switching episodes calls detach_cur_keep_pre() -> ep1 MUST close while ep2 stays intact in PRE!
+        detach_cur_keep_pre();
+        assert!(ep1.closed.load(SeqCst));
+        assert!(!ep2.closed.load(SeqCst));
+        assert!(has_pre());
+        assert!(local_for("http://example.invalid/ep2.mkv").is_some());
+
+        // Cleanup globals after test
+        detach();
+        assert!(!has_pre());
     }
 }

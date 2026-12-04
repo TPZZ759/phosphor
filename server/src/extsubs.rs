@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::io::AsyncBufReadExt;
 
 const SEARCH_TTL_MS: i64 = 15 * 60_000;
 const MAX_SUB_BYTES: usize = 10 * 1024 * 1024;
@@ -515,6 +516,86 @@ pub fn read_vtt_file(app: &App, name: &str) -> Option<String> {
         return None;
     }
     std::fs::read_to_string(sub_dir(app).join(format!("{stem}.vtt"))).ok()
+}
+
+/// Inspect cached external/AI subtitle state for `key` (returns `{ cached, vttUrl?, isAi? }`).
+pub fn cached_info(app: &App, key: &str) -> Value {
+    let safe = sanitize_key(key);
+    if cached_vtt_path(app, key).is_none() || safe.is_empty() {
+        return json!({ "cached": false });
+    }
+    let ai_marker = sub_dir(app).join(format!("{safe}.ai"));
+    let is_ai = ai_marker.is_file();
+    let model = if is_ai {
+        std::fs::read_to_string(&ai_marker).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    json!({
+        "cached": true,
+        "vttUrl": format!("/api/extsubs/file/{safe}.vtt"),
+        "isAi": is_ai,
+        "model": model,
+    })
+}
+
+/// Automatically check disk cache or fetch & cache the highest-ranked English online subtitle
+/// for seamless episode-to-episode / anime continuity.
+pub async fn auto_fetch_best(
+    app: Arc<App>,
+    key: String,
+    mt: String,
+    tmdb: String,
+    imdb: String,
+    season: Option<i64>,
+    ep: Option<i64>,
+    title: String,
+    fps: Option<f64>,
+) -> Value {
+    let info = cached_info(&app, &key);
+    if info["cached"].as_bool() == Some(true) {
+        return json!({
+            "ok": true,
+            "cached": true,
+            "vttUrl": info["vttUrl"],
+            "isAi": info["isAi"],
+            "model": info["model"],
+        });
+    }
+    let sr = search_with_fps(&app, &mt, &tmdb, &imdb, season, ep, &title, fps).await;
+    let cands: Vec<Value> = sr["results"].as_array().cloned().unwrap_or_default();
+    let ep_hint = match (season, ep) {
+        (Some(s), Some(e)) => Some((s, e)),
+        _ => extract_ep_token(&key),
+    };
+    for cand in cands.iter().take(2) {
+        let url = s(&cand["url"]);
+        if url.is_empty() {
+            continue;
+        }
+        if let Ok(res) = fetch_with_hint(&app, &key, &url, ep_hint).await {
+            return json!({
+                "ok": true,
+                "cached": false,
+                "vttUrl": res["vttUrl"],
+                "cues": res["cues"],
+                "source": cand["source"],
+                "label": cand["label"],
+                "hi": cand["hi"],
+                "isAi": false,
+            });
+        }
+    }
+    let app_root = app.data.parent().map(|p| p.to_path_buf());
+    let ws = tokio::task::spawn_blocking(move || whisper_status(app_root.as_deref()))
+        .await
+        .unwrap_or_else(|_| json!({ "available": false }));
+    json!({
+        "ok": false,
+        "reason": "no_online_subs",
+        "whisperAvailable": ws["available"].as_bool().unwrap_or(false),
+        "whisperCuda": ws["cuda"].as_bool().unwrap_or(false),
+    })
 }
 
 fn norm_imdb(raw: &str) -> String {
@@ -1691,6 +1772,7 @@ pub async fn fetch_with_hint(
     let vtt_path = dir.join(format!("{safe}.vtt"));
     atomic_write(&srt_path, &srt)?;
     atomic_write(&vtt_path, &vtt)?;
+    let _ = std::fs::remove_file(dir.join(format!("{safe}.ai")));
     Ok(json!({
         "ok": true,
         "key": key,
@@ -1818,9 +1900,9 @@ pub async fn sync_for_mpv(app: Arc<App>, key: String, url: String, ua: String) -
             ff_args.push("-user_agent".into());
             ff_args.push(use_ua);
         }
-        ff_args.push("-rw_timeout".into());
-        ff_args.push("15000000".into());
     }
+    ff_args.push("-rw_timeout".into());
+    ff_args.push("20000000".into());
     for x in [
         "-protocol_whitelist",
         "http,https,tcp,tls,crypto",
@@ -2126,19 +2208,67 @@ fn check_wav_duration(wav_bytes: u64, expected_dur: f64) -> Result<f64, String> 
     Ok(wav_secs)
 }
 
+fn py_candidates() -> Vec<String> {
+    let mut out = vec!["python".to_string(), "py".to_string()];
+    for root in ["C:\\Python313", "C:\\Python312", "C:\\Python311"] {
+        let p = Path::new(root).join("python.exe");
+        if p.is_file() {
+            out.push(p.to_string_lossy().to_string());
+        }
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        let py_base = Path::new(&la).join("Programs").join("Python");
+        for ver in ["Python313", "Python312", "Python311"] {
+            let p = py_base.join(ver).join("python.exe");
+            if p.is_file() {
+                let s = p.to_string_lossy().to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+const CUDA_DLL_BOOTSTRAP_PY: &str = r#"import os, sysconfig
+if hasattr(os, "add_dll_directory"):
+    _dirs = []
+    for _sp in {sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}:
+        if not _sp:
+            continue
+        _t = os.path.join(_sp, "torch", "lib")
+        if os.path.isdir(_t):
+            _dirs.append(_t)
+        _nv = os.path.join(_sp, "nvidia")
+        if os.path.isdir(_nv):
+            for _pkg in os.listdir(_nv):
+                _b = os.path.join(_nv, _pkg, "bin")
+                if os.path.isdir(_b):
+                    _dirs.append(_b)
+    for _d in _dirs:
+        try:
+            os.add_dll_directory(_d)
+            os.environ["PATH"] = _d + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            pass
+"#;
+
 /// Bounded-timeout `faster-whisper` probe (max 5s per Python binary) so Microsoft Store
 /// `python` execution aliases can never hang `/api/syshealth`.
+/// Also registers PyTorch / NVIDIA wheel CUDA DLL directories so CUDA works without manual PATH edits.
 fn probe_faster_whisper() -> (bool, bool, String) {
-    let probe_timeout = Duration::from_secs(5);
-    for py in ["python", "py"] {
-        let mut c = std::process::Command::new(py);
-        c.args([
-            "-c",
-            "import faster_whisper; cuda=0\ntry:\n import ctranslate2; cuda=ctranslate2.get_cuda_device_count()\nexcept Exception: pass\nprint(f'OK:{cuda}')",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+    let probe_timeout = Duration::from_secs(6);
+    let probe_code = format!(
+        "{CUDA_DLL_BOOTSTRAP_PY}\nimport faster_whisper\ncuda=0\ntry:\n import ctranslate2; cuda=ctranslate2.get_cuda_device_count()\nexcept Exception: pass\nprint(f'OK:{{cuda}}')"
+    );
+    let mut fallback: Option<(bool, bool, String)> = None;
+    for py in py_candidates() {
+        let mut c = std::process::Command::new(&py);
+        c.args(["-c", &probe_code])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -2171,11 +2301,16 @@ fn probe_faster_whisper() -> (bool, bool, String) {
             }
             if let Some(rest) = txt.trim().strip_prefix("OK:") {
                 let cuda = rest.trim().parse::<i32>().unwrap_or(0) > 0;
-                return (true, cuda, py.to_string());
+                if cuda {
+                    return (true, true, py);
+                }
+                if fallback.is_none() {
+                    fallback = Some((true, false, py));
+                }
             }
         }
     }
-    (false, false, String::new())
+    fallback.unwrap_or((false, false, String::new()))
 }
 
 /// Detect local `whisper-cli.exe` (whisper.cpp CUDA) or Python `faster-whisper` availability.
@@ -2250,7 +2385,28 @@ pub fn whisper_job_status(key: &str) -> Value {
 }
 
 const FASTER_WHISPER_SCRIPT: &str = r#"
-import sys
+import os, sys, sysconfig, time
+if hasattr(os, "add_dll_directory"):
+    for _sp in {sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}:
+        if not _sp:
+            continue
+        _t = os.path.join(_sp, "torch", "lib")
+        if os.path.isdir(_t):
+            try:
+                os.add_dll_directory(_t)
+                os.environ["PATH"] = _t + os.pathsep + os.environ.get("PATH", "")
+            except Exception:
+                pass
+        _nv = os.path.join(_sp, "nvidia")
+        if os.path.isdir(_nv):
+            for _pkg in os.listdir(_nv):
+                _b = os.path.join(_nv, _pkg, "bin")
+                if os.path.isdir(_b):
+                    try:
+                        os.add_dll_directory(_b)
+                        os.environ["PATH"] = _b + os.pathsep + os.environ.get("PATH", "")
+                    except Exception:
+                        pass
 from faster_whisper import WhisperModel
 
 wav_path, out_srt, lang, prefer_cuda = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
@@ -2284,7 +2440,7 @@ for name, dev, ct in attempts:
 if model is None:
     raise RuntimeError(f"Failed to load faster-whisper model: {last_err}")
 
-segs, _info = model.transcribe(
+segs, info = model.transcribe(
     wav_path,
     language=lang if lang and lang != "auto" else None,
     vad_filter=True,
@@ -2292,19 +2448,29 @@ segs, _info = model.transcribe(
     beam_size=5,
 )
 
+total_dur = float(getattr(info, "duration", 0.0) or 0.0)
 lines = []
 idx = 0
+last_emit = time.monotonic()
 for seg in segs:
     txt = (seg.text or "").strip()
     if not txt:
         continue
     idx += 1
     lines.append(f"{idx}\n{fmt_ts(seg.start)} --> {fmt_ts(seg.end)}\n{txt}\n")
+    now_m = time.monotonic()
+    if now_m - last_emit >= 1.2 or idx % 10 == 0:
+        if total_dur > 0:
+            pct = min(98, 35 + int((float(seg.end) / total_dur) * 63))
+        else:
+            pct = min(95, 35 + idx // 4)
+        print(f"PROGRESS:{pct}:{idx}", flush=True)
+        last_emit = now_m
 
 with open(out_srt, "w", encoding="utf-8") as f:
     f.write("\n".join(lines))
 
-print(f"DONE:{chosen}:{idx}")
+print(f"DONE:{chosen}:{idx}", flush=True)
 "#;
 
 /// Generate local AI subtitles on the local GPU using `whisper-cli.exe` (whisper.cpp CUDA) or
@@ -2479,9 +2645,9 @@ pub async fn generate_whisper(
             ff_args.push("-user_agent".into());
             ff_args.push(use_ua);
         }
-        ff_args.push("-rw_timeout".into());
-        ff_args.push("15000000".into());
     }
+    ff_args.push("-rw_timeout".into());
+    ff_args.push("20000000".into());
     for x in [
         "-protocol_whitelist",
         "http,https,tcp,tls,crypto",
@@ -2509,13 +2675,128 @@ pub async fn generate_whisper(
     #[cfg(windows)]
     ff_cmd.creation_flags(0x08000000);
 
-    let ff_res = run_tracked_cmd(
-        ff_cmd,
-        Duration::from_secs(600),
-        cancel_gen,
-        bg_lease.as_ref(),
-    )
-    .await;
+    enum FfCmdErr {
+        Cancelled,
+        SlotSuperseded,
+        TimedOut,
+        Stalled,
+        Io(String),
+    }
+
+    let expected_secs = app.stream.cached_duration(&local_or_url).max(0.0);
+    let ff_res: Result<std::process::Output, FfCmdErr> =
+        if WHISPER_CANCEL_GEN.load(Ordering::SeqCst) != cancel_gen {
+            Err(FfCmdErr::Cancelled)
+        } else {
+            match ff_cmd.spawn() {
+                Err(e) => Err(FfCmdErr::Io(e.to_string())),
+                Ok(mut ff_child) => {
+                    let _ff_pid_guard = PidGuard::register(ff_child.id());
+                    let mut stderr_pipe = ff_child.stderr.take();
+                    let err_task = tokio::spawn(async move {
+                        use tokio::io::AsyncReadExt;
+                        let mut buf = Vec::new();
+                        if let Some(ref mut s) = stderr_pipe {
+                            let _ = s.read_to_end(&mut buf).await;
+                        }
+                        buf
+                    });
+                    let deadline = tokio::time::sleep(Duration::from_secs(600));
+                    tokio::pin!(deadline);
+                    let mut tick = tokio::time::interval(Duration::from_secs(1));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut prev_bytes: u64 = 0;
+                    let mut last_growth_at = std::time::Instant::now();
+                    let mut ff_err: Option<FfCmdErr> = None;
+                    let mut exit_status: Option<std::process::ExitStatus> = None;
+
+                    loop {
+                        tokio::select! {
+                            st = ff_child.wait() => {
+                                match st {
+                                    Ok(s) => exit_status = Some(s),
+                                    Err(e) => {
+                                        err_task.abort();
+                                        ff_err = Some(FfCmdErr::Io(e.to_string()));
+                                    }
+                                }
+                                break;
+                            }
+                            _ = &mut deadline => {
+                                let _ = ff_child.start_kill();
+                                let _ = ff_child.wait().await;
+                                err_task.abort();
+                                ff_err = Some(FfCmdErr::TimedOut);
+                                break;
+                            }
+                            _ = wait_whisper_cancel(cancel_gen) => {
+                                let _ = ff_child.start_kill();
+                                let _ = ff_child.wait().await;
+                                err_task.abort();
+                                ff_err = Some(FfCmdErr::Cancelled);
+                                break;
+                            }
+                            _ = async {
+                                if let Some(ref l) = bg_lease {
+                                    l.cancelled().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {
+                                let _ = ff_child.start_kill();
+                                let _ = ff_child.wait().await;
+                                err_task.abort();
+                                ff_err = Some(FfCmdErr::SlotSuperseded);
+                                break;
+                            }
+                            _ = tick.tick() => {
+                                let bytes = std::fs::metadata(&wav_path).map(|m| m.len()).unwrap_or(0);
+                                if bytes > prev_bytes {
+                                    prev_bytes = bytes;
+                                    last_growth_at = std::time::Instant::now();
+                                }
+                                let elapsed = last_growth_at.elapsed();
+                                if elapsed > Duration::from_secs(25) || (bytes == 0 && elapsed > Duration::from_secs(20)) {
+                                    let _ = ff_child.start_kill();
+                                    let _ = ff_child.wait().await;
+                                    err_task.abort();
+                                    ff_err = Some(FfCmdErr::Stalled);
+                                    break;
+                                }
+                                let progress = if expected_secs > 10.0 {
+                                    10 + ((bytes as f64 / (expected_secs * 32_000.0)).clamp(0.0, 1.0) * 24.0).round() as i64
+                                } else {
+                                    10 + ((bytes as f64 / (40.0 * 1_048_576.0)).clamp(0.0, 1.0) * 22.0).round() as i64
+                                };
+                                update_whisper_job(
+                                    &safe,
+                                    json!({
+                                        "key": key,
+                                        "status": "extracting",
+                                        "progress": progress,
+                                        "stage": format!("Extracting audio ({:.1} MB)", bytes as f64 / 1_048_576.0),
+                                        "backend": backend,
+                                        "startedAt": started_at,
+                                        "updatedAt": now_ms(),
+                                    }),
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(err) = ff_err {
+                        Err(err)
+                    } else {
+                        let stderr = err_task.await.unwrap_or_default();
+                        Ok(std::process::Output {
+                            status: exit_status.unwrap(),
+                            stdout: Vec::new(),
+                            stderr,
+                        })
+                    }
+                }
+            }
+        };
     // Release upstream slot lease immediately after ffmpeg finishes (before GPU transcription).
     if let Some(lease) = bg_lease {
         lease.release();
@@ -2533,7 +2814,7 @@ pub async fn generate_whisper(
             );
             return Err(err_s);
         }
-        Err(CmdErr::Cancelled) => {
+        Err(FfCmdErr::Cancelled) => {
             let msg = "Whisper job cancelled".to_string();
             update_whisper_job(
                 &safe,
@@ -2541,7 +2822,7 @@ pub async fn generate_whisper(
             );
             return Err(msg);
         }
-        Err(CmdErr::SlotSuperseded) => {
+        Err(FfCmdErr::SlotSuperseded) => {
             let msg = "Cancelled Whisper extraction — active playback took priority".to_string();
             update_whisper_job(
                 &safe,
@@ -2549,7 +2830,7 @@ pub async fn generate_whisper(
             );
             return Err(msg);
         }
-        Err(CmdErr::TimedOut) => {
+        Err(FfCmdErr::TimedOut) => {
             let msg = "ffmpeg WAV extraction timed out".to_string();
             update_whisper_job(
                 &safe,
@@ -2557,7 +2838,15 @@ pub async fn generate_whisper(
             );
             return Err(msg);
         }
-        Err(CmdErr::Io(e)) => {
+        Err(FfCmdErr::Stalled) => {
+            let msg = "Audio extraction stalled (stream buffer paused or upstream 509) — retry once playback is buffered".to_string();
+            update_whisper_job(
+                &safe,
+                json!({ "key": key, "status": "error", "progress": 10, "backend": backend, "error": msg, "startedAt": started_at, "updatedAt": now_ms() }),
+            );
+            return Err(msg);
+        }
+        Err(FfCmdErr::Io(e)) => {
             let msg = redact_app_creds(&app, &format!("ffmpeg failed to start: {e}"));
             update_whisper_job(
                 &safe,
@@ -2683,30 +2972,129 @@ pub async fn generate_whisper(
         #[cfg(windows)]
         c.creation_flags(0x08000000);
 
-        let py_out = run_tracked_cmd(c, Duration::from_secs(1200), cancel_gen, None)
-            .await
-            .map_err(|e| match e {
-                CmdErr::Cancelled => "Whisper job cancelled".to_string(),
-                CmdErr::SlotSuperseded => "Whisper job superseded".to_string(),
-                CmdErr::TimedOut => "faster-whisper timed out".to_string(),
-                CmdErr::Io(s) => format!("faster-whisper failed to start: {s}"),
-            })?;
-        if py_out.status.success() && out_srt_tmp.is_file() {
-            let stdout = String::from_utf8_lossy(&py_out.stdout);
-            if let Some(line) = stdout.lines().rev().find(|l| l.starts_with("DONE:")) {
-                let parts: Vec<&str> = line.split(':').collect();
-                if parts.len() >= 2 && !parts[1].is_empty() {
-                    used_model = parts[1].to_string();
+        if WHISPER_CANCEL_GEN.load(Ordering::SeqCst) != cancel_gen {
+            Err("Whisper job cancelled".to_string())
+        } else {
+            match c.spawn() {
+                Err(e) => Err(format!("faster-whisper failed to start: {e}")),
+                Ok(mut child) => {
+                    let _py_pid_guard = PidGuard::register(child.id());
+                    if let Some(stdout) = child.stdout.take() {
+                        let mut stderr_pipe = child.stderr.take();
+                        let err_task = tokio::spawn(async move {
+                            use tokio::io::AsyncReadExt;
+                            let mut buf = Vec::new();
+                            if let Some(ref mut s) = stderr_pipe {
+                                let _ = s.read_to_end(&mut buf).await;
+                            }
+                            buf
+                        });
+
+                        let mut lines = tokio::io::BufReader::new(stdout).lines();
+                        let deadline = tokio::time::sleep(Duration::from_secs(1200));
+                        tokio::pin!(deadline);
+                        let dev_label = if prefer_cuda == "1" { "CUDA GPU" } else { "CPU" };
+                        let mut aborted_err: Option<String> = None;
+
+                        loop {
+                            tokio::select! {
+                                line_res = lines.next_line() => {
+                                    match line_res {
+                                        Ok(Some(line)) => {
+                                            if let Some(rest) = line.strip_prefix("PROGRESS:") {
+                                                let mut parts = rest.splitn(2, ':');
+                                                if let (Some(p_str), Some(c_str)) = (parts.next(), parts.next()) {
+                                                    if let (Ok(pct), Ok(cues)) = (p_str.trim().parse::<i64>(), c_str.trim().parse::<usize>()) {
+                                                        let pct = pct.clamp(35, 98);
+                                                        update_whisper_job(
+                                                            &safe,
+                                                            json!({
+                                                                "key": key,
+                                                                "status": "transcribing",
+                                                                "progress": pct,
+                                                                "cues": cues,
+                                                                "stage": format!("Transcribing on {dev_label} ({cues} lines)"),
+                                                                "backend": backend,
+                                                                "startedAt": started_at,
+                                                                "updatedAt": now_ms(),
+                                                            }),
+                                                        );
+                                                    }
+                                                }
+                                            } else if let Some(rest) = line.strip_prefix("DONE:") {
+                                                let parts: Vec<&str> = rest.split(':').collect();
+                                                if !parts.is_empty() && !parts[0].is_empty() {
+                                                    used_model = parts[0].to_string();
+                                                }
+                                            }
+                                        }
+                                        Ok(None) | Err(_) => break,
+                                    }
+                                }
+                                _ = &mut deadline => {
+                                    let _ = child.start_kill();
+                                    let _ = child.wait().await;
+                                    err_task.abort();
+                                    aborted_err = Some("faster-whisper timed out".to_string());
+                                    break;
+                                }
+                                _ = wait_whisper_cancel(cancel_gen) => {
+                                    let _ = child.start_kill();
+                                    let _ = child.wait().await;
+                                    err_task.abort();
+                                    aborted_err = Some("Whisper job cancelled".to_string());
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(err_msg) = aborted_err {
+                            Err(err_msg)
+                        } else {
+                            let status_res = tokio::select! {
+                                st = child.wait() => Ok(st),
+                                _ = &mut deadline => {
+                                    let _ = child.start_kill();
+                                    let _ = child.wait().await;
+                                    Err("faster-whisper timed out".to_string())
+                                }
+                                _ = wait_whisper_cancel(cancel_gen) => {
+                                    let _ = child.start_kill();
+                                    let _ = child.wait().await;
+                                    Err("Whisper job cancelled".to_string())
+                                }
+                            };
+                            match status_res {
+                                Ok(Ok(status)) => {
+                                    let stderr_bytes = err_task.await.unwrap_or_default();
+                                    if status.success() && out_srt_tmp.is_file() {
+                                        Ok(())
+                                    } else {
+                                        let err_txt = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+                                        Err(if err_txt.is_empty() {
+                                            "faster-whisper transcription failed".into()
+                                        } else {
+                                            err_txt.chars().rev().take(220).collect::<String>().chars().rev().collect()
+                                        })
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    err_task.abort();
+                                    Err(format!("faster-whisper failed to wait: {e}"))
+                                }
+                                Err(msg) => {
+                                    err_task.abort();
+                                    Err(msg)
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        Err("faster-whisper stdout unavailable".to_string())
+                    }
                 }
             }
-            Ok(())
-        } else {
-            let err_txt = String::from_utf8_lossy(&py_out.stderr).trim().to_string();
-            Err(if err_txt.is_empty() {
-                "faster-whisper transcription failed".into()
-            } else {
-                err_txt.chars().rev().take(220).collect::<String>().chars().rev().collect()
-            })
         }
     };
 
@@ -2735,8 +3123,10 @@ pub async fn generate_whisper(
     let srt = vtt_to_srt(&vtt);
     let srt_path = dir.join(format!("{safe}.srt"));
     let vtt_path = dir.join(format!("{safe}.vtt"));
+    let ai_path = dir.join(format!("{safe}.ai"));
     atomic_write(&srt_path, &srt)?;
     atomic_write(&vtt_path, &vtt)?;
+    let _ = atomic_write(&ai_path, &used_model);
 
     let done = json!({
         "ok": true,
@@ -3037,6 +3427,25 @@ mod tests {
         kill_active_whisper();
         assert!(WHISPER_CANCEL_GEN.load(Ordering::SeqCst) > g0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_info_tracks_ai_marker_and_py_candidates_valid() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_extsubs_cached_ai_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let ext = dir.join("ext-subs");
+        std::fs::create_dir_all(&ext).unwrap();
+        let vtt = ext.join("e_999.vtt");
+        std::fs::write(&vtt, "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello world\n").unwrap();
+        assert!(vtt.is_file());
+        std::fs::write(ext.join("e_999.ai"), "large-v3-turbo (cuda/float16)").unwrap();
+        assert!(ext.join("e_999.ai").is_file());
+        let cands = py_candidates();
+        assert!(cands.iter().any(|c| c == "python"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -73,6 +73,8 @@ pub struct App {
     pub display: crate::display::DisplayCtl,
     pub mpv: crate::mpv::Mpv,
     pub dubs: crate::anime::DubCache,
+    pub scene: crate::scene::SceneEngine,
+    pub lens: crate::lens::LensCache,
     /// stream request generation (newest wins)
     pub stream_gen: std::sync::atomic::AtomicU64,
 }

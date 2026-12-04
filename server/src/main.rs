@@ -1,5 +1,5 @@
 // Personal streaming front-end for an Xtream Codes subscription — Rust server.
-mod slot; mod subsync; mod fmp4; mod intro; mod skipdb; mod remote; mod guide; mod sync; mod cast; mod epgx; mod display; mod mpv; mod spool; mod livebuf; mod anime; mod docs; mod extsubs; mod filler; mod fights; mod showcase; mod radar; mod dna; mod marathons; mod app; mod catalog; mod discover; mod extras; mod fixtures; mod meta; mod rec; mod sports; mod store; mod stream; mod tmdb; mod util; mod xc;
+mod slot; mod subsync; mod fmp4; mod intro; mod skipdb; mod remote; mod guide; mod sync; mod cast; mod epgx; mod display; mod mpv; mod spool; mod livebuf; mod scene; mod lens; mod daily; mod anime; mod docs; mod extsubs; mod filler; mod fights; mod showcase; mod radar; mod dna; mod marathons; mod app; mod catalog; mod discover; mod extras; mod fixtures; mod meta; mod rec; mod sports; mod store; mod stream; mod tmdb; mod util; mod xc;
 pub use extras::notify;
 
 pub fn notify_all(app: &App, kind: &str, title: &str, body: &str, link: &str, action: Value) {
@@ -207,13 +207,14 @@ async fn main() {
         prewarm_running: Default::default(), prewarm_pending: Default::default(), epg: Default::default(),
         syncing: Default::default(), sync_error: Default::default(), stream: stream::Streamer::new(&data), fixtures: Default::default(),
         omdb: extras::Omdb::new(data.join("omdb.json")), kw_cache: Default::default(), acct: Default::default(), events_raw: Default::default(),
-        net_idx: Default::default(), xinfo: Default::default(), xinfo_inflight: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), http, cfg, data,
+        net_idx: Default::default(), xinfo: Default::default(), xinfo_inflight: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), scene: scene::SceneEngine::new(&data), lens: lens::LensCache::new(&data), http, cfg, data,
     });
 
     tokio::spawn(startup(app.clone()));
     if remote::enabled(&app) { remote::ensure_listener(app.clone()); }
     spawn_loops(app.clone());
     tokio::spawn(display::watchdog(app.clone()));
+    daily::spawn_daily_loop(app.clone());
 
     let api = Router::new()
         .route("/api/status", get(status)).route("/api/account", get(account)).route("/api/preflight", get(preflight))
@@ -228,11 +229,18 @@ async fn main() {
         .route("/api/dna", get(dna_page)).route("/api/specials", get(specials_page)).route("/api/specials/browse", get(specials_browse))
         .route("/api/marathons", get(marathons_page)).route("/api/marathons/{slug}", get(marathons_detail)).route("/api/marathons/{slug}/order", post(marathons_set_order))
         .route("/api/extsubs/search", get(extsubs_search)).route("/api/extsubs/fetch", post(extsubs_fetch)).route("/api/extsubs/file/{name}", get(extsubs_file)).route("/api/extsubs/sync/{key}", get(extsubs_sync))
+        .route("/api/extsubs/cached/{key}", get(extsubs_cached_route))
+        .route("/api/extsubs/auto", post(extsubs_auto_route))
         .route("/api/extsubs/sync-mpv", post(extsubs_sync_mpv))
         .route("/api/extsubs/whisper", get(extsubs_whisper_get).post(extsubs_whisper_post))
         .route("/api/extsubs/whisper/status", get(extsubs_whisper_status))
         .route("/api/extsubs/whisper/job/{key}", get(extsubs_whisper_job))
         .route("/api/extsubs/whisper/cancel", post(extsubs_whisper_cancel))
+        .route("/api/lens/stats", get(lens_stats_route))
+        .route("/api/lens/{k}/{id}", get(lens_get_route))
+        .route("/api/skips/live/{ep}", get(skips_live_route))
+        .route("/api/health/daily", get(daily_health_get))
+        .route("/api/health/daily/run", post(daily_health_run))
         .route("/api/dvr/start", post(dvr_start)).route("/api/dvr/stop", post(dvr_stop)).route("/api/dvr/status", get(dvr_status)).route("/api/dvr/list", get(dvr_list))
         .route("/api/prespool", post(prespool_route))
         .route("/api/concierge", post(concierge_route))
@@ -568,7 +576,16 @@ async fn preflight(State(app): A, Query(q): Q) -> Response {
     match app.account(true).await { Ok(a) => j(json!({ "busy": a.active >= a.max, "active": a.active, "max": a.max })), Err(_) => j(json!({ "busy": false, "unknown": true })) }
 }
 async fn settings_get(State(app): A) -> Response {
-    j(json!({ "savedRows": app.state.read(|st| st["savedRows"].clone()), "omdbKeySet": !app.cfg.str("omdbKey").trim().is_empty(), "tmdbKeySet": app.tmdb.enabled(), "servers": app.cfg.get("servers"), "active": app.xc.base() }))
+    j(json!({
+        "savedRows": app.state.read(|st| st["savedRows"].clone()),
+        "omdbKeySet": !app.cfg.str("omdbKey").trim().is_empty(),
+        "tmdbKeySet": app.tmdb.enabled(),
+        "llmEndpoint": app.cfg.str("llmEndpoint"),
+        "llmModel": app.cfg.str("llmModel"),
+        "geminiKeySet": !app.cfg.str("geminiKey").trim().is_empty(),
+        "servers": app.cfg.get("servers"),
+        "active": app.xc.base()
+    }))
 }
 async fn settings_post(State(app): A, Json(b): Json<Value>) -> Response {
     if let Some(k) = b["tmdbKey"].as_str() {
@@ -588,7 +605,28 @@ async fn settings_post(State(app): A, Json(b): Json<Value>) -> Response {
         }
         app.cfg.set("omdbKey", json!(trimmed));
     }
-    j(json!({ "ok": true, "tmdbKeySet": app.tmdb.enabled(), "omdbKeySet": !app.cfg.str("omdbKey").is_empty() }))
+    if let Some(ep) = b["llmEndpoint"].as_str() {
+        app.cfg.set("llmEndpoint", json!(ep.trim()));
+    }
+    if let Some(m) = b["llmModel"].as_str() {
+        app.cfg.set("llmModel", json!(m.trim()));
+    }
+    if b["clearGeminiKey"].as_bool() == Some(true) {
+        app.cfg.set("geminiKey", json!(""));
+    } else if let Some(gk) = b["geminiKey"].as_str() {
+        let trimmed = gk.trim();
+        if !trimmed.is_empty() {
+            app.cfg.set("geminiKey", json!(trimmed));
+        }
+    }
+    j(json!({
+        "ok": true,
+        "tmdbKeySet": app.tmdb.enabled(),
+        "omdbKeySet": !app.cfg.str("omdbKey").is_empty(),
+        "llmEndpoint": app.cfg.str("llmEndpoint"),
+        "llmModel": app.cfg.str("llmModel"),
+        "geminiKeySet": !app.cfg.str("geminiKey").trim().is_empty()
+    }))
 }
 async fn sync_now(State(app): A) -> Response { tokio::spawn(sync(app.clone())); j(json!({ "ok": true })) }
 
@@ -1002,6 +1040,49 @@ async fn extsubs_whisper_cancel() -> Response {
     let _ = tokio::task::spawn_blocking(extsubs::kill_active_whisper).await;
     j(json!({ "ok": true, "cancelled": true }))
 }
+async fn extsubs_cached_route(State(app): A, Path(key): Path<String>) -> Response {
+    j(extsubs::cached_info(&app, &key))
+}
+async fn extsubs_auto_route(State(app): A, Json(b): Json<Value>) -> Response {
+    let key = s(&b["key"]);
+    if key.is_empty() { return err(400, "missing key"); }
+    let mt = { let m = s(&b["mt"]); if m.is_empty() { "tv".to_string() } else { m } };
+    let tmdb = s(&b["tmdb"]);
+    let imdb = s(&b["imdb"]);
+    let season = b["season"].as_i64();
+    let ep = b["ep"].as_i64();
+    let title = s(&b["title"]);
+    let fps = b["fps"].as_f64();
+    j(extsubs::auto_fetch_best(app, key, mt, tmdb, imdb, season, ep, title, fps).await)
+}
+async fn skips_live_route(State(app): A, Path(ep): Path<i64>, Query(q): Q) -> Response {
+    let is_anime = q.get("anime").is_some_and(|v| v == "1" || v == "true");
+    let mut v = scene::live_status_json(&app, ep, is_anime);
+    let ready = v["ready"].as_bool() == Some(true);
+    let analyzing = v["analyzing"].as_bool() == Some(true);
+    v["stage"] = json!(if ready && !analyzing { "done" } else if analyzing { "analyzing" } else { "pending" });
+    j(v)
+}
+async fn lens_stats_route(State(app): A) -> Response {
+    j(app.lens.stats())
+}
+async fn lens_get_route(State(app): A, Path((k, id)): Path<(String, String)>, Query(q): Q) -> Response {
+    let force = q.get("force").is_some_and(|v| v == "1" || v == "true");
+    match lens::analyze(&app, &k, &id, force).await {
+        Ok(v) => j(v),
+        Err(e) => err(404, &e),
+    }
+}
+async fn daily_health_get(State(app): A) -> Response {
+    let d = app.data.clone();
+    let rep = tokio::task::spawn_blocking(move || daily::latest_report(&d))
+        .await
+        .unwrap_or_else(|_| json!({ "status": "error" }));
+    j(rep)
+}
+async fn daily_health_run(State(app): A) -> Response {
+    j(daily::run_daily_pass(app, "manual").await)
+}
 async fn dvr_start(State(app): A, Json(b): Json<Value>) -> Response {
     let title = { let t = s(&b["title"]); if t.is_empty() { "Live TV".to_string() } else { t } };
     let retro = b["retroSecs"].as_f64().or_else(|| b["retroactiveSecs"].as_f64()).unwrap_or(0.0).max(0.0);
@@ -1052,13 +1133,47 @@ async fn dvr_list(State(app): A) -> Response {
 }
 async fn prespool_route(State(app): A, Json(b): Json<Value>) -> Response {
     let kind = { let k = s(&b["kind"]); if k.is_empty() { "series".to_string() } else { k } };
-    let id = s(&b["id"]);
+    let mut id = s(&b["id"]);
     if id.is_empty() || id == "0" { return err(400, "missing id"); }
-    let ext = b["ext"].as_str().map(String::from);
+    let mut ext = b["ext"].as_str().map(String::from);
+    if kind == "series" {
+        let sid = b["sid"].as_i64().unwrap_or(0);
+        let season = b["season"].as_i64().unwrap_or(-1);
+        let target_n = b["rawN"].as_i64().filter(|&x| x > 0).or_else(|| b["epn"].as_i64()).unwrap_or(0);
+        if sid > 0 && season >= 0 && target_n > 0 {
+            let alts = resolve_ep_alts_vec(&app, sid, season, target_n).await;
+            if let Some(best) = alts.iter().find(|a| a["cam"].as_bool() != Some(true) && a["id"].as_i64().unwrap_or(0) > 0) {
+                if let Some(bid) = best["id"].as_i64() {
+                    id = bid.to_string();
+                    let bext = s(&best["ext"]);
+                    if !bext.is_empty() {
+                        ext = Some(bext);
+                    }
+                }
+            }
+        }
+    }
     let url = upstream(&app, &kind, &id, ext.as_ref(), false);
     let ua = app.cfg.str("userAgent");
     let ok = spool::pre_spool_next(&url, &ua).await;
-    j(json!({ "ok": ok }))
+    if ok {
+        let a = app.clone();
+        let u = url.clone();
+        let ua2 = ua.clone();
+        tokio::spawn(async move {
+            for _ in 0..16 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if spool::local_for(&u).is_some() {
+                    let _ = a.stream.probe(&u, &ua2).await;
+                    break;
+                }
+                if !spool::has_pre() {
+                    break;
+                }
+            }
+        });
+    }
+    j(json!({ "ok": ok, "id": id }))
 }
 async fn concierge_route(State(app): A, Json(b): Json<Value>) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -2065,6 +2180,16 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
         out["subOnlyCount"] = json!(sub_only_count);
         out["skipFiller"] = json!(skip_filler);
         if let Some(sf) = show_filler { out["fillerSummary"] = sf.to_summary_json(); }
+        if let Some(al) = app.lens.cached_anilist(&it.title) {
+            out["anilist"] = al;
+        } else {
+            let a_al = app.clone();
+            let t_al = it.title.clone();
+            let y_al = it.year.map(i64::from);
+            tokio::spawn(async move {
+                let _ = lens::ensure_anilist(&a_al, &t_al, y_al).await;
+            });
+        }
     }
     j(out)
 }
@@ -2552,6 +2677,8 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
         let has_en = anime::record_probe_for(&app, &kind, nid, (sid > 0).then_some(sid), aud);
         p["hasEnAudio"] = json!(has_en);
     }
+    let sub_key = format!("{}:{id}", if kind == "series" { "e" } else { "m" });
+    p["cachedSub"] = extsubs::cached_info(&app, &sub_key);
     if kind == "series" {
         let dur = p["duration"].as_f64().unwrap_or(0.0);
         if is_anime && cached_dur <= 120.0 && dur > 120.0 && sn >= 0 && en > 0 {
@@ -2560,13 +2687,26 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
         let ep_id = id.parse::<i64>().unwrap_or(0);
         if ep_id > 0 && sid > 0 { app.skips.register(ep_id, sid, sn, en, dur); }
         let e = if ep_id > 0 { app.skips.entry(ep_id) } else { Value::Null };
+        let scene_ep = if ep_id > 0 { app.scene.get(ep_id) } else { None };
+        let scene_skips = scene_ep.as_ref().map(scene::to_episode_skips);
+        let combined_remote = match (remote_skips, scene_skips) {
+            (Some(mut r), Some(sc)) => {
+                if sc.intro.is_some() { r.intro = sc.intro; r.intro_uncertain = sc.intro_uncertain; }
+                if sc.credits.is_some() { r.credits = sc.credits; r.credits_end = sc.credits_end; r.post_credits = sc.post_credits; r.credits_mixed = sc.credits_mixed; }
+                if !sc.source.is_empty() { r.source = sc.source; }
+                Some(r)
+            }
+            (Some(r), None) => Some(r),
+            (None, Some(sc)) => Some(sc),
+            (None, None) => None,
+        };
         let ch_skips = p["skips"].as_array().cloned().unwrap_or_default();
         let ch_credits = p["chapterCredits"].as_f64();
         let ch_credits_end = p["chapterCreditsEnd"].as_f64();
         let a_intro = e["intro"].as_array().and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)));
         let a_credits = e["credits"].as_f64();
         let a_credits_end = e["creditsEnd"].as_f64();
-        let merged = skipdb::merge_all(&ch_skips, ch_credits, ch_credits_end, a_intro, a_credits, a_credits_end, remote_skips.as_ref(), dur, is_anime);
+        let merged = skipdb::merge_all(&ch_skips, ch_credits, ch_credits_end, a_intro, a_credits, a_credits_end, combined_remote.as_ref(), dur, is_anime);
         p["skips"] = Value::Array(merged.skips);
         p["intro"] = merged.intro.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
         p["recap"] = merged.recap.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
@@ -2576,6 +2716,7 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
         p["creditsMixed"] = json!(merged.credits_mixed);
         p["postCredits"] = merged.post_credits.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
         p["hasPostCredits"] = json!(merged.has_post_credits);
+        if scene_ep.is_some() { p["sceneReady"] = json!(true); }
         if !merged.source.is_empty() { p["skipSource"] = json!(merged.source); }
         if sn >= 0 && en > 0 {
             skipdb::spawn_prefetch_ahead(app.clone(), tmdb, imdb, sn, en, abs_ep, is_anime);
@@ -2674,7 +2815,23 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     let guard = Guard { app: app.clone(), seq };
     if kind == "series" { if let (Ok(ep), Some(sid)) = (id.parse::<i64>(), q.get("sid").and_then(|x| x.parse::<i64>().ok())) {
         let (a2, start, dur) = (app.clone(), num("t"), info.as_ref().and_then(|i| i["duration"].as_f64()).unwrap_or(0.0));
+        let sn = q.get("s").and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        let en = q.get("n").and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        let q_anime = q.get("anime").is_some_and(|v| v == "1" || v == "true");
+        let (tmdb, imdb, is_anime) = resolve_series_ids(&app, sid, q.get("tmdb").map(|s| s.as_str()), q.get("imdb").map(|s| s.as_str()), q_anime);
+        let u_scene = url.clone();
+        let a_scene = app.clone();
         app.stream.on_stop(seq, Box::new(move |pcm| { let a3 = a2.clone(); std::thread::spawn(move || intro::from_session(&a3.skips, &pcm, ep, sid, start, dur)); }));
+        if spooled && dur >= 120.0 {
+            tokio::spawn(async move {
+                let remote_sc = if sn >= 0 && en > 0 {
+                    skipdb::resolve_episode(&a_scene, &tmdb, &imdb, sn, en, 0, dur, is_anime).await
+                } else {
+                    None
+                };
+                scene::analyze_spooled_episode(a_scene, ep, sid, sn, en, u_scene, dur, is_anime, remote_sc).await;
+            });
+        }
     } }
     let body = if live || ts {
         let a3 = app.clone();
@@ -2695,9 +2852,21 @@ fn ts_cast_only(_q: &HashMap<String, String>) -> bool { false }
 /// Stop: only this page's own session (another app window may be the one playing).
 async fn stop(State(app): A, body: Option<Json<Value>>) -> Response {
     let pg = body.as_ref().and_then(|b| b["pg"].as_str()).unwrap_or("").to_string();
+    let keep_pre = body.as_ref().and_then(|b| b["keepPre"].as_bool()).unwrap_or(false);
     let owner = app.stream.owner.lock().unwrap().clone();
-    if pg.is_empty() || owner.is_empty() || owner == pg { app.stream.stop("user"); spool::detach(); livebuf::detach(); slot::cancel_current(); }
-    j(json!({ "ok": true }))
+    if pg.is_empty() || owner.is_empty() || owner == pg {
+        app.stream.stop("user");
+        if keep_pre {
+            spool::detach_cur_keep_pre();
+        } else {
+            spool::detach();
+        }
+        livebuf::detach();
+        if !(keep_pre && spool::has_pre()) {
+            slot::cancel_current();
+        }
+    }
+    j(json!({ "ok": true, "keptPre": keep_pre && spool::has_pre() }))
 }
 /// After the stream's last byte: if the session was cut or ffmpeg failed, end the response with an
 /// error so the player resumes, instead of a clean end that looks like "film finished".
@@ -3166,8 +3335,8 @@ fn apply_pick(app: &App, key: &str, v: &mut Vec<Value>) {
     apply_pick_val(&p, v);
 }
 /// The same episode in the show's other versions (other categories / 4K DV / Dolby Audio / clean sub-market 4K), best first.
-async fn ep_alts(State(app): A, Path((sid, season, n)): Path<(i64, i64, i64)>) -> Response {
-    let cat = app.catalog(); let Some(it) = cat.series_item(sid).cloned() else { return j(json!([])) };
+async fn resolve_ep_alts_vec(app: &App, sid: i64, season: i64, n: i64) -> Vec<Value> {
+    let cat = app.catalog(); let Some(it) = cat.series_item(sid).cloned() else { return vec![] };
     let mut specs = vec![(it.id, it.uhd, it.dv, it.bluray, it.dolby_audio, it.cam, false, it.cat.clone())];
     for v in &it.variants {
         let cid = cat.series_raw.get(&v.id).map(|x| x.cat.clone()).unwrap_or_default();
@@ -3195,10 +3364,14 @@ async fn ep_alts(State(app): A, Path((sid, season, n)): Path<(i64, i64, i64)>) -
         out.push(json!({
             "id": eid, "ext": ext, "uhd": uhd, "dv": dv, "bluray": bluray, "dolbyAudio": da, "cam": cam,
             "subMarket": sub_mkt, "nonEn": non_en, "catId": cid, "cat": cname,
-            "label": label, "health": source_health(&app, eid), "q": app.stream.quality_of_kind("series", eid),
+            "label": label, "health": source_health(app, eid), "q": app.stream.quality_of_kind("series", eid),
         }));
     }
-    rank_sources(&app, &mut out); apply_pick(&app, &format!("s:{sid}"), &mut out); j(json!(out))
+    rank_sources(app, &mut out); apply_pick(app, &format!("s:{sid}"), &mut out);
+    out
+}
+async fn ep_alts(State(app): A, Path((sid, season, n)): Path<(i64, i64, i64)>) -> Response {
+    j(json!(resolve_ep_alts_vec(&app, sid, season, n).await))
 }
 
 /// Extra guide for channels the provider's guide misses: download, match channels, reload if anything changed.
