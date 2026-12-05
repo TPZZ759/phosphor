@@ -42,6 +42,31 @@ const CAP_DEFAULT: u64 = 384 << 20;
 #[cfg_attr(not(test), allow(dead_code))]
 const REOPEN_WAIT_MS: i64 = crate::slot::CROSS_URL_COOLDOWN_MS; // polite gap when switching titles or recovering from a slot error
 
+static LAST_REJECT_AT: AtomicI64 = AtomicI64::new(0);
+static LAST_REJECT_CODE: AtomicU16 = AtomicU16::new(0);
+
+fn record_slot_reject(code: u16) {
+    LAST_REJECT_CODE.store(code, SeqCst);
+    LAST_REJECT_AT.store(now_ms(), SeqCst);
+}
+
+/// Clear any recorded recent upstream `429/460/509` rejection.
+pub fn clear_slot_reject() {
+    LAST_REJECT_AT.store(0, SeqCst);
+    LAST_REJECT_CODE.store(0, SeqCst);
+}
+
+/// Return the recent HTTP slot-busy code (`429 | 460 | 509`) if one aborted spool attach within 8s.
+pub fn recent_slot_reject() -> Option<u16> {
+    let at = LAST_REJECT_AT.load(SeqCst);
+    let code = LAST_REJECT_CODE.load(SeqCst);
+    if at > 0 && code > 0 && now_ms() - at <= 8_000 {
+        Some(code)
+    } else {
+        None
+    }
+}
+
 enum OpenErr {
     Unsupported,     // provider ignores Range or sent mismatched Content-Range -> fall back
     RateOrSlot(u16), // 401/403/404/410/429/460/509 (slot still releasing, max connections, or auth)
@@ -614,6 +639,7 @@ impl Spool {
                         break;
                     }
                     Some(Ok(s)) => {
+                        clear_slot_reject();
                         body = Some(s);
                         lease = Some(new_lease);
                         backoff = 1000;
@@ -669,10 +695,15 @@ impl Spool {
                             2
                         } else if have_total {
                             6
+                        } else if matches!(code, 429 | 460 | 509) {
+                            2
                         } else {
                             3
                         };
                         if slot_errs >= limit {
+                            if matches!(code, 429 | 460 | 509) {
+                                record_slot_reject(code);
+                            }
                             println!(
                                 "[spool] giving up after {slot_errs} consecutive {code} rejections (total={have_total})"
                             );
@@ -969,6 +1000,7 @@ async fn wait_for_total(sp: &Arc<Spool>, timeout_secs: u64) -> bool {
 /// play directly (provider without range support, or it didn't answer). Reuses the current spool
 /// (or promotes a pre-spooled next episode!) when it's the same title.
 pub async fn attach(url: &str, ua: &str) -> Option<String> {
+    clear_slot_reject();
     crate::livebuf::detach();
 
     // Fast path: already active in CUR (drop MutexGuard before awaiting!)
@@ -1662,5 +1694,15 @@ mod tests {
         // Cleanup globals after test
         detach();
         assert!(!has_pre());
+    }
+
+    #[test]
+    fn slot_reject_records_460_and_clears_cleanly() {
+        clear_slot_reject();
+        assert_eq!(recent_slot_reject(), None);
+        record_slot_reject(460);
+        assert_eq!(recent_slot_reject(), Some(460));
+        clear_slot_reject();
+        assert_eq!(recent_slot_reject(), None);
     }
 }

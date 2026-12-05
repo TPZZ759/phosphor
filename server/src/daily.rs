@@ -92,7 +92,11 @@ pub fn parse_log_health(log_text: &str) -> Value {
     for &line in tail {
         let lower = line.to_ascii_lowercase();
 
-        if line.contains("provider said 509") || line.contains("509 <unknown") {
+        if line.contains("provider said 509")
+            || line.contains("509 <unknown")
+            || line.contains("provider said 460")
+            || line.contains("460 <unknown")
+        {
             slot_509_count += 1;
         }
         if line.contains("Playback froze")
@@ -146,9 +150,9 @@ fn build_recommendations(
         recs.push(json!({
             "severity": severity,
             "area": "provider-slots",
-            "title": "Frequent IPTV 509 Slot Contention",
+            "title": "Frequent IPTV 460/509 Slot Contention",
             "detail": format!(
-                "Observed {slot_509} HTTP 509 slot rejections in recent logs. Check concurrent provider streams or keep Pre-Spool promotion enabled so only one connection slot is held."
+                "Observed {slot_509} HTTP 460/509 slot rejections in recent logs. Check concurrent provider streams or keep Pre-Spool promotion enabled so only one connection slot is held."
             )
         }));
     }
@@ -663,9 +667,9 @@ mod tests {
 
     #[test]
     fn parse_log_health_scopes_to_latest_boot_and_lens_key_matches_lens_cache() {
-        let log = "WARN slot: provider said 509 on old build\nprovider said 509 again\nTV running at http://localhost:7878\n[scene] ep=7 source=rust-gpu-av hw=cuda\n";
+        let log = "WARN slot: provider said 509 on old build\nprovider said 460 again\nTV running at http://localhost:7878\nprovider said 460 <unknown>\n[scene] ep=7 source=rust-gpu-av hw=cuda\n";
         let health = parse_log_health(log);
-        assert_eq!(health["slot509Count"], json!(0));
+        assert_eq!(health["slot509Count"], json!(1));
         assert_eq!(health["sceneAnalyzedLines"], json!(1));
         assert_eq!(lens_cache_key("series", "42"), "s:42");
         assert_eq!(lens_cache_key("movie", "9"), "m:9");

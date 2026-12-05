@@ -316,7 +316,7 @@ fn nvenc_available(codec: &'static str) -> bool {
         "-f",
         "lavfi",
         "-i",
-        "color=c=black:s=128x128:d=0.04",
+        "color=c=black:s=256x144:d=0.04",
         "-frames:v",
         "1",
         "-c:v",

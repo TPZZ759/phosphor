@@ -842,31 +842,24 @@ pub async fn analyze_spooled_episode(
     }
     let _guard = DoneGuard(app.clone(), ep);
 
-    // Wait up to 18s for local RAM spool to buffer head (or full episode if <=2 GiB)
+    // Wait strictly until local RAM spool reaches EOF (100% resident in RAM, up to 45s) so
+    // scene/audio extraction NEVER triggers upstream Range-seek churn or 460/509 lockouts!
+    // Exits immediately if the player switches/closes this spool before EOF.
     let mut local_url = None;
     let mut sp_eof = false;
-    for _ in 0..36 {
-        if let Some((_, u, total, frontier0, eof)) = crate::spool::meta_for(&provider_url) {
-            local_url = Some(u);
-            sp_eof = eof;
-            if eof || frontier0 >= (16 << 20).min(total) {
-                break;
-            }
+    for _ in 0..90 {
+        let Some((_, u, _total, _frontier0, eof)) = crate::spool::meta_for(&provider_url) else {
+            return;
+        };
+        local_url = Some(u);
+        if eof {
+            sp_eof = true;
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    // Give gigabit spool a moment to reach EOF for small anime episodes so tail scan is 100% local!
     if !sp_eof {
-        for _ in 0..16 {
-            if let Some((_, u, _, _, eof)) = crate::spool::meta_for(&provider_url) {
-                local_url = Some(u);
-                if eof {
-                    sp_eof = true;
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        }
+        return;
     }
     let Some(local) = local_url else {
         return;
@@ -876,12 +869,12 @@ pub async fn analyze_spooled_episode(
     let tail_start = (dur - TAIL_SCAN_SECS).max(head_len + 10.0);
     let tail_len = (dur - tail_start).max(0.0);
 
-    // Run Head Video + Audio (and Tail Video + Audio if spooled to EOF) in parallel against localhost!
+    // Run Head Video + Audio and Tail Video + Audio strictly against 100%-resident localhost RAM!
     let (h_vid_res, h_aud_res) = tokio::join!(
         extract_gray_frames(&app, &local, 0.0, head_len),
         extract_local_pcm(&local, 0.0, head_len)
     );
-    let (t_vid_res, t_aud_res) = if sp_eof && tail_len >= 45.0 {
+    let (t_vid_res, t_aud_res) = if tail_len >= 45.0 {
         tokio::join!(
             extract_gray_frames(&app, &local, tail_start, tail_len),
             extract_local_pcm(&local, tail_start, tail_len)

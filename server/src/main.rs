@@ -2658,9 +2658,14 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
                 }
             }
         }
-        // Skip hammering a URL that just returned 403/404/410 via spool with an extra ffprobe call.
-        if was_recently_failed(&url) && !spool::attached(&url) {
-            return json!({});
+        // Skip hammering a URL that just returned 403/404/410 or 429/460/509 slot-busy via spool with an extra ffprobe call.
+        if !spool::attached(&url) {
+            if let Some(code) = spool::recent_slot_reject() {
+                return json!({ "slotBusy": true, "code": code });
+            }
+            if was_recently_failed(&url) {
+                return json!({});
+            }
         }
         match app.stream.probe(&url, &ua).await { Some(mut p) => { p["subs"] = stream::pick_subs(&p["subs"]); p } None => json!({}) }
     };
@@ -2789,6 +2794,19 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     let spooled = !live && !ts_cast_only(&q) && spool::attach(&url, &ua).await.is_some();
     // Re-check stream_gen right after attach() before probing or starting ffmpeg.
     if app.stream_gen.load(std::sync::atomic::Ordering::SeqCst) != gen { return err(409, "superseded"); }
+    if !live && !spooled {
+        if let Some(code) = spool::recent_slot_reject() {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "ok": false,
+                    "error": "slot_busy",
+                    "code": code,
+                    "message": format!("Provider connection slot busy (HTTP {code} — 1/1 active)")
+                })),
+            ).into_response();
+        }
+    }
     if !spooled && live_local.is_none() && was_recently_failed(&url) {
         return err(502, "upstream stream rejected");
     }

@@ -4050,12 +4050,18 @@ const Player = (() => {
         }
         let res = await fetch(src({ t: targetSec, mse: true }), { signal: myCtrl.signal });
         let transientTries = 0;
-        while (!res.ok && (res.status === 409 || res.status === 502 || res.status === 503) && transientTries < 1) {
+        while (!res.ok && (res.status === 409 || res.status === 502 || res.status === 503 || res.status === 429) && transientTries < 1) {
           if (myCtrl.signal.aborted || fg !== fetchGen || o !== me) return;
           transientTries++;
-          await new Promise((ok) => setTimeout(ok, 1400));
+          const waitMs = res.status === 429 ? 3500 : 1400;
+          if (res.status === 429) spin(true, 'Provider slot releasing (1/1)… retrying…');
+          await new Promise((ok) => setTimeout(ok, waitMs));
           if (myCtrl.signal.aborted || fg !== fetchGen || o !== me) return;
           res = await fetch(src({ t: targetSec, mse: true }), { signal: myCtrl.signal });
+        }
+        if (res.status === 429) {
+          const errBody = await res.json().catch(() => ({}));
+          throw Object.assign(new Error('slot-busy'), { slotBusy: true, code: errBody?.code || 460 });
         }
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
         const reader = res.body.getReader();
@@ -4210,6 +4216,11 @@ const Player = (() => {
       } catch (e) {
         if (e?.name === 'AbortError' || fg !== fetchGen || o !== me || lg !== loadGen) return;
         console.warn('[mse]', e);
+        if (e?.slotBusy) {
+          destroy();
+          showSlotBusy(e.code);
+          return;
+        }
         if (e?.fallback || !started) {
           destroy();
           if (e?.fallback) mseFailed = true;
@@ -4396,6 +4407,22 @@ const Player = (() => {
         }
       }
     };
+  }
+  async function showSlotBusy(code) {
+    if (!o) return;
+    clearTimeout(stallTimer); clearTimeout(stallTimer2);
+    spin(false);
+    const me = o;
+    const acct = await api('/api/account').catch(() => null);
+    if (o !== me) return;
+    const connText = acct && typeof acct.active === 'number' && typeof acct.max === 'number'
+      ? `Your IPTV account allows ${acct.max} active connection at a time (currently ${acct.active}/${acct.max} active${acct.ours === false ? ' — another device or stale session holds it' : ''}).`
+      : 'Your IPTV account allows 1 active connection at a time, and another device or recently closed session is still holding it.';
+    showMsg(`<h4>Provider connection slot busy (HTTP ${esc(String(code || 460))})</h4>
+      <p>${esc(connText)} Wait ~10–15 seconds or stop playback on the other device, then retry.</p>
+      <div class="btns" style="justify-content:center"><button class="btn btn-primary btn-sm" id="pSlotRetry">Try again</button><button class="btn btn-ghost btn-sm" id="pSlotClose">Close</button></div>`);
+    if ($('#pSlotRetry')) $('#pSlotRetry').onclick = () => { showMsg(null); useAttempt(0); };
+    if ($('#pSlotClose')) $('#pSlotClose').onclick = () => close();
   }
   function fail() {
     if (!o) return;
@@ -6883,6 +6910,9 @@ const Player = (() => {
       ]);
       if (!o || o !== opts) return;
       probe = p0;
+      if (probe?.slotBusy) {
+        spin(true, 'Provider slot releasing (1/1)…');
+      }
       const slang = (o.kind === 'series' && o.sid) ? getSeriesLang(o.sid) : null;
       const subMode = slang?.subMode || (slang?.sub === 'off' ? 'off' : slang?.sub === 'ext' ? 'ext' : slang?.subForced ? 'forced' : null);
       if (cachedSub?.cached && cachedSub.vttUrl && subMode !== 'off') {
