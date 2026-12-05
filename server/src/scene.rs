@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
@@ -104,6 +104,7 @@ pub struct SceneEngine {
     in_flight: Mutex<HashSet<i64>>,
     hw_ok: AtomicBool,
     hw_probed: AtomicBool,
+    cuda_fails: AtomicU8,
 }
 
 impl SceneEngine {
@@ -122,6 +123,7 @@ impl SceneEngine {
             in_flight: Mutex::new(HashSet::new()),
             hw_ok: AtomicBool::new(true),
             hw_probed: AtomicBool::new(false),
+            cuda_fails: AtomicU8::new(0),
         }
     }
 
@@ -716,11 +718,8 @@ fn spawn_gray_extract(url: &str, from: f64, len: f64, use_cuda: bool) -> std::io
 }
 
 async fn extract_gray_frames(app: &App, url: &str, from: f64, len: f64) -> Option<(Vec<u8>, &'static str)> {
-    let try_cuda = if !app.scene.hw_probed.load(SeqCst) {
-        true
-    } else {
-        app.scene.hw_ok.load(SeqCst)
-    };
+    // Only disable NVDEC permanently if it fails on 5 consecutive decodes (one 10-bit Hi10p anime never disables GPU forever!).
+    let try_cuda = app.scene.cuda_fails.load(SeqCst) < 5;
     let attempts: &[bool] = if try_cuda { &[true, false] } else { &[false] };
     for &cuda in attempts {
         let Ok(mut child) = spawn_gray_extract(url, from, len, cuda) else {
@@ -731,7 +730,7 @@ async fn extract_gray_frames(app: &App, url: &str, from: f64, len: f64) -> Optio
             let _ = child.wait().await;
             continue;
         };
-        let res = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let res = tokio::time::timeout(std::time::Duration::from_secs(45), async {
             use tokio::io::AsyncReadExt;
             let mut buf = Vec::new();
             let _ = out.read_to_end(&mut buf).await;
@@ -741,8 +740,10 @@ async fn extract_gray_frames(app: &App, url: &str, from: f64, len: f64) -> Optio
         .await;
         match res {
             Ok((buf, Ok(st))) if st.success() && buf.len() >= FRAME_BYTES * 20 => {
-                if !app.scene.hw_probed.swap(true, SeqCst) {
-                    app.scene.hw_ok.store(cuda, SeqCst);
+                app.scene.hw_probed.store(true, SeqCst);
+                if cuda {
+                    app.scene.hw_ok.store(true, SeqCst);
+                    app.scene.cuda_fails.store(0, SeqCst);
                 }
                 return Some((buf, if cuda { "cuda-nvdec" } else { "cpu" }));
             }
@@ -750,8 +751,11 @@ async fn extract_gray_frames(app: &App, url: &str, from: f64, len: f64) -> Optio
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 if cuda {
-                    app.scene.hw_ok.store(false, SeqCst);
-                    app.scene.hw_probed.store(true, SeqCst);
+                    let prev = app.scene.cuda_fails.fetch_add(1, SeqCst);
+                    if prev + 1 >= 5 {
+                        app.scene.hw_ok.store(false, SeqCst);
+                        app.scene.hw_probed.store(true, SeqCst);
+                    }
                 }
             }
         }

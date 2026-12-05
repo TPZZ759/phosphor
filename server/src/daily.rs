@@ -83,6 +83,7 @@ pub fn parse_log_health(log_text: &str) -> Value {
     }
 
     let mut slot_509_count: u64 = 0;
+    let mut cdn_refresh_count: u64 = 0;
     let mut stall_count: u64 = 0;
     let mut error_count: u64 = 0;
     let mut whisper_errors: u64 = 0;
@@ -92,10 +93,16 @@ pub fn parse_log_health(log_text: &str) -> Value {
     for &line in tail {
         let lower = line.to_ascii_lowercase();
 
-        if line.contains("provider said 509")
+        let is_mid_stream_refresh = line.contains("provider said 509")
+            && line.contains(" at ")
+            && !line.contains(" at 0 MB");
+        if is_mid_stream_refresh {
+            cdn_refresh_count += 1;
+        } else if line.contains("provider said 509")
             || line.contains("509 <unknown")
             || line.contains("provider said 460")
             || line.contains("460 <unknown")
+            || line.contains("giving up after")
         {
             slot_509_count += 1;
         }
@@ -125,6 +132,7 @@ pub fn parse_log_health(log_text: &str) -> Value {
     json!({
         "linesScanned": tail.len(),
         "slot509Count": slot_509_count,
+        "cdnRefresh509Count": cdn_refresh_count,
         "stallCount": stall_count,
         "errorCount": error_count,
         "whisperErrors": whisper_errors,
