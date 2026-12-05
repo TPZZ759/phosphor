@@ -4032,18 +4032,12 @@ const Player = (() => {
             if (fg !== fetchGen || !sb || !ms || ms.readyState !== 'open') return;
             try { sb.abort(); } catch {}
             await waitUpdate(sb);
-            // When jumping far outside cached ranges, clear fragmented distant ranges so full quota goes forward!
+            // Always clear previous buffered range cleanly on seek/reload so stale frames never overlap new timestamps
             try {
               if (video && video.buffered.length > 0) {
-                let near = false;
-                for (let i = 0; i < video.buffered.length; i++) {
-                  if (targetSec >= video.buffered.start(i) - 30 && targetSec <= video.buffered.end(i) + 30) { near = true; break; }
-                }
-                if (!near || video.buffered.length > 2) {
-                  const endAll = video.buffered.end(video.buffered.length - 1);
-                  sb.remove(0, endAll + 1);
-                  await waitUpdate(sb);
-                }
+                const endAll = video.buffered.end(video.buffered.length - 1);
+                sb.remove(0, endAll + 1);
+                await waitUpdate(sb);
               }
             } catch {}
           });
@@ -4248,7 +4242,9 @@ const Player = (() => {
     if (!o.live && !o.catchup && !casting && !pro && mseEnabled()) {
       const target = opts.target ?? offset;
       const keepPaused = !!opts.keepPaused;
-      const splice = !!opts.splice;
+      const resetMse = !!opts.resetMse;
+      const splice = !resetMse && !!opts.splice;
+      if (resetMse) Mse.destroy();
       if (!splice) {
         const wasStarted = started;
         started = false;
@@ -4375,7 +4371,7 @@ const Player = (() => {
       if (!o.live) { at = pos(); offset = at; }
     }
     if (o.live) { liveBack = 0; liveBehind = 0; liveBufSecs = 0; }
-    load({ target: at, splice: mseActive && started && !o.live && !o.catchup });
+    load({ target: at, resetMse: mseActive && started && !o.live && !o.catchup });
     renderSources();
     if (isDockOpen()) {
       if (dockTab === 'stream') renderDock();
@@ -4777,7 +4773,7 @@ const Player = (() => {
     if (!o || o.live || pro || casting) return;
     const k = 'ad.' + sk(); const v = (+localGet(k, 0) || 0) + ms; localSet(k, v);
     toast(`Audio delay ${v > 0 ? '+' : ''}${(v / 1000).toFixed(1)}s ([ earlier · ] later)`);
-    clearTimeout(nudgeAudio.t); nudgeAudio.t = setTimeout(() => { if (o && !pro && !casting) { offset = pos(); load(); } }, 700);
+    clearTimeout(nudgeAudio.t); nudgeAudio.t = setTimeout(() => { if (o && !pro && !casting) { offset = pos(); load({ target: offset, resetMse: true }); } }, 700);
   }
 
   // ---- display: refresh rate matched to the frame rate (no judder), OLED True Black HDR/SDR switch
@@ -5030,7 +5026,7 @@ const Player = (() => {
         rememberSeriesAudio(audio);
         if (pro) { mpvCtl('audio', audio); return; }
         if (casting) return;
-        const at = pos(); offset = at; load({ target: at, splice: mseActive && started, why: 'Switching audio…' });
+        const at = pos(); offset = at; load({ target: at, resetMse: mseActive && started, why: 'Switching audio…' });
       };
     } else if (as) as.hidden = true;
     const ss = $('#pSubs');
@@ -6345,7 +6341,7 @@ const Player = (() => {
       rememberSeriesAudio(audio);
       if ($('#pAudio', el)) $('#pAudio', el).value = String(audio);
       const at = pos(); offset = at;
-      load({ target: at, splice: mseActive && started && !o.live });
+      load({ target: at, resetMse: mseActive && started && !o.live });
       toast(`Audio: ${(auds[audio]?.lang || 'Track ' + (audio + 1)).toUpperCase()}`);
       renderDockStream(body);
     }));
@@ -6353,7 +6349,7 @@ const Player = (() => {
     $$('[data-pdad]', body).forEach((b) => (b.onclick = () => {
       if (b.dataset.pdad === 'reset') {
         localSet('ad.' + sk(), 0); toast('Audio delay reset to 0.0s');
-        offset = pos(); load();
+        offset = pos(); load({ target: offset, resetMse: true });
       } else nudgeAudio(+b.dataset.pdad);
       renderDockStream(body);
     }));
@@ -7587,7 +7583,7 @@ const Player = (() => {
       localSet('night', next ? '1' : '0');
       $('#pNight').classList.toggle('on', next);
       showOsd(next ? 'Clear Voice: On' : 'Clear Voice: Off');
-      const at = pos(); offset = at; load({ target: at, splice: mseActive && started && !o.live, why: 'Updating audio…' });
+      const at = pos(); offset = at; load({ target: at, resetMse: mseActive && started && !o.live, why: 'Updating audio…' });
     };
     if ($('#pNextEp')) $('#pNextEp').onclick = () => o.next.go();
     $('#pCast').onclick = (e) => { e.stopPropagation(); castMenu(); };
@@ -8220,7 +8216,7 @@ const Player = (() => {
     const as = $('#pAudio', el); if (as) as.value = String(idx);
     const a = tracks[idx];
     showOsd(`Audio: ${langName(a.lang) || `Track ${idx + 1}`}${a.ch > 2 ? ' · 5.1' : ''}`);
-    const at = pos(); offset = at; load({ target: at, splice: mseActive && started, why: 'Switching audio…' });
+    const at = pos(); offset = at; load({ target: at, resetMse: mseActive && started, why: 'Switching audio…' });
   }
   function jumpChapter(dir) {
     if (!o || o.live) return;
