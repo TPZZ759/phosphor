@@ -162,8 +162,10 @@ fn check_localhost_request(
 }
 
 async fn localhost_guard(req: Request, next: Next) -> Response {
-    if let Err(msg) = check_localhost_request(req.method(), req.uri().path(), req.headers()) {
-        return err(403, msg);
+    if req.extensions().get::<crate::remote::RemotePwaClient>().is_none() {
+        if let Err(msg) = check_localhost_request(req.method(), req.uri().path(), req.headers()) {
+            return err(403, msg);
+        }
     }
     next.run(req).await
 }
@@ -208,6 +210,7 @@ impl tower_http::compression::predicate::Predicate for Compressible {
                 | "text/javascript"
                 | "text/vtt"
                 | "image/svg+xml"
+                | "application/wasm"
         )
     }
 }
@@ -253,10 +256,39 @@ async fn main() {
 
     tokio::spawn(startup(app.clone()));
     if remote::enabled(&app) { remote::ensure_listener(app.clone()); }
+    remote::register_pwa_router_factory(build_app_router);
+    if remote::pwa_enabled(&app) { remote::ensure_pwa_listener(app.clone(), build_app_router); }
     spawn_loops(app.clone());
     tokio::spawn(display::watchdog(app.clone()));
     daily::spawn_daily_loop(app.clone());
 
+    let router = build_app_router(app.clone());
+    let addr = app.port();
+    spool::set_port(addr);
+    livebuf::set_port(addr);
+    {
+        let fail_app = app.clone();
+        let fail_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |failed_url: &str| {
+            record_stream_fail(failed_url);
+            fail_app.xc.mark_stream_failed(failed_url);
+        });
+        spool::set_fail_hook(fail_hook.clone());
+        livebuf::set_fail_hook(fail_hook);
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", addr)).await.expect("port in use");
+    let sd_v4 = shutdown_notify();
+    if let Ok(l6) = tokio::net::TcpListener::bind(("::1", addr)).await {
+        let r6 = router.clone();
+        let sd_v6 = shutdown_notify();
+        tokio::spawn(async move {
+            let _ = axum::serve(l6, r6).with_graceful_shutdown(async move { sd_v6.notified().await; }).await;
+        });
+    }
+    println!("TV running at http://localhost:{addr}");
+    axum::serve(listener, router).with_graceful_shutdown(async move { sd_v4.notified().await; }).await.unwrap();
+}
+
+fn build_app_router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/api/status", get(status)).route("/api/account", get(account)).route("/api/preflight", get(preflight))
         .route("/api/shutdown", post(shutdown_route)).route("/api/backup", post(backup_route))
@@ -284,13 +316,14 @@ async fn main() {
         .route("/api/health/daily/run", post(daily_health_run))
         .route("/api/dvr/start", post(dvr_start)).route("/api/dvr/stop", post(dvr_stop)).route("/api/dvr/status", get(dvr_status)).route("/api/dvr/list", get(dvr_list))
         .route("/api/prespool", post(prespool_route))
+        .route("/api/prewarm-play", post(prewarm_play_route))
         .route("/api/concierge", post(concierge_route))
         .route("/api/browse", get(browse)).route("/api/genres", get(genres)).route("/api/collection/{id}", get(collection)).route("/api/person/{id}", get(person))
         .route("/api/peek/{k}/{id}", get(peek)).route("/api/surprise", get(surprise)).route("/api/external/{mt}/{id}", get(external))
         .route("/api/wanted", post(wanted)).route("/api/watched", post(watched)).route("/api/episodes-watched", post(episodes_watched))
         .route("/api/prefs", get(prefs_get).post(prefs_post)).route("/api/saved-rows", post(saved_rows))
         .route("/api/sports", get(sports_page)).route("/api/leagues", get(leagues)).route("/api/teams/{league}", get(teams_get)).route("/api/teams", post(teams_post))
-        .route("/api/rate", post(rate)).route("/api/follow", post(follow)).route("/api/trailer/{k}/{id}", get(trailer)).route("/api/subs/{i}", get(subs)).route("/api/subsync/{i}", get(subsync_route)).route("/api/streamstart", get(stream_start))
+        .route("/api/rate", post(rate)).route("/api/follow", post(follow)).route("/api/trailer/{k}/{id}", get(trailer)).route("/api/subs/{i}", get(subs)).route("/api/subs/{i}/ass", get(subs_ass)).route("/api/subfonts", get(subfonts)).route("/api/subfonts/{name}", get(subfont_file)).route("/api/subsync/{i}", get(subsync_route)).route("/api/streamstart", get(stream_start))
         .route("/api/live/groups", get(live_groups)).route("/api/live/channels", get(live_channels)).route("/api/live/recent", get(live_recent_get).post(live_recent_post)).route("/api/live/channel/{id}", get(live_channel_info)).route("/api/live/keepalive", post(live_keepalive)).route("/api/epg/{id}", get(epg))
         .route("/api/search", get(search)).route("/api/movie/{id}", get(movie_detail)).route("/api/series/{id}", get(series_detail))
         .route("/api/mylist", get(mylist)).route("/api/progress", post(progress))
@@ -299,38 +332,15 @@ async fn main() {
         .route("/api/reminders", get(reminders_get).post(reminders_post))
         .route("/api/bookmarks", get(bookmarks_get).post(bookmarks_post))
         .route("/api/bookmarks/{id}", delete(bookmarks_delete))
-        .route("/api/probe/{kind}/{id}", get(probe)).route("/api/skips/stats", get(skips_stats)).route("/api/skips/resolve", get(skips_resolve)).route("/api/health", post(health)).route("/api/health/reset", post(health_reset)).route("/api/syshealth", get(sys_health)).route("/api/pick", post(pick)).route("/api/guide", get(guide::guide)).route("/api/tonight", get(guide::tonight)).route("/api/import/letterboxd", post(sync::letterboxd)).route("/api/import/status", get(sync::import_status)).route("/api/trakt", get(sync::trakt_info)).route("/api/trakt/connect", post(sync::trakt_connect)).route("/api/trakt/disconnect", post(sync::trakt_disconnect)).route("/api/trakt/sync", post(sync::trakt_sync)).route("/api/cast/devices", get(cast::devices)).route("/api/cast/start", post(cast::start)).route("/api/cast/control", post(cast::control)).route("/api/cast/status", get(cast::status)).route("/api/remote", get(remote::info).post(remote::set)).route("/api/remote/device/{id}", delete(remote::revoke)).route("/api/remote/events", get(remote::events)).route("/api/remote/state", post(remote::tv_state)).route("/api/remote/send", post(remote::send_local)).route("/api/ep-alts/{sid}/{season}/{n}", get(ep_alts)).route("/api/display", get(display::info)).route("/api/display/match", post(display::matcher)).route("/api/display/restore", post(display::restore_route)).route("/api/mpv", get(mpv::info)).route("/api/mpv/play", post(mpv::play)).route("/api/mpv/stop", post(mpv::stop)).route("/api/mpv/control", post(mpv::control_route)).route("/api/mpv/install", post(mpv::install)).route("/stream/{kind}/{id}", get(stream_route)).route("/spool/{gen}", get(spool::serve)).route("/livebuf/{gen}", get(livebuf::serve)).route("/api/stop", post(stop)).route("/api/streamstats", get(stream_stats))
+        .route("/api/probe/{kind}/{id}", get(probe)).route("/api/skips/stats", get(skips_stats)).route("/api/skips/resolve", get(skips_resolve)).route("/api/health", post(health)).route("/api/health/reset", post(health_reset)).route("/api/syshealth", get(sys_health)).route("/api/pick", post(pick)).route("/api/guide", get(guide::guide)).route("/api/tonight", get(guide::tonight)).route("/api/import/letterboxd", post(sync::letterboxd)).route("/api/import/status", get(sync::import_status)).route("/api/trakt", get(sync::trakt_info)).route("/api/trakt/connect", post(sync::trakt_connect)).route("/api/trakt/disconnect", post(sync::trakt_disconnect)).route("/api/trakt/sync", post(sync::trakt_sync)).route("/api/cast/devices", get(cast::devices)).route("/api/cast/start", post(cast::start)).route("/api/cast/control", post(cast::control)).route("/api/cast/status", get(cast::status)).route("/api/remote", get(remote::info).post(remote::set)).route("/api/remote/device/{id}", delete(remote::revoke)).route("/api/remote/events", get(remote::events)).route("/api/remote/state", post(remote::tv_state)).route("/api/remote/send", post(remote::send_local)).route("/api/pwa/info", get(remote::pwa_info)).route("/api/pwa/config", post(remote::pwa_config)).route("/api/ep-alts/{sid}/{season}/{n}", get(ep_alts)).route("/api/display", get(display::info)).route("/api/display/match", post(display::matcher)).route("/api/display/restore", post(display::restore_route)).route("/api/mpv", get(mpv::info)).route("/api/mpv/play", post(mpv::play)).route("/api/mpv/stop", post(mpv::stop)).route("/api/mpv/control", post(mpv::control_route)).route("/api/mpv/install", post(mpv::install)).route("/stream/{kind}/{id}", get(stream_route)).route("/spool/{gen}", get(spool::serve)).route("/livebuf/{gen}", get(livebuf::serve)).route("/api/stop", post(stop)).route("/api/streamstats", get(stream_stats))
         .layer(middleware::from_fn(localhost_guard))
         .with_state(app.clone());
     let static_files = tower_http::services::ServeDir::new(&app.public).fallback(tower_http::services::ServeFile::new(app.public.join("index.html")));
     // no-cache: the browser revalidates (cheap 304s), so front-end updates always load.
-    let router = api
+    api
         .fallback_service(static_files)
         .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache")))
-        .layer(tower_http::compression::CompressionLayer::new().gzip(true).compress_when(Compressible));
-    let addr = app.port();
-    spool::set_port(addr);
-    livebuf::set_port(addr);
-    {
-        let fail_app = app.clone();
-        let fail_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |failed_url: &str| {
-            record_stream_fail(failed_url);
-            fail_app.xc.mark_stream_failed(failed_url);
-        });
-        spool::set_fail_hook(fail_hook.clone());
-        livebuf::set_fail_hook(fail_hook);
-    }
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", addr)).await.expect("port in use");
-    let sd_v4 = shutdown_notify();
-    if let Ok(l6) = tokio::net::TcpListener::bind(("::1", addr)).await {
-        let r6 = router.clone();
-        let sd_v6 = shutdown_notify();
-        tokio::spawn(async move {
-            let _ = axum::serve(l6, r6).with_graceful_shutdown(async move { sd_v6.notified().await; }).await;
-        });
-    }
-    println!("TV running at http://localhost:{addr}");
-    axum::serve(listener, router).with_graceful_shutdown(async move { sd_v4.notified().await; }).await.unwrap();
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true).compress_when(Compressible))
 }
 
 async fn shutdown_route(State(app): A) -> Response {
@@ -606,13 +616,16 @@ async fn reminders_post(State(app): A, Json(b): Json<Value>) -> Response {
 }
 
 // ---------------------------------------------------------------- status / settings / account
-async fn status(State(app): A) -> Response {
+async fn status(
+    State(app): A,
+    opt_remote: Option<axum::extract::Extension<crate::remote::RemotePwaClient>>,
+) -> Response {
     let c = app.catalog(); let p = *app.meta_progress.lock().unwrap();
     j(json!({ "ready": app.ready(), "syncing": app.syncing.load(std::sync::atomic::Ordering::Relaxed), "error": *app.sync_error.lock().unwrap(), "lastSync": c.loaded_at,
         "counts": if app.ready() { json!({ "movies": c.movies.len(), "series": c.series.len(), "live": c.live.len() }) } else { Value::Null },
         "tmdb": app.tmdb.enabled(), "tmdbError": *app.tmdb.last_error.lock().unwrap(),
         "meta": { "done": p.0, "total": p.1, "running": app.meta_running.load(std::sync::atomic::Ordering::Relaxed), "indexed": app.meta.read().unwrap().len() },
-        "epgChannels": app.epg.read().unwrap().len(), "streaming": app.stream.is_active() || mpv::running(&app) || livebuf::is_active() || livebuf::is_recording(), "recording": livebuf::is_recording(), "slot": slot::status(), "proPlayer": mpv::running(&app), "engine": "rust" }))
+        "epgChannels": app.epg.read().unwrap().len(), "streaming": app.stream.is_active() || mpv::running(&app) || livebuf::is_active() || livebuf::is_recording(), "recording": livebuf::is_recording(), "slot": slot::status(), "proPlayer": mpv::running(&app), "remoteClient": opt_remote.is_some(), "engine": "rust" }))
 }
 async fn account(State(app): A, Query(q): Q) -> Response {
     match app.account(q.get("fresh").is_some_and(|x| x == "1")).await {
@@ -1004,6 +1017,12 @@ async fn extsubs_fetch(State(app): A, Json(b): Json<Value>) -> Response {
     }
 }
 async fn extsubs_file(State(app): A, Path(name): Path<String>) -> Response {
+    if name.ends_with(".ass") {
+        return match extsubs::read_ass_file(&app, &name) {
+            Some(ass) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], ass).into_response(),
+            None => err(404, "subtitle not found"),
+        };
+    }
     match extsubs::read_vtt_file(&app, &name) {
         Some(vtt) => ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], vtt).into_response(),
         None => err(404, "subtitle not found"),
@@ -1142,7 +1161,11 @@ async fn extsubs_whisper_cancel() -> Response {
     j(json!({ "ok": true, "cancelled": true }))
 }
 async fn extsubs_cached_route(State(app): A, Path(key): Path<String>) -> Response {
-    j(extsubs::cached_info(&app, &key))
+    let mut v = extsubs::cached_info(&app, &key);
+    if let Some(ass_url) = extsubs::cached_ass(&app, &key) {
+        v["assUrl"] = json!(ass_url);
+    }
+    j(v)
 }
 async fn extsubs_auto_route(State(app): A, Json(b): Json<Value>) -> Response {
     let key = s(&b["key"]);
@@ -1739,7 +1762,76 @@ async fn subsync_route(State(app): A, Path(i): Path<i64>) -> Response {
     let mut r = tokio::task::spawn_blocking(move || subsync::sync_at(&pcm, &vtt, base)).await.unwrap_or(json!({ "ready": false }));
     r["base"] = json!(base); j(r)
 }
+static LAST_PREWARM_PLAY_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+async fn prewarm_play_route(State(app): A, Json(b): Json<Value>) -> Response {
+    use std::sync::atomic::Ordering::SeqCst;
+    let raw_kind = s(&b["kind"]).trim().to_ascii_lowercase();
+    let kind = match raw_kind.as_str() {
+        "movie" | "m" => "movie",
+        "series" | "s" | "e" => "series",
+        _ => return j(json!({ "ok": true, "started": false })),
+    };
+    let id = s(&b["id"]).trim().to_string();
+    if id.is_empty() || id == "0" || !id.chars().all(|c| c.is_ascii_digit()) {
+        return j(json!({ "ok": true, "started": false }));
+    }
+    if spool::is_busy() || mpv::running(&app) || livebuf::is_recording() || app.stream.is_active() {
+        return j(json!({ "ok": true, "started": false }));
+    }
+    let ts = now_ms();
+    loop {
+        let prev = LAST_PREWARM_PLAY_MS.load(SeqCst);
+        if ts - prev < 2000 {
+            return j(json!({ "ok": true, "started": false }));
+        }
+        if LAST_PREWARM_PLAY_MS
+            .compare_exchange(prev, ts, SeqCst, SeqCst)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    let ext = b["ext"]
+        .as_str()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty() && x.len() <= 8 && x.chars().all(|c| c.is_ascii_alphanumeric()));
+    let url = upstream(&app, kind, &id, ext.as_ref(), false);
+    if url.is_empty() || was_recently_failed(&url) {
+        return j(json!({ "ok": true, "started": false }));
+    }
+    let ua = app.cfg.str("userAgent");
+    let a = app.clone();
+    tokio::spawn(async move {
+        if spool::prewarm_speculative(&url, &ua).await {
+            let _ = a.stream.probe(&url, &ua).await;
+        }
+    });
+    j(json!({ "ok": true, "started": true }))
+}
+
 async fn subs(State(app): A, Path(i): Path<i64>) -> Response { ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], app.stream.read_sub(i)).into_response() }
+async fn subs_ass(State(app): A, Path(i): Path<i64>) -> Response { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], app.stream.read_sub_ass(i)).into_response() }
+async fn subfonts(State(app): A) -> Response {
+    let fonts = match spool::active_local_url() {
+        Some(local_src) => app.stream.extract_sub_fonts(&local_src).await,
+        None => Vec::new(),
+    };
+    j(json!({ "ok": true, "fonts": fonts }))
+}
+async fn subfont_file(State(app): A, Path(name): Path<String>) -> Response {
+    match app.stream.read_sub_font(&name) {
+        Some((bytes, mime)) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "public, max-age=3600"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => err(404, "font not found"),
+    }
+}
 
 // ---------------------------------------------------------------- live TV
 fn record_recent_live(app: &App, id: i64, fallback_title: &str) {
@@ -2972,6 +3064,9 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
     }
     let sub_key = format!("{}:{id}", if kind == "series" { "e" } else { "m" });
     p["cachedSub"] = extsubs::cached_info(&app, &sub_key);
+    if let Some(ass_url) = extsubs::cached_ass(&app, &sub_key) {
+        p["cachedSubAss"] = json!(ass_url);
+    }
     if kind == "series" {
         if is_anime && cached_dur <= 120.0 && dur > 120.0 && sn >= 0 && en > 0 {
             let needs_refine = remote_skips.as_ref().is_some_and(|c| c.ep_len.is_some_and(|el| (el - dur).abs() > 14.0));
@@ -3009,6 +3104,16 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
     }
     j(p)
 }
+fn parse_stream_quality(q: Option<&str>) -> Option<&'static str> {
+    match q?.trim().to_ascii_lowercase().as_str() {
+        "orig" => Some("orig"),
+        "1080p" => Some("1080p"),
+        "720p" => Some("720p"),
+        "480p" => Some("480p"),
+        _ => None,
+    }
+}
+
 struct Guard { app: Arc<App>, seq: u64 }
 impl Drop for Guard { fn drop(&mut self) { self.app.stream.finished(self.seq); } }
 pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q): Q, headers: axum::http::HeaderMap) -> Response {
@@ -3108,8 +3213,9 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     *app.stream.owner.lock().unwrap() = page;
     let night = q.get("nd").is_some_and(|x| x == "1");
     let deint = q.get("di").is_some_and(|x| x == "1");
+    let quality_opt = parse_stream_quality(q.get("q").map(String::as_str));
     let req_start = if catchup { 0.0 } else { num("t") };
-    let Some((seq, out)) = app.stream.start(&url, &ua, &format!("{kind}:{id}"), live, req_start, num("a") as i64, q.get("tx").is_some_and(|x| x == "1"), info.as_ref(), num("ad") as i64, ts, q.get("sc").is_some_and(|x| x == "1"), live_local.as_deref(), night, deint) else { return err(500, "ffmpeg failed to start") };
+    let Some((seq, out)) = app.stream.start_with_quality(&url, &ua, &format!("{kind}:{id}"), live, req_start, num("a") as i64, q.get("tx").is_some_and(|x| x == "1"), info.as_ref(), num("ad") as i64, ts, q.get("sc").is_some_and(|x| x == "1"), live_local.as_deref(), night, deint, quality_opt) else { return err(500, "ffmpeg failed to start") };
     let guard = Guard { app: app.clone(), seq };
     if kind == "series" { if let (Ok(ep), Some(sid)) = (id.parse::<i64>(), q.get("sid").and_then(|x| x.parse::<i64>().ok())) {
         let (a2, start, dur) = (app.clone(), num("t"), info.as_ref().and_then(|i| i["duration"].as_f64()).unwrap_or(0.0));
@@ -4282,6 +4388,7 @@ mod quality_tests {
         assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("text/css"), None)));
         assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("text/vtt; charset=utf-8"), None)));
         assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("image/svg+xml"), None)));
+        assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("application/wasm"), None)));
 
         assert!(!Compressible.should_compress(&make_resp(StatusCode::OK, Some("video/mp4"), None)));
         assert!(!Compressible.should_compress(&make_resp(StatusCode::OK, Some("video/mp2t"), None)));
@@ -4290,5 +4397,57 @@ mod quality_tests {
         assert!(!Compressible.should_compress(&make_resp(StatusCode::NO_CONTENT, Some("application/json"), None)));
         assert!(!Compressible.should_compress(&make_resp(StatusCode::NOT_MODIFIED, Some("application/json"), None)));
         assert!(!Compressible.should_compress(&make_resp(StatusCode::OK, Some("application/json"), Some("gzip"))));
+    }
+
+    #[test]
+    fn stream_quality_whitelist_filters_values() {
+        assert_eq!(parse_stream_quality(Some("orig")), Some("orig"));
+        assert_eq!(parse_stream_quality(Some(" 1080P ")), Some("1080p"));
+        assert_eq!(parse_stream_quality(Some("720p")), Some("720p"));
+        assert_eq!(parse_stream_quality(Some("480p")), Some("480p"));
+        assert_eq!(parse_stream_quality(Some("360p")), None);
+        assert_eq!(parse_stream_quality(Some("")), None);
+        assert_eq!(parse_stream_quality(None), None);
+    }
+
+    #[tokio::test]
+    async fn localhost_guard_skips_host_check_only_with_remote_pwa_client_extension() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let plain_app = Router::new()
+            .route("/api/movies", get(|| async { "ok" }))
+            .layer(middleware::from_fn(localhost_guard));
+        let pwa_wrapped_app = Router::new()
+            .route("/api/movies", get(|| async { "ok" }))
+            .layer(middleware::from_fn(localhost_guard))
+            .layer(middleware::from_fn(|mut req: Request, next: Next| async move {
+                req.extensions_mut().insert(crate::remote::RemotePwaClient);
+                next.run(req).await
+            }));
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let s1 = tokio::spawn(async move { let _ = axum::serve(l1, plain_app).await; });
+
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move { let _ = axum::serve(l2, pwa_wrapped_app).await; });
+
+        let send_lan_host = |addr: std::net::SocketAddr| async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET /api/movies HTTP/1.1\r\nHost: 192.168.1.50:7881\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).lines().next().unwrap_or("").to_string()
+        };
+
+        assert!(send_lan_host(a1).await.contains("403"));
+        assert!(send_lan_host(a2).await.contains("200"));
+
+        s1.abort();
+        s2.abort();
     }
 }

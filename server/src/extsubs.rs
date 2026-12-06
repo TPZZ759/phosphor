@@ -493,6 +493,19 @@ pub fn cached_vtt(app: &App, key: &str) -> Option<String> {
     Some(format!("/api/extsubs/file/{safe}.vtt"))
 }
 
+/// Browser-ready URL (`/api/extsubs/file/<safe>.ass`) if an ASS/SSA external subtitle is cached.
+pub fn cached_ass(app: &App, key: &str) -> Option<String> {
+    let safe = sanitize_key(key);
+    if safe.is_empty() {
+        return None;
+    }
+    let p = sub_dir(app).join(format!("{safe}.ass"));
+    std::fs::metadata(&p)
+        .ok()
+        .filter(|m| m.is_file() && m.len() > 32)
+        .map(|_| format!("/api/extsubs/file/{safe}.ass"))
+}
+
 /// Snapshot all cached `.vtt` file stems in one directory read so callers avoid per-episode `stat` syscalls.
 pub fn cached_keys_set(app: &App) -> std::collections::HashSet<String> {
     let mut set = std::collections::HashSet::new();
@@ -535,7 +548,19 @@ pub fn read_vtt_file(app: &App, name: &str) -> Option<String> {
     std::fs::read_to_string(sub_dir(app).join(format!("{stem}.vtt"))).ok()
 }
 
-/// Inspect cached external/AI subtitle state for `key` (returns `{ cached, vttUrl?, isAi? }`).
+/// Safely read a cached `.ass` file by route filename (e.g. `"m_12345.ass"`), rejecting path traversal.
+pub fn read_ass_file(app: &App, name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".ass")?;
+    if stem.is_empty() || stem.contains('/') || stem.contains('\\') || stem.contains("..") {
+        return None;
+    }
+    if !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    std::fs::read_to_string(sub_dir(app).join(format!("{stem}.ass"))).ok()
+}
+
+/// Inspect cached external/AI subtitle state for `key` (returns `{ cached, vttUrl?, assUrl?, isAi? }`).
 pub fn cached_info(app: &App, key: &str) -> Value {
     let safe = sanitize_key(key);
     if cached_vtt_path(app, key).is_none() || safe.is_empty() {
@@ -548,12 +573,16 @@ pub fn cached_info(app: &App, key: &str) -> Value {
     } else {
         None
     };
-    json!({
+    let mut out = json!({
         "cached": true,
         "vttUrl": format!("/api/extsubs/file/{safe}.vtt"),
         "isAi": is_ai,
         "model": model,
-    })
+    });
+    if let Some(ass_url) = cached_ass(app, key) {
+        out["assUrl"] = json!(ass_url);
+    }
+    out
 }
 
 /// Automatically check disk cache or fetch & cache the highest-ranked English online subtitle
@@ -571,13 +600,17 @@ pub async fn auto_fetch_best(
 ) -> Value {
     let info = cached_info(&app, &key);
     if info["cached"].as_bool() == Some(true) {
-        return json!({
+        let mut out = json!({
             "ok": true,
             "cached": true,
             "vttUrl": info["vttUrl"],
             "isAi": info["isAi"],
             "model": info["model"],
         });
+        if info.get("assUrl").is_some() {
+            out["assUrl"] = info["assUrl"].clone();
+        }
+        return out;
     }
     let sr = search_with_fps(&app, &mt, &tmdb, &imdb, season, ep, &title, fps).await;
     let cands: Vec<Value> = sr["results"].as_array().cloned().unwrap_or_default();
@@ -591,7 +624,7 @@ pub async fn auto_fetch_best(
             continue;
         }
         if let Ok(res) = fetch_with_hint(&app, &key, &url, ep_hint).await {
-            return json!({
+            let mut out = json!({
                 "ok": true,
                 "cached": false,
                 "vttUrl": res["vttUrl"],
@@ -601,6 +634,10 @@ pub async fn auto_fetch_best(
                 "hi": cand["hi"],
                 "isAi": false,
             });
+            if res.get("assUrl").is_some() {
+                out["assUrl"] = res["assUrl"].clone();
+            }
+            return out;
         }
     }
     let app_root = app.data.parent().map(|p| p.to_path_buf());
@@ -699,7 +736,15 @@ fn clean_query_title(title: &str) -> String {
 
 fn fmt_from_name(name: &str) -> &'static str {
     let lower = name.trim().to_ascii_lowercase();
-    if lower.ends_with(".vtt") { "vtt" } else { "srt" }
+    if lower.ends_with(".vtt") {
+        "vtt"
+    } else if lower.ends_with(".ass") {
+        "ass"
+    } else if lower.ends_with(".ssa") {
+        "ssa"
+    } else {
+        "srt"
+    }
 }
 
 async fn resolve_imdb(app: &App, norm_mt: &str, tmdb: &str, imdb: &str) -> String {
@@ -860,7 +905,7 @@ async fn query_os_legacy(app: &App, is_tv: bool, imdb: &str, season: Option<i64>
         } else {
             fmt_raw
         };
-        if fmt != "srt" && fmt != "vtt" {
+        if fmt != "srt" && fmt != "vtt" && fmt != "ass" && fmt != "ssa" {
             continue;
         }
         if is_tv && imdb.is_empty() {
@@ -1041,7 +1086,15 @@ async fn query_wyzie(app: &App, is_tv: bool, tmdb: &str, imdb: &str, season: Opt
         }
         let fmt = {
             let f = s(&item["format"]).to_ascii_lowercase();
-            if f == "vtt" { "vtt" } else { "srt" }
+            if f == "vtt" {
+                "vtt"
+            } else if f == "ass" {
+                "ass"
+            } else if f == "ssa" {
+                "ssa"
+            } else {
+                "srt"
+            }
         };
         let label_raw = {
             let r = s(&item["release"]);
@@ -1597,6 +1650,106 @@ fn vtt_to_srt(vtt: &str) -> String {
     out
 }
 
+fn looks_like_ass(text: &str, url: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim_start();
+    if trimmed
+        .get(..13)
+        .map_or(false, |p| p.eq_ignore_ascii_case("[script info]"))
+    {
+        return true;
+    }
+    let path = url
+        .split(&['?', '#'][..])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    path.ends_with(".ass") || path.ends_with(".ssa")
+}
+
+fn ass_to_vtt(raw: &str) -> String {
+    let clean = sanitize_text(raw);
+    let mut in_events = false;
+    let mut start_idx = 1usize;
+    let mut end_idx = 2usize;
+    let mut text_idx = 9usize;
+    let mut out = String::with_capacity(clean.len() + 16);
+    out.push_str("WEBVTT\n\n");
+
+    for line in clean.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_events = t.eq_ignore_ascii_case("[events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Format:").or_else(|| t.strip_prefix("format:")) {
+            let cols: Vec<String> = rest
+                .split(',')
+                .map(|c| c.trim().to_ascii_lowercase())
+                .collect();
+            if let Some(si) = cols.iter().position(|c| c == "start") {
+                start_idx = si;
+            }
+            if let Some(ei) = cols.iter().position(|c| c == "end") {
+                end_idx = ei;
+            }
+            if let Some(ti) = cols.iter().position(|c| c == "text") {
+                text_idx = ti;
+            }
+            continue;
+        }
+        let Some(rest) = t.strip_prefix("Dialogue:").or_else(|| t.strip_prefix("dialogue:")) else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.trim_start().splitn(text_idx + 1, ',').collect();
+        if parts.len() <= text_idx {
+            continue;
+        }
+        let Some(a) = parse_ts_ms(parts[start_idx]) else {
+            continue;
+        };
+        let Some(mut b) = parse_ts_ms(parts[end_idx]) else {
+            continue;
+        };
+        if b < a {
+            continue;
+        }
+        if b == a {
+            b = a + 500;
+        }
+        let raw_txt = parts[text_idx];
+        // Skip vector drawing commands (e.g. {\p1}...)
+        if crate::re!(r"\{\\[^}]*\\p[1-9][^}]*\}").is_match(raw_txt) {
+            continue;
+        }
+        let stripped = crate::re!(r"\{[^}]*\}").replace_all(raw_txt, "");
+        let normalized = stripped
+            .replace("\\N", "\n")
+            .replace("\\n", "\n")
+            .replace("\\h", " ");
+        let body: Vec<&str> = normalized
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if body.is_empty() {
+            continue;
+        }
+        out.push_str(&fmt_ts(a, '.'));
+        out.push_str(" --> ");
+        out.push_str(&fmt_ts(b, '.'));
+        out.push('\n');
+        for l in body {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn unpack_bytes_for(bytes: &[u8], ep_hint: Option<(i64, i64)>) -> Result<Vec<u8>, String> {
     if bytes.starts_with(&[0x1F, 0x8B]) {
         let mut dec = flate2::read::GzDecoder::new(bytes).take(MAX_SUB_BYTES as u64);
@@ -1619,7 +1772,11 @@ fn unpack_bytes_for(bytes: &[u8], ep_hint: Option<(i64, i64)>) -> Result<Vec<u8>
                 continue;
             }
             let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(".srt") && !lower.ends_with(".vtt") {
+            if !lower.ends_with(".srt")
+                && !lower.ends_with(".vtt")
+                && !lower.ends_with(".ass")
+                && !lower.ends_with(".ssa")
+            {
                 continue;
             }
             let mut buf = Vec::new();
@@ -1629,8 +1786,10 @@ fn unpack_bytes_for(bytes: &[u8], ep_hint: Option<(i64, i64)>) -> Result<Vec<u8>
             let mut rank = (buf.len().min(500_000) / 1000) as i32;
             if lower.ends_with(".srt") {
                 rank += 50;
+            } else if lower.ends_with(".ass") || lower.ends_with(".ssa") {
+                rank += 40;
             }
-            if lower.contains("eng") || lower.contains(".en.") || lower.ends_with("_en.srt") || lower.ends_with("_en.vtt") {
+            if lower.contains("eng") || lower.contains(".en.") || lower.ends_with("_en.srt") || lower.ends_with("_en.vtt") || lower.ends_with("_en.ass") {
                 rank += 100;
             }
             // Penalize HI/SDH tracks inside zip packs
@@ -1653,7 +1812,7 @@ fn unpack_bytes_for(bytes: &[u8], ep_hint: Option<(i64, i64)>) -> Result<Vec<u8>
         }
         return best
             .map(|(_, b)| b)
-            .ok_or_else(|| "zip contained no .srt or .vtt file".into());
+            .ok_or_else(|| "zip contained no .srt, .vtt, or .ass file".into());
     }
     Ok(bytes.to_vec())
 }
@@ -1777,7 +1936,17 @@ pub async fn fetch_with_hint(
     }
     let unpacked = unpack_bytes_for(&bytes, ep_hint)?;
     let text = decode_sub_bytes(&unpacked);
-    let vtt = srt_to_vtt(&text);
+    let is_ass = looks_like_ass(&text, &dl_url);
+    let vtt = if is_ass {
+        let converted = ass_to_vtt(&text);
+        if crate::subsync::parse_vtt(&converted).is_empty() {
+            srt_to_vtt(&text)
+        } else {
+            converted
+        }
+    } else {
+        srt_to_vtt(&text)
+    };
     let cues = crate::subsync::parse_vtt(&vtt).len();
     if cues == 0 {
         return Err("downloaded file contains no valid subtitle cues".into());
@@ -1787,16 +1956,26 @@ pub async fn fetch_with_hint(
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir ext-subs failed: {e}"))?;
     let srt_path = dir.join(format!("{safe}.srt"));
     let vtt_path = dir.join(format!("{safe}.vtt"));
+    let ass_path = dir.join(format!("{safe}.ass"));
     atomic_write(&srt_path, &srt)?;
     atomic_write(&vtt_path, &vtt)?;
+    if is_ass {
+        atomic_write(&ass_path, &sanitize_text(&text))?;
+    } else {
+        let _ = std::fs::remove_file(&ass_path);
+    }
     let _ = std::fs::remove_file(dir.join(format!("{safe}.ai")));
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "key": key,
         "vttUrl": format!("/api/extsubs/file/{safe}.vtt"),
         "srtPath": srt_path.to_string_lossy().to_string(),
         "cues": cues,
-    }))
+    });
+    if let Some(ass_url) = cached_ass(app, key) {
+        out["assUrl"] = json!(ass_url);
+    }
+    Ok(out)
 }
 
 /// Auto-sync a cached external subtitle against the active ffmpeg session's audio tap.
@@ -3464,5 +3643,18 @@ mod tests {
         let cands = py_candidates();
         assert!(cands.iter().any(|c| c == "python"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ass_detection_conversion_and_path_guard() {
+        let ass_script = "\u{FEFF}[Script Info]\r\nTitle: Test\r\n\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.20,0:00:03.50,Default,,0,0,0,,{\\an8}First\\NSecond\r\n";
+        assert!(looks_like_ass(ass_script, "https://example.com/sub.srt"));
+        assert!(looks_like_ass("plain", "https://example.com/sub.ass?dl=1"));
+        assert!(!looks_like_ass("1\n00:00:01,000 --> 00:00:02,000\nHi\n", "https://example.com/sub.srt"));
+
+        let vtt = ass_to_vtt(ass_script);
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.200 --> 00:00:03.500\nFirst\nSecond\n"));
+        assert_eq!(crate::subsync::parse_vtt(&vtt).len(), 1);
     }
 }

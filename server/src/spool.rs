@@ -430,6 +430,9 @@ pub struct Spool {
     close_notify: Notify,
     closed: AtomicBool,
     is_pre: AtomicBool,
+    speculative: AtomicBool,
+    speculative_at: AtomicI64,
+    ever_read: AtomicBool,
     http: reqwest::Client,
 }
 
@@ -1038,6 +1041,10 @@ async fn wait_for_total(sp: &Arc<Spool>, timeout_secs: u64) -> bool {
 /// play directly (provider without range support, or it didn't answer). Reuses the current spool
 /// (or promotes a pre-spooled next episode!) when it's the same title.
 pub async fn attach(url: &str, ua: &str) -> Option<String> {
+    attach_inner(url, ua, false).await
+}
+
+async fn attach_inner(url: &str, ua: &str, speculative: bool) -> Option<String> {
     clear_slot_reject();
     crate::livebuf::detach();
 
@@ -1049,6 +1056,10 @@ pub async fn attach(url: &str, ua: &str) -> Option<String> {
         .filter(|s| s.url == url && !s.closed.load(SeqCst))
         .cloned();
     if let Some(s) = cur_existing {
+        if !speculative {
+            s.speculative.store(false, SeqCst);
+            s.ever_read.store(true, SeqCst);
+        }
         if wait_for_total(&s, 20).await {
             return Some(s.local_url());
         }
@@ -1069,6 +1080,10 @@ pub async fn attach(url: &str, ua: &str) -> Option<String> {
     };
     if let Some(sp) = promoted {
         sp.is_pre.store(false, SeqCst);
+        if !speculative {
+            sp.speculative.store(false, SeqCst);
+            sp.ever_read.store(true, SeqCst);
+        }
         {
             let mut st = sp.st.lock().unwrap();
             st.prime = false;
@@ -1103,6 +1118,9 @@ pub async fn attach(url: &str, ua: &str) -> Option<String> {
         close_notify: Notify::new(),
         closed: AtomicBool::new(false),
         is_pre: AtomicBool::new(false),
+        speculative: AtomicBool::new(speculative),
+        speculative_at: AtomicI64::new(if speculative { now_ms() } else { 0 }),
+        ever_read: AtomicBool::new(false),
         http,
     });
 
@@ -1120,6 +1138,10 @@ pub async fn attach(url: &str, ua: &str) -> Option<String> {
         }
     };
     if let Some(existing) = reuse {
+        if !speculative {
+            existing.speculative.store(false, SeqCst);
+            existing.ever_read.store(true, SeqCst);
+        }
         if wait_for_total(&existing, 20).await {
             return Some(existing.local_url());
         }
@@ -1139,6 +1161,87 @@ pub async fn attach(url: &str, ua: &str) -> Option<String> {
     }
     sp.close();
     None
+}
+
+/// True if an active `CUR` spool exists and is non-speculative, has active/past readers,
+/// or is still within the 15s speculative idle expiry window.
+pub fn is_busy() -> bool {
+    let cur = CUR.lock().unwrap().clone();
+    let Some(s) = cur.filter(|s| !s.closed.load(SeqCst)) else {
+        return false;
+    };
+    if !s.speculative.load(SeqCst) || s.ever_read.load(SeqCst) {
+        return true;
+    }
+    if !s.st.lock().unwrap().readers.is_empty() {
+        return true;
+    }
+    let started = s.speculative_at.load(SeqCst);
+    started > 0 && now_ms() - started < 15_000
+}
+
+/// Speculatively pre-warm `url` into `CUR` when no active playback or upstream slot owner is busy.
+/// Automatically detaches after 15s if no `/spool/` reader or `attach()` claims it.
+pub async fn prewarm_speculative(url: &str, ua: &str) -> bool {
+    if url.is_empty() || crate::livebuf::is_active() {
+        return false;
+    }
+    let cur_same = CUR
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|s| !s.closed.load(SeqCst) && s.url == url)
+        .cloned();
+    if let Some(s) = cur_same {
+        return wait_for_total(&s, 15).await;
+    }
+    if is_busy() || crate::slot::is_busy() {
+        return false;
+    }
+    let Some(_local) = attach_inner(url, ua, true).await else {
+        return false;
+    };
+    let cur = CUR
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|s| !s.closed.load(SeqCst) && s.url == url)
+        .cloned();
+    if let Some(sp) = cur {
+        let spec_gen = sp.gen;
+        if sp.speculative.load(SeqCst) && !sp.ever_read.load(SeqCst) {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                if sp.closed.load(SeqCst) {
+                    return;
+                }
+                if !sp.speculative.load(SeqCst) || sp.ever_read.load(SeqCst) {
+                    return;
+                }
+                if !sp.st.lock().unwrap().readers.is_empty() {
+                    sp.ever_read.store(true, SeqCst);
+                    sp.speculative.store(false, SeqCst);
+                    return;
+                }
+                let taken = {
+                    let mut g = CUR.lock().unwrap();
+                    if g.as_ref().map_or(false, |c| c.gen == spec_gen) {
+                        g.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(s) = taken {
+                    s.close();
+                } else {
+                    sp.close();
+                }
+            });
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// Pre-spool the next episode's first 24 MB ONLY if the current spool has already reached EOF
@@ -1189,6 +1292,9 @@ pub async fn pre_spool_next(url: &str, ua: &str) -> bool {
         close_notify: Notify::new(),
         closed: AtomicBool::new(false),
         is_pre: AtomicBool::new(true),
+        speculative: AtomicBool::new(false),
+        speculative_at: AtomicI64::new(0),
+        ever_read: AtomicBool::new(false),
         http,
     });
     let old_pre = {
@@ -1414,6 +1520,8 @@ pub async fn serve(Path(gen): Path<u64>, headers: HeaderMap) -> Response {
         let mut st = sp.st.lock().unwrap();
         // Once any real reader attaches, disable startup byte-0 priming so deep seeks never snap back!
         st.prime = false;
+        sp.ever_read.store(true, SeqCst);
+        sp.speculative.store(false, SeqCst);
         st.next_reader += 1;
         let id = st.next_reader;
         st.readers.insert(
@@ -1711,6 +1819,9 @@ mod tests {
                 close_notify: Notify::new(),
                 closed: AtomicBool::new(false),
                 is_pre: AtomicBool::new(is_pre),
+                speculative: AtomicBool::new(false),
+                speculative_at: AtomicI64::new(0),
+                ever_read: AtomicBool::new(false),
                 http: http.clone(),
             })
         };
@@ -1769,5 +1880,47 @@ mod tests {
         // Backward jump < upstream_pos: abort stalled chunk immediately
         st.readers.get_mut(&1).unwrap().waiting = Some(5 * BLOCK);
         assert!(target_jumped(&mut st));
+    }
+
+    #[test]
+    fn is_busy_respects_speculative_expiry_and_active_readers() {
+        detach();
+        assert!(!is_busy());
+        let http = build_http_client().unwrap();
+        let make_spec = |started_at: i64, ever_read: bool| {
+            Arc::new(Spool {
+                gen: GEN.fetch_add(1, SeqCst) + 1,
+                url: "http://example.invalid/spec.mkv".into(),
+                ua: "test".into(),
+                st: Mutex::new(St {
+                    total: Some(16 << 20),
+                    ..Default::default()
+                }),
+                data: Notify::new(),
+                demand: Notify::new(),
+                close_notify: Notify::new(),
+                closed: AtomicBool::new(false),
+                is_pre: AtomicBool::new(false),
+                speculative: AtomicBool::new(true),
+                speculative_at: AtomicI64::new(started_at),
+                ever_read: AtomicBool::new(ever_read),
+                http: http.clone(),
+            })
+        };
+
+        // Speculative within 15s window -> busy
+        *CUR.lock().unwrap() = Some(make_spec(now_ms(), false));
+        assert!(is_busy());
+
+        // Speculative past 15s window with no readers -> NOT busy
+        *CUR.lock().unwrap() = Some(make_spec(now_ms() - 20_000, false));
+        assert!(!is_busy());
+
+        // Speculative past 15s window, but claimed by a reader -> busy
+        *CUR.lock().unwrap() = Some(make_spec(now_ms() - 20_000, true));
+        assert!(is_busy());
+
+        detach();
+        assert!(!is_busy());
     }
 }

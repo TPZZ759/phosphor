@@ -5,8 +5,8 @@
 // phone over `/r/events` SSE (plus `/r/state` fallback).
 use crate::app::App;
 use axum::{
-    extract::{ConnectInfo, Path, Query, Request, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    extract::{ConnectInfo, Extension, Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -27,6 +27,25 @@ const SSE_TICKET_TTL_MS: i64 = 30_000;
 const MAX_PENDING_TICKETS: usize = 64;
 const TOKEN_HASH_PREFIX: &str = "sha256:";
 
+#[derive(Clone, Copy, Debug)]
+pub struct RemotePwaClient;
+
+#[derive(Clone, Copy, Debug)]
+struct PwaClientIp(IpAddr);
+
+struct PwaHandle {
+    bind_host: String,
+    port: u16,
+    shutdown: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+static PWA_ROUTER_FACTORY: OnceLock<fn(Arc<App>) -> Router> = OnceLock::new();
+
+pub fn register_pwa_router_factory(factory: fn(Arc<App>) -> Router) {
+    let _ = PWA_ROUTER_FACTORY.set(factory);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ListenerState {
     Idle,
@@ -46,6 +65,9 @@ pub struct Remote {
     listener_tx: tokio::sync::watch::Sender<ListenerState>,
     token_cache: Mutex<Option<Vec<String>>>,
     tickets: Mutex<HashMap<String, (String, i64)>>,
+    pwa_handle: tokio::sync::Mutex<Option<PwaHandle>>,
+    pwa_sync_lock: tokio::sync::Mutex<()>,
+    pwa_error: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +99,9 @@ impl Remote {
             listener_tx,
             token_cache: Mutex::new(None),
             tickets: Mutex::new(HashMap::new()),
+            pwa_handle: tokio::sync::Mutex::new(None),
+            pwa_sync_lock: tokio::sync::Mutex::new(()),
+            pwa_error: Mutex::new(None),
         }
     }
     pub fn new_code(&self) -> String {
@@ -332,6 +357,24 @@ fn open_app(data_dir: Option<&FsPath>) {
 pub fn enabled(app: &App) -> bool {
     app.state
         .read(|st| st["remote"]["enabled"].as_bool().unwrap_or(false))
+}
+
+pub fn pwa_port(app: &App) -> u16 {
+    app.port().saturating_add(3)
+}
+
+pub fn pwa_enabled(app: &App) -> bool {
+    app.state
+        .read(|st| st["remote"]["pwaEnabled"].as_bool().unwrap_or(false))
+}
+
+pub fn pwa_tailscale_only(app: &App) -> bool {
+    app.state
+        .read(|st| st["remote"]["pwaTailscaleOnly"].as_bool().unwrap_or(false))
+}
+
+fn pwa_listener_error(app: &App) -> Option<String> {
+    app.remote.pwa_error.lock().unwrap().clone()
 }
 
 fn parse_device(v: &Value) -> Option<PairedDevice> {
@@ -883,6 +926,144 @@ pub fn url() -> Option<String> {
     lan_ip().map(|ip| format!("http://{ip}:{PORT}"))
 }
 
+const TAILSCALE_CACHE_MS: i64 = 30_000;
+const TAILSCALE_TIMEOUT_MS: u64 = 2000;
+
+/// Parse `tailscale status --json` output into `(ipv4, optional_dns_name)` when `BackendState == "Running"`.
+pub fn parse_tailscale_status_json(raw: &str) -> Option<(String, Option<String>)> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    if v["BackendState"].as_str() != Some("Running") {
+        return None;
+    }
+    let ipv4 = v["Self"]["TailscaleIPs"]
+        .as_array()?
+        .iter()
+        .filter_map(|x| x.as_str())
+        .map(str::trim)
+        .find(|s| s.contains('.') && s.parse::<Ipv4Addr>().is_ok())?
+        .to_string();
+    let dns = v["Self"]["DNSName"]
+        .as_str()
+        .map(|s| s.trim().trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty());
+    Some((ipv4, dns))
+}
+
+enum TsExecResult {
+    Ok(Option<(String, Option<String>)>),
+    NotFound,
+}
+
+fn run_tailscale_status(bin: &str) -> TsExecResult {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(bin);
+    cmd.args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TsExecResult::NotFound,
+        Err(_) => return TsExecResult::Ok(None),
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return TsExecResult::Ok(None);
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(TAILSCALE_TIMEOUT_MS);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => break false,
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !ok || bytes.is_empty() {
+        return TsExecResult::Ok(None);
+    }
+    let txt = String::from_utf8_lossy(&bytes);
+    TsExecResult::Ok(parse_tailscale_status_json(&txt))
+}
+
+fn detect_tailscale_uncached() -> Option<(String, Option<String>)> {
+    match run_tailscale_status("tailscale") {
+        TsExecResult::Ok(res) => res,
+        TsExecResult::NotFound => {
+            #[cfg(windows)]
+            {
+                const FALLBACK: &str = r"C:\Program Files\Tailscale\tailscale.exe";
+                if FsPath::new(FALLBACK).is_file() {
+                    if let TsExecResult::Ok(res) = run_tailscale_status(FALLBACK) {
+                        return res;
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+fn tailscale_cache() -> &'static Mutex<(i64, Option<(String, Option<String>)>)> {
+    static CACHE: OnceLock<Mutex<(i64, Option<(String, Option<String>)>)>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new((0, None)))
+}
+
+fn invalidate_tailscale_cache() {
+    *tailscale_cache().lock().unwrap() = (0, None);
+}
+
+/// Detect running Tailscale `(ipv4, optional_dns_name)` dynamically at runtime, cached for 30s.
+pub fn detect_tailscale() -> Option<(String, Option<String>)> {
+    let ts = now();
+    {
+        let g = tailscale_cache().lock().unwrap();
+        if g.0 > 0 && ts - g.0 < TAILSCALE_CACHE_MS {
+            return g.1.clone();
+        }
+    }
+    let detected = detect_tailscale_uncached();
+    *tailscale_cache().lock().unwrap() = (now(), detected.clone());
+    detected
+}
+
+/// Async wrapper around `detect_tailscale()` running subprocess detection in `spawn_blocking`.
+pub async fn detect_tailscale_async() -> Option<(String, Option<String>)> {
+    let ts = now();
+    {
+        let g = tailscale_cache().lock().unwrap();
+        if g.0 > 0 && ts - g.0 < TAILSCALE_CACHE_MS {
+            return g.1.clone();
+        }
+    }
+    let detected = tokio::task::spawn_blocking(detect_tailscale_uncached)
+        .await
+        .ok()
+        .flatten();
+    *tailscale_cache().lock().unwrap() = (now(), detected.clone());
+    detected
+}
+
 pub fn qr_svg(text: &str) -> String {
     match qrcode::QrCode::new(text.as_bytes()) {
         Ok(c) => c
@@ -1053,6 +1234,19 @@ fn deny(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
+fn valid_token(app: &App, raw_tok: &str) -> bool {
+    if raw_tok.len() >= 32
+        && cached_stored_tokens(app)
+            .iter()
+            .any(|stored| token_matches_stored(stored, raw_tok))
+    {
+        touch_device_last_seen(app, raw_tok);
+        true
+    } else {
+        false
+    }
+}
+
 fn authed_token(app: &App, tok: &str) -> Result<String, Response> {
     if !enabled(app) {
         return Err(deny(
@@ -1060,12 +1254,7 @@ fn authed_token(app: &App, tok: &str) -> Result<String, Response> {
             "The phone remote is switched off on the PC.",
         ));
     }
-    if tok.len() >= 32
-        && cached_stored_tokens(app)
-            .iter()
-            .any(|stored| token_matches_stored(stored, tok))
-    {
-        touch_device_last_seen(app, tok);
+    if valid_token(app, tok) {
         Ok(hash_token(tok))
     } else {
         Err(deny(StatusCode::UNAUTHORIZED, "pair"))
@@ -1132,53 +1321,49 @@ async fn page(State(app): A) -> Response {
     }
 }
 
-async fn pair(
-    State(app): A,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    h: HeaderMap,
-    Json(b): Json<Value>,
-) -> Response {
-    if !enabled(&app) {
-        return deny(
-            StatusCode::FORBIDDEN,
-            "The phone remote is switched off on the PC.",
-        );
-    }
+fn check_pairing_code(
+    app: &App,
+    client_ip: IpAddr,
+    given: &str,
+) -> Result<(), (StatusCode, &'static str)> {
     let ts = now();
-    if !app.remote.check_and_record_attempt(addr.ip(), ts) {
-        return deny(
+    if !app.remote.check_and_record_attempt(client_ip, ts) {
+        return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "Too many tries from this device. Wait a few minutes.",
-        );
+        ));
     }
-    let given = b["code"].as_str().unwrap_or("").trim().to_string();
+    let trimmed = given.trim();
     match app.remote.code() {
-        Some(c) if !given.is_empty() && c == given => {}
-        _ => {
-            return deny(
-                StatusCode::UNAUTHORIZED,
-                "That code didn't match. Check the code on the PC (Settings → Phone remote).",
-            )
+        Some(c) if !trimmed.is_empty() && ct_eq(c.as_bytes(), trimmed.as_bytes()) => {
+            app.remote.clear_attempts(client_ip);
+            Ok(())
         }
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            "That code didn't match. Check the code on the PC (Settings → Phone remote).",
+        )),
     }
-    app.remote.clear_attempts(addr.ip());
+}
 
+fn issue_paired_device(
+    app: &App,
+    ua: &str,
+    requested_label: Option<&str>,
+) -> (String, String, String) {
     use rand::Rng;
+    let ts = now();
     let tok: String = (0..32)
         .map(|_| format!("{:x}", rand::thread_rng().gen_range(0..16u8)))
         .collect();
     let id: String = (0..8)
         .map(|_| format!("{:x}", rand::thread_rng().gen_range(0..16u8)))
         .collect();
-    let ua = h
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let requested_label = b["label"].as_str().map(sanitize_label).unwrap_or_default();
-    let label = if requested_label.is_empty() {
+    let clean_req = requested_label.map(sanitize_label).unwrap_or_default();
+    let label = if clean_req.is_empty() {
         derive_label(ua)
     } else {
-        requested_label
+        clean_req
     };
     let dev = PairedDevice {
         id: id.clone(),
@@ -1219,10 +1404,34 @@ async fn pair(
         }
         st["remote"]["tokens"] = Value::Array(devs.iter().map(device_to_value).collect());
     });
-    sync_token_cache(&app);
+    sync_token_cache(app);
     app.state.save();
     app.remote.new_code();
     let _ = app.remote.tx.send(json!({ "cmd": "paired" }).to_string());
+    (tok, id, label)
+}
+
+async fn pair(
+    State(app): A,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> Response {
+    if !enabled(&app) {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "The phone remote is switched off on the PC.",
+        );
+    }
+    let given = b["code"].as_str().unwrap_or("");
+    if let Err((status, msg)) = check_pairing_code(&app, addr.ip(), given) {
+        return deny(status, msg);
+    }
+    let ua = h
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let (tok, id, label) = issue_paired_device(&app, ua, b["label"].as_str());
     Json(json!({ "token": tok, "id": id, "label": label })).into_response()
 }
 
@@ -1681,15 +1890,8 @@ pub async fn tv_state(State(app): A, Json(b): Json<Value>) -> Response {
     Json(json!({ "ok": true })).into_response()
 }
 
-pub async fn info(State(app): A) -> Response {
-    let on = enabled(&app);
-    let ip = lan_ip_async().await;
-    let u = ip.as_ref().map(|x| format!("http://{x}:{PORT}"));
-    if on && app.remote.code().is_none() {
-        app.remote.new_code();
-    }
-    let devs = paired_devices(&app);
-    let devices_pub: Vec<Value> = devs
+fn devices_public_list(app: &App) -> Vec<Value> {
+    paired_devices(app)
         .iter()
         .map(|d| {
             json!({
@@ -1699,14 +1901,24 @@ pub async fn info(State(app): A) -> Response {
                 "lastSeen": d.last_seen,
             })
         })
-        .collect();
+        .collect()
+}
+
+pub async fn info(State(app): A) -> Response {
+    let on = enabled(&app);
+    let ip = lan_ip_async().await;
+    let u = ip.as_ref().map(|x| format!("http://{x}:{PORT}"));
+    if on && app.remote.code().is_none() {
+        app.remote.new_code();
+    }
+    let devices_pub = devices_public_list(&app);
     Json(json!({
         "enabled": on,
         "url": u,
         "lanIp": ip,
         "code": if on { app.remote.code() } else { None },
         "qr": if on { u.as_deref().map(qr_svg) } else { None },
-        "paired": devs.len(),
+        "paired": devices_pub.len(),
         "devices": devices_pub,
     }))
     .into_response()
@@ -1767,6 +1979,581 @@ pub async fn send_local(State(app): A, Json(b): Json<Value>) -> Response {
     let n = app.remote.tx.receiver_count();
     let _ = app.remote.tx.send(b.to_string());
     Json(json!({ "ok": true, "listeners": n })).into_response()
+}
+
+// ---- Authenticated Full-App PWA Listener (Port 7881) ----
+
+const PWA_COOKIE_NAME: &str = "phosphor_tok";
+
+fn pwa_cookie_header(raw_tok: &str) -> String {
+    format!("{PWA_COOKIE_NAME}={raw_tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000")
+}
+
+fn extract_cookie_token(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(s) = val.to_str() else { continue };
+        for part in s.split(';') {
+            let part = part.trim();
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim() == name {
+                    let tok = v.trim().trim_matches('"');
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if val.len() > 7 && val[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = val[7..].trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            let decoded = percent_encoding::percent_decode_str(&v.replace('+', " "))
+                .decode_utf8_lossy()
+                .into_owned();
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+fn is_public_pwa_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/manifest.json"
+            | "/sw.js"
+            | "/icon.svg"
+            | "/icon-192.png"
+            | "/icon-512.png"
+            | "/api/pwa/pair"
+            | "/pair"
+    )
+}
+
+fn is_protected_pwa_prefix(path: &str) -> bool {
+    path.starts_with("/api/")
+        || path.starts_with("/stream/")
+        || path.starts_with("/spool/")
+        || path.starts_with("/livebuf/")
+        || path.starts_with("/r/")
+        || path.starts_with("/c/")
+}
+
+fn accepts_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.to_ascii_lowercase().contains("text/html"))
+}
+
+fn has_static_asset_ext(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    [
+        ".js", ".mjs", ".css", ".json", ".wasm", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico",
+        ".woff", ".woff2", ".ttf", ".otf", ".vtt", ".ass", ".srt", ".map",
+    ]
+    .iter()
+    .any(|ext| low.ends_with(ext))
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn render_pwa_pair_page(error_msg: Option<&str>) -> String {
+    let err_html = match error_msg {
+        Some(msg) if !msg.is_empty() => format!(
+            r#"<div class="err" role="alert">{}</div>"#,
+            html_escape(msg)
+        ),
+        _ => String::new(),
+    };
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<title>Phosphor — Pair Device</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{ height: 100%; background: #000; color: #f4f4f5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }}
+  body {{ display: grid; place-items: center; padding: max(20px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); }}
+  .card {{ width: 100%; max-width: 380px; background: #09090b; border: 1px solid #27272a; border-radius: 20px; padding: 28px 24px; box-shadow: 0 24px 80px rgba(0,0,0,.8); }}
+  .brand {{ display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }}
+  .dot {{ width: 10px; height: 10px; border-radius: 50%; background: #e11d48; box-shadow: 0 0 14px #e11d48; }}
+  .name {{ font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: #a1a1aa; font-weight: 600; }}
+  h1 {{ font-size: 24px; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 8px; }}
+  p {{ font-size: 14px; line-height: 1.5; color: #a1a1aa; margin-bottom: 22px; }}
+  label {{ display: block; font-size: 12px; color: #a1a1aa; margin-bottom: 8px; text-transform: uppercase; letter-spacing: .08em; }}
+  input {{ width: 100%; background: #000; border: 1px solid #27272a; border-radius: 12px; color: #fff; outline: none; transition: border-color .15s; }}
+  input:focus {{ border-color: #e11d48; }}
+  #code {{ font-size: 30px; font-weight: 700; letter-spacing: .28em; text-align: center; padding: 14px 12px; margin-bottom: 14px; font-variant-numeric: tabular-nums; }}
+  #label {{ font-size: 14px; padding: 11px 14px; margin-bottom: 18px; }}
+  button {{ width: 100%; padding: 14px; border: 0; border-radius: 12px; background: #e11d48; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; transition: opacity .15s, transform .1s; }}
+  button:disabled {{ opacity: .5; cursor: default; }}
+  button:active {{ transform: scale(.99); }}
+  .err {{ background: rgba(225,29,72,.14); border: 1px solid rgba(225,29,72,.45); color: #fda4af; border-radius: 10px; padding: 10px 12px; font-size: 13px; margin-bottom: 14px; }}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand"><span class="dot"></span><span class="name">Phosphor</span></div>
+    <h1>Pair this device</h1>
+    <p>Enter the 6-digit pairing code shown on your PC under Settings → Remote PWA.</p>
+    {err_html}
+    <div id="errBox" class="err" style="display:none"></div>
+    <form id="pairForm">
+      <label for="code">6-digit code</label>
+      <input id="code" name="code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="000000" required autofocus>
+      <label for="label">Device name (optional)</label>
+      <input id="label" name="label" type="text" maxlength="48" placeholder="Living Room iPad">
+      <button id="submitBtn" type="submit">Connect</button>
+    </form>
+  </main>
+  <script>
+    const form = document.getElementById('pairForm');
+    const codeEl = document.getElementById('code');
+    const labelEl = document.getElementById('label');
+    const errBox = document.getElementById('errBox');
+    const btn = document.getElementById('submitBtn');
+    codeEl.addEventListener('input', () => {{
+      codeEl.value = codeEl.value.replace(/\D+/g, '').slice(0, 6);
+    }});
+    form.addEventListener('submit', async (e) => {{
+      e.preventDefault();
+      errBox.style.display = 'none';
+      const code = codeEl.value.trim();
+      if (code.length !== 6) {{
+        errBox.textContent = 'Enter all 6 digits.';
+        errBox.style.display = 'block';
+        return;
+      }}
+      btn.disabled = true;
+      btn.textContent = 'Connecting...';
+      try {{
+        const res = await fetch('/api/pwa/pair', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ code, label: labelEl.value.trim() }})
+        }});
+        const data = await res.json().catch(() => ({{}}));
+        if (res.ok && data.ok) {{
+          location.replace('/');
+        }} else {{
+          errBox.textContent = data.error || 'Pairing failed.';
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = 'Connect';
+        }}
+      }} catch (_) {{
+        errBox.textContent = 'Network error. Try again.';
+        errBox.style.display = 'block';
+        btn.disabled = false;
+        btn.textContent = 'Connect';
+      }}
+    }});
+  </script>
+</body>
+</html>"##
+    )
+}
+
+fn pwa_pair_page_response(status: StatusCode, error_msg: Option<&str>) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        render_pwa_pair_page(error_msg),
+    )
+        .into_response()
+}
+
+async fn pwa_pair_page_route(State(app): A) -> Response {
+    if !pwa_enabled(&app) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Remote PWA is switched off on the PC.",
+        )
+            .into_response();
+    }
+    pwa_pair_page_response(StatusCode::OK, None)
+}
+
+async fn pwa_pair(
+    State(app): A,
+    client_ip: Option<Extension<PwaClientIp>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> Response {
+    if !pwa_enabled(&app) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Remote PWA is switched off on the PC." })),
+        )
+            .into_response();
+    }
+    let ip = client_ip
+        .map(|Extension(PwaClientIp(ip))| ip)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let given = b["code"].as_str().unwrap_or("");
+    if let Err((status, msg)) = check_pairing_code(&app, ip, given) {
+        return (status, Json(json!({ "ok": false, "error": msg }))).into_response();
+    }
+    let ua = h
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let (tok, id, label) = issue_paired_device(&app, ua, b["label"].as_str());
+    let mut resp = Json(json!({ "ok": true, "id": id, "label": label })).into_response();
+    if let Ok(cookie_hv) = HeaderValue::from_str(&pwa_cookie_header(&tok)) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie_hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn pwa_auth_guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    let client_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    req.extensions_mut().insert(PwaClientIp(client_ip));
+
+    if !pwa_enabled(&app) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Remote PWA is switched off on the PC." })),
+        )
+            .into_response();
+    }
+
+    let path = req.uri().path().to_string();
+    if is_public_pwa_path(&path) {
+        return next.run(req).await;
+    }
+
+    if path == "/" && *req.method() == Method::GET {
+        if let Some(pair_code) = query_param(req.uri().query(), "pair") {
+            let trimmed = pair_code.trim().to_string();
+            let valid_fmt = trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_digit());
+            if !valid_fmt {
+                let _ = app.remote.check_and_record_attempt(client_ip, now());
+                return pwa_pair_page_response(
+                    StatusCode::UNAUTHORIZED,
+                    Some("Invalid pairing code. Enter the 6-digit code shown on your PC."),
+                );
+            }
+            match check_pairing_code(&app, client_ip, &trimmed) {
+                Ok(()) => {
+                    let ua = req
+                        .headers()
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let (tok, _, _) = issue_paired_device(&app, ua, None);
+                    let mut resp = (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response();
+                    if let Ok(cookie_hv) = HeaderValue::from_str(&pwa_cookie_header(&tok)) {
+                        resp.headers_mut().insert(header::SET_COOKIE, cookie_hv);
+                    }
+                    resp.headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    return resp;
+                }
+                Err((status, msg)) => {
+                    return pwa_pair_page_response(status, Some(msg));
+                }
+            }
+        }
+    }
+
+    let presented = extract_cookie_token(req.headers(), PWA_COOKIE_NAME)
+        .or_else(|| extract_bearer_token(req.headers()));
+    if let Some(tok) = presented {
+        if valid_token(&app, &tok) {
+            req.extensions_mut().insert(RemotePwaClient);
+            return next.run(req).await;
+        }
+    }
+
+    if *req.method() == Method::GET
+        && (path == "/"
+            || (!is_protected_pwa_prefix(&path)
+                && accepts_html(req.headers())
+                && !has_static_asset_ext(&path)))
+    {
+        return pwa_pair_page_response(StatusCode::OK, None);
+    }
+
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "ok": false, "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+pub fn pwa_router(app: Arc<App>, inner: Router) -> Router {
+    Router::new()
+        .route("/api/pwa/pair", post(pwa_pair))
+        .route("/pair", get(pwa_pair_page_route))
+        .with_state(app.clone())
+        .merge(inner)
+        .layer(middleware::from_fn_with_state(app, pwa_auth_guard))
+}
+
+async fn stop_pwa_handle(app: &App) {
+    let handle = { app.remote.pwa_handle.lock().await.take() };
+    if let Some(mut h) = handle {
+        h.shutdown.notify_waiters();
+        tokio::select! {
+            _ = &mut h.task => {}
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                h.task.abort();
+                let _ = h.task.await;
+            }
+        }
+    }
+}
+
+async fn sync_pwa_listener(app: Arc<App>) {
+    let _guard = app.remote.pwa_sync_lock.lock().await;
+    if !pwa_enabled(&app) {
+        stop_pwa_handle(&app).await;
+        *app.remote.pwa_error.lock().unwrap() = None;
+        return;
+    }
+
+    let port = pwa_port(&app);
+    let ts_only = pwa_tailscale_only(&app);
+    let bind_host = if let Some(h) = crate::util::env_any(&["PHOSPHOR_PWA_HOST", "TV_PWA_HOST"]) {
+        h
+    } else if ts_only {
+        match detect_tailscale_async().await {
+            Some((ip, _)) => ip,
+            None => {
+                stop_pwa_handle(&app).await;
+                *app.remote.pwa_error.lock().unwrap() = Some(
+                    "Tailscale is not running or has no IPv4 address. Start Tailscale and try again."
+                        .into(),
+                );
+                return;
+            }
+        }
+    } else {
+        "0.0.0.0".to_string()
+    };
+
+    {
+        let g = app.remote.pwa_handle.lock().await;
+        if let Some(ref h) = *g {
+            if h.bind_host == bind_host && h.port == port && !h.task.is_finished() {
+                *app.remote.pwa_error.lock().unwrap() = None;
+                return;
+            }
+        }
+    }
+
+    stop_pwa_handle(&app).await;
+
+    let Some(factory) = PWA_ROUTER_FACTORY.get().copied() else {
+        *app.remote.pwa_error.lock().unwrap() =
+            Some("PWA router factory not registered".into());
+        return;
+    };
+
+    match tokio::net::TcpListener::bind((bind_host.as_str(), port)).await {
+        Ok(listener) => {
+            *app.remote.pwa_error.lock().unwrap() = None;
+            let inner = factory(app.clone());
+            let router = pwa_router(app.clone(), inner);
+            let shutdown = Arc::new(tokio::sync::Notify::new());
+            let sd = shutdown.clone();
+            println!("[pwa] listening on {bind_host}:{port}");
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    sd.notified().await;
+                })
+                .await;
+            });
+            *app.remote.pwa_handle.lock().await = Some(PwaHandle {
+                bind_host,
+                port,
+                shutdown,
+                task,
+            });
+        }
+        Err(e) => {
+            let msg = format!("Failed to bind {bind_host}:{port}: {e}");
+            println!("[pwa] {msg}");
+            *app.remote.pwa_error.lock().unwrap() = Some(msg);
+        }
+    }
+}
+
+pub fn ensure_pwa_listener(app: Arc<App>, router_factory: fn(Arc<App>) -> Router) {
+    let _ = PWA_ROUTER_FACTORY.set(router_factory);
+    tokio::spawn(sync_pwa_listener(app));
+}
+
+pub async fn pwa_info(State(app): A) -> Response {
+    let on = pwa_enabled(&app);
+    let ts_only = pwa_tailscale_only(&app);
+    let port = pwa_port(&app);
+    if on && app.remote.code().is_none() {
+        app.remote.new_code();
+    }
+    let code = if on { app.remote.code() } else { None };
+    let (lan_ip, ts_info) = tokio::join!(lan_ip_async(), detect_tailscale_async());
+    let (ts_ip, ts_dns) = match ts_info {
+        Some((ip, dns)) => (Some(ip), dns),
+        None => (None, None),
+    };
+    let tailscale_url = ts_dns
+        .as_deref()
+        .or(ts_ip.as_deref())
+        .map(|h| format!("http://{h}:{port}"));
+    let lan_urls: Vec<String> = if ts_only {
+        Vec::new()
+    } else {
+        lan_ip
+            .into_iter()
+            .map(|ip| format!("http://{ip}:{port}"))
+            .collect()
+    };
+    let qr_lan_svg = if on {
+        code.as_deref().and_then(|c| {
+            lan_urls
+                .first()
+                .map(|u| qr_svg(&format!("{u}/?pair={c}")))
+        })
+    } else {
+        None
+    };
+    let qr_tailscale_svg = if on {
+        code.as_deref().and_then(|c| {
+            tailscale_url
+                .as_deref()
+                .map(|u| qr_svg(&format!("{u}/?pair={c}")))
+        })
+    } else {
+        None
+    };
+    let devices = devices_public_list(&app);
+    let error = pwa_listener_error(&app);
+    Json(json!({
+        "ok": true,
+        "enabled": on,
+        "port": port,
+        "tailscaleOnly": ts_only,
+        "tailscaleIp": ts_ip,
+        "tailscaleDns": ts_dns,
+        "tailscaleUrl": tailscale_url,
+        "lanUrls": lan_urls,
+        "code": code,
+        "devices": devices,
+        "qrLanSvg": qr_lan_svg,
+        "qrTailscaleSvg": qr_tailscale_svg,
+        "error": error,
+    }))
+    .into_response()
+}
+
+pub async fn pwa_config(State(app): A, Json(b): Json<Value>) -> Response {
+    let mut enable_changed_on = false;
+    let mut ts_only_enabled = false;
+    if let Some(on) = b["pwaEnabled"]
+        .as_bool()
+        .or_else(|| b["enabled"].as_bool())
+    {
+        let prev = pwa_enabled(&app);
+        app.state.with(|st| {
+            if st["remote"].is_null() {
+                st["remote"] = json!({});
+            }
+            st["remote"]["pwaEnabled"] = json!(on);
+        });
+        if on && !prev {
+            enable_changed_on = true;
+        }
+        if !on {
+            app.remote.clear_all_tickets();
+        }
+    }
+    if let Some(ts_only) = b["pwaTailscaleOnly"]
+        .as_bool()
+        .or_else(|| b["tailscaleOnly"].as_bool())
+    {
+        app.state.with(|st| {
+            if st["remote"].is_null() {
+                st["remote"] = json!({});
+            }
+            st["remote"]["pwaTailscaleOnly"] = json!(ts_only);
+        });
+        if ts_only {
+            ts_only_enabled = true;
+        }
+    }
+    if b["newCode"].as_bool() == Some(true) || enable_changed_on {
+        app.remote.new_code();
+    }
+    if b["forget"].as_bool() == Some(true) {
+        app.state.with(|st| {
+            if st["remote"].is_null() {
+                st["remote"] = json!({});
+            }
+            st["remote"]["tokens"] = json!([]);
+        });
+        app.remote.clear_all_tickets();
+        sync_token_cache(&app);
+    }
+    if let Some(id) = b["revoke"].as_str() {
+        revoke_device(&app, id);
+    }
+    if let Some(ren) = b["rename"].as_object() {
+        if let (Some(id), Some(lbl)) = (
+            ren.get("id").and_then(|v| v.as_str()),
+            ren.get("label").and_then(|v| v.as_str()),
+        ) {
+            rename_device(&app, id, lbl);
+        }
+    }
+    app.state.save();
+    if ts_only_enabled {
+        invalidate_tailscale_cache();
+    }
+    sync_pwa_listener(app.clone()).await;
+    pwa_info(State(app)).await
 }
 
 #[cfg(test)]
@@ -1954,5 +2741,225 @@ Wireless LAN adapter Wi-Fi:
         ] {
             assert!(MPV_CMDS.contains(&c), "missing mpv command {c} in MPV_CMDS");
         }
+    }
+
+    #[test]
+    fn parse_tailscale_status_json_extracts_ipv4_and_dns_when_running() {
+        let running = r#"{
+            "BackendState": "Running",
+            "Self": {
+                "DNSName": "living-room-pc.tailnet-example.ts.net.",
+                "TailscaleIPs": ["fd7a:115c:a1e0::1", "100.64.0.42"]
+            }
+        }"#;
+        let parsed = parse_tailscale_status_json(running);
+        assert_eq!(
+            parsed,
+            Some((
+                "100.64.0.42".to_string(),
+                Some("living-room-pc.tailnet-example.ts.net".to_string())
+            ))
+        );
+
+        let no_dns = r#"{
+            "BackendState": "Running",
+            "Self": {
+                "DNSName": "  ",
+                "TailscaleIPs": ["100.64.0.7"]
+            }
+        }"#;
+        assert_eq!(
+            parse_tailscale_status_json(no_dns),
+            Some(("100.64.0.7".to_string(), None))
+        );
+
+        let stopped = r#"{
+            "BackendState": "Stopped",
+            "Self": {
+                "DNSName": "living-room-pc.tailnet-example.ts.net.",
+                "TailscaleIPs": ["100.64.0.42"]
+            }
+        }"#;
+        assert_eq!(parse_tailscale_status_json(stopped), None);
+
+        assert_eq!(parse_tailscale_status_json("not json"), None);
+        assert_eq!(
+            parse_tailscale_status_json(r#"{"BackendState":"Running","Self":{"TailscaleIPs":["fd7a:115c:a1e0::1"]}}"#),
+            None
+        );
+    }
+
+    fn make_test_app_for_pwa() -> (Arc<App>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_remote_pwa_test_{}_{}",
+            std::process::id(),
+            now()
+        ));
+        let data = dir.join("data");
+        let public = dir.join("public");
+        let _ = std::fs::create_dir_all(&data);
+        let _ = std::fs::create_dir_all(&public);
+        let cfg = Arc::new(crate::store::Config::load(dir.join("config.json")));
+        let http = reqwest::Client::new();
+        let app = Arc::new(App {
+            public,
+            state: crate::store::State::load(data.join("state.json")),
+            xc: crate::xc::Xc::new(cfg.clone(), http.clone()),
+            tmdb: crate::tmdb::Tmdb::new(cfg.clone(), http.clone(), data.join("tmdb-cache.json")),
+            cat: Default::default(),
+            meta: std::sync::RwLock::new(Default::default()),
+            meta_running: Default::default(),
+            meta_progress: Default::default(),
+            memo: Default::default(),
+            prewarm_running: Default::default(),
+            prewarm_pending: Default::default(),
+            epg: Default::default(),
+            syncing: Default::default(),
+            sync_error: Default::default(),
+            stream: crate::stream::Streamer::new(&data),
+            fixtures: Default::default(),
+            omdb: crate::extras::Omdb::new(data.join("omdb.json")),
+            kw_cache: Default::default(),
+            acct: Default::default(),
+            events_raw: Default::default(),
+            net_idx: Default::default(),
+            xinfo: Default::default(),
+            xinfo_inflight: Default::default(),
+            tri: Default::default(),
+            skips: crate::intro::Skips::new(&data),
+            skipdb: crate::skipdb::SkipDb::new(&data),
+            remote: Remote::new(),
+            jobs: Default::default(),
+            cast: Default::default(),
+            display: crate::display::DisplayCtl::load(&data),
+            mpv: crate::mpv::Mpv::new(),
+            dubs: crate::anime::DubCache::load(&data),
+            scene: crate::scene::SceneEngine::new(&data),
+            lens: crate::lens::LensCache::new(&data),
+            http,
+            cfg,
+            data,
+            stream_gen: Default::default(),
+        });
+        app.state.with(|st| {
+            st["remote"] = json!({ "pwaEnabled": true, "pwaTailscaleOnly": false, "tokens": [] });
+        });
+        (app, dir)
+    }
+
+    #[tokio::test]
+    async fn pwa_auth_guard_enforces_cookie_public_assets_and_pair_query() {
+        let (app, dir) = make_test_app_for_pwa();
+        let valid_code = app.remote.new_code();
+
+        let inner = Router::new()
+            .route(
+                "/api/movies",
+                get(|req: Request| async move {
+                    let has_marker = req.extensions().get::<RemotePwaClient>().is_some();
+                    Json(json!({ "ok": true, "marker": has_marker }))
+                }),
+            )
+            .route("/manifest.json", get(|| async { r#"{"name":"Phosphor"}"# }))
+            .route("/", get(|| async { "app-shell" }));
+        let router = pwa_router(app.clone(), inner);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Unauthenticated /api/movies -> 401
+        let r_unauth = client.get(format!("{base}/api/movies")).send().await.unwrap();
+        assert_eq!(r_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Public /manifest.json without cookie -> 200
+        let r_manifest = client.get(format!("{base}/manifest.json")).send().await.unwrap();
+        assert_eq!(r_manifest.status(), reqwest::StatusCode::OK);
+
+        // 3. Unauthenticated / -> OLED pairing HTML page (200)
+        let r_root = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(r_root.status(), reqwest::StatusCode::OK);
+        let root_body = r_root.text().await.unwrap();
+        assert!(root_body.contains("/api/pwa/pair"));
+
+        // 4. Invalid ?pair= -> rejected (401, no cookie)
+        let wrong_code = if valid_code == "000000" { "111111" } else { "000000" };
+        let r_bad_pair = client
+            .get(format!("{base}/?pair={wrong_code}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_pair.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(r_bad_pair.headers().get(reqwest::header::SET_COOKIE).is_none());
+
+        // 5. Valid ?pair= -> 302 redirect to / + Set-Cookie: phosphor_tok=...
+        let r_good_pair = client
+            .get(format!("{base}/?pair={valid_code}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_good_pair.status(), reqwest::StatusCode::FOUND);
+        let set_cookie = r_good_pair
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.starts_with("phosphor_tok="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let raw_tok = cookie_pair.strip_prefix("phosphor_tok=").unwrap().to_string();
+
+        // 6. Valid phosphor_tok cookie -> passes /api/movies with RemotePwaClient marker
+        let r_authed = client
+            .get(format!("{base}/api/movies"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_authed.status(), reqwest::StatusCode::OK);
+        let v: Value = r_authed.json().await.unwrap();
+        assert_eq!(v["marker"], json!(true));
+
+        // 7. Authorization: Bearer <tok> also passes
+        let r_bearer = client
+            .get(format!("{base}/api/movies"))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {raw_tok}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bearer.status(), reqwest::StatusCode::OK);
+
+        // 8. POST /api/pwa/pair with rotated code sets cookie and returns { ok: true }
+        let next_code = app.remote.code().unwrap();
+        let r_post_pair = client
+            .post(format!("{base}/api/pwa/pair"))
+            .json(&json!({ "code": next_code, "label": "Test Phone" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_post_pair.status(), reqwest::StatusCode::OK);
+        assert!(r_post_pair.headers().get(reqwest::header::SET_COOKIE).is_some());
+        let pv: Value = r_post_pair.json().await.unwrap();
+        assert_eq!(pv["ok"], json!(true));
+
+        srv.abort();
+        let _ = srv.await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

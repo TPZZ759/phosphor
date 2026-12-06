@@ -70,7 +70,9 @@ End If
 
 edge = sh.ExpandEnvironmentStrings("%ProgramFiles(x86)%") & "\Microsoft\Edge\Application\msedge.exe"
 If Not fso.FileExists(edge) Then edge = sh.ExpandEnvironmentStrings("%ProgramFiles%") & "\Microsoft\Edge\Application\msedge.exe"
-If fso.FileExists(edge) Then
+If fso.FileExists(dir & "\phosphor-shell.exe") Then
+  sh.Run """" & dir & "\phosphor-shell.exe""", 1, False
+ElseIf fso.FileExists(edge) Then
   sh.Run """" & edge & """ --app=" & baseUrl & " --start-maximized", 1, False
 Else
   sh.Run baseUrl, 1, False

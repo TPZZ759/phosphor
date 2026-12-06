@@ -630,6 +630,23 @@ function fixtureRows(fx, { favRow = true } = {}) {
 // ---------------------------------------------------------------- pages
 let STATUS = {};
 let ACCOUNT = null;
+let REMOTE_CLIENT = !!(window.matchMedia?.('(pointer: coarse)')?.matches && window.innerWidth <= 900);
+const SHELL = window.__PHOSPHOR_SHELL__ || null;
+const shellEngineEnabled = () => !!(SHELL && SHELL.mpvAvailable && localGet('shellEngine', '1') === '1');
+const ABR_TIERS = [['auto', 'Auto'], ['orig', 'Original'], ['1080p', '1080p'], ['720p', '720p'], ['480p', '480p']];
+const getStreamQuality = () => {
+  const s = localGet('streamQuality', '');
+  if (s === 'auto' || s === 'orig' || s === '1080p' || s === '720p' || s === '480p') return s;
+  return REMOTE_CLIENT ? 'auto' : 'orig';
+};
+function updateRemoteClient(st) {
+  if (st && typeof st.remoteClient === 'boolean') {
+    REMOTE_CLIENT = st.remoteClient || !!(window.matchMedia?.('(pointer: coarse)')?.matches && window.innerWidth <= 900);
+  }
+}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
 async function pageHome() {
   const my = routeGen;
   const [hero, rows, sp] = await Promise.all([apiCached('/api/hero', 60000), apiCached('/api/home', 45000), apiCached('/api/sports', 45000).catch(() => null)]);
@@ -2401,7 +2418,7 @@ function refreshStatusBg() {
   const now = Date.now();
   if (now - statusAt >= 25000 || !statusBooted) {
     statusAt = now;
-    api('/api/status').then((s) => { STATUS = s; statusBooted = true; }).catch(() => {});
+    api('/api/status').then((s) => { STATUS = s; statusBooted = true; updateRemoteClient(s); }).catch(() => {});
   }
   if (!ACCOUNT || now - ACCOUNT._t >= 600e3) {
     api('/api/account').then((a) => { ACCOUNT = { ...a, _t: Date.now() }; updateSubPill(); }).catch(() => {});
@@ -2421,6 +2438,7 @@ async function route() {
   const [p, qs] = (location.hash.slice(2) || 'home').split('?');
   const tab = p.split('/')[0];
   $$('.tabs a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
+  $$('#mobileNav a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
   const hubTabs = new Set(['radar', 'marathons', 'dna', 'specials', 'tonight']);
   $('#hubsBtn')?.classList.toggle('active', hubTabs.has(tab));
   if ($('#hubsMenu')) $('#hubsMenu').hidden = true;
@@ -2429,6 +2447,7 @@ async function route() {
   if (!statusBooted) {
     STATUS = await api('/api/status').catch(() => ({}));
     statusBooted = true; statusAt = Date.now();
+    updateRemoteClient(STATUS);
     if (myRoute !== routeGen) return;
     if (!ACCOUNT) api('/api/account').then((a) => { ACCOUNT = { ...a, _t: Date.now() }; updateSubPill(); }).catch(() => {});
   } else {
@@ -2529,6 +2548,53 @@ for (const navRoot of [$('.tabs', navEl), $('#hubsMenu')]) {
     const card = e.target.closest?.('.card[data-open], .rc[data-open]');
     if (card) { clearTimeout(dwellT); prefetchItem(card); }
   }, { passive: true });
+})();
+// Predictive Intent Pre-Warming: 350ms dwell on Play CTAs warms probe + RAM spool on desktop
+(() => {
+  let prewarmT = 0; let lastBtn = null; let lastSig = ''; let lastAt = 0;
+  const resolvePrewarmTarget = (btn) => {
+    if (!btn) return null;
+    if (btn.dataset.prewarm) {
+      try { const p = JSON.parse(btn.dataset.prewarm); if (p && p.id) return p; } catch {}
+    }
+    if (btn.dataset.play) {
+      try { const p = JSON.parse(btn.dataset.play); if (p && p.id) return p; } catch {}
+      const it = ITEMS.get(btn.dataset.play);
+      if (it) return { kind: it.k === 'e' || it.k === 's' ? 'series' : 'movie', id: it.id, ext: it.ext || '', sid: it.sid || undefined, season: it.season, n: it.epn ?? it.n };
+    }
+    const qp = btn.dataset.quickplay || btn.dataset.resume || btn.closest?.('[data-quickplay],[data-resume]')?.dataset?.quickplay || btn.closest?.('[data-resume]')?.dataset?.resume;
+    if (qp) {
+      const it = ITEMS.get(qp);
+      if (it && (it.k === 'm' || it.k === 'e' || it.k === 's')) {
+        return { kind: it.k === 'm' ? 'movie' : 'series', id: it.id, ext: it.ext || '', sid: it.sid || undefined, season: it.season, n: it.epn ?? it.n };
+      }
+    }
+    return null;
+  };
+  document.addEventListener('pointerenter', (e) => {
+    if (!$('#player').hidden || REMOTE_CLIENT || window.matchMedia?.('(pointer: coarse)')?.matches) return;
+    const btn = e.target.closest?.('[data-play], #dPlay, .play-btn');
+    if (!btn || btn === lastBtn) return;
+    lastBtn = btn;
+    clearTimeout(prewarmT);
+    prewarmT = setTimeout(() => {
+      if (!btn.isConnected || !$('#player').hidden || REMOTE_CLIENT) return;
+      const payload = resolvePrewarmTarget(btn);
+      if (!payload || !payload.id) return;
+      const sig = `${payload.kind}:${payload.id}`;
+      const now = Date.now();
+      if (sig === lastSig && now - lastAt < 30000) return;
+      lastSig = sig; lastAt = now;
+      post('/api/prewarm-play', payload).catch(() => {});
+    }, 350);
+  }, { capture: true, passive: true });
+  document.addEventListener('pointerleave', (e) => {
+    const btn = e.target.closest?.('[data-play], #dPlay, .play-btn');
+    if (btn && btn === lastBtn) {
+      lastBtn = null;
+      clearTimeout(prewarmT);
+    }
+  }, { capture: true, passive: true });
 })();
 $('#searchInput').addEventListener('input', debounce((e) => {
   const q = e.target.value.trim();
@@ -3128,6 +3194,13 @@ async function openDetail(it) {
   </div>`, hasWarm ? {} : { sameModal: true });
 
   let variant = d.best ?? d.id;
+  const setMoviePrewarm = () => {
+    const dp = $('#dPlay');
+    if (!dp || isSeries) return;
+    const v = (d.variants || []).find((x) => x.id === variant) || {};
+    dp.dataset.prewarm = JSON.stringify({ kind: 'movie', id: variant, ext: v.ext || '' });
+  };
+  setMoviePrewarm();
   const loadLens = async (force = false) => {
     const box = $('#dLens', modal); if (!box) return;
     if (force) box.innerHTML = `<div class="ml-hd"><div class="ml-hd-l"><span class="ml-title">🧠 Mind Lens · Pre-Watch Briefing</span><span class="muted">Refreshing analysis…</span></div></div><div class="skel" style="height:52px;border-radius:10px"></div>`;
@@ -3144,7 +3217,7 @@ async function openDetail(it) {
     }
   };
   loadLens(false);
-  $$('[data-variant]', modal).forEach((b) => (b.onclick = () => { variant = +b.dataset.variant; $$('[data-variant]', modal).forEach((x) => x.classList.toggle('on', x === b)); }));
+  $$('[data-variant]', modal).forEach((b) => (b.onclick = () => { variant = +b.dataset.variant; $$('[data-variant]', modal).forEach((x) => x.classList.toggle('on', x === b)); setMoviePrewarm(); }));
   if ($('#dCamWatch')) $('#dCamWatch').onclick = async () => {
     await post('/api/wanted', { mt: isSeries ? 'tv' : 'movie', tmdb: d.tmdb, on: true, title: d.title, poster: d.poster || '', year: d.year || null }).catch(() => {});
     $('#dCamWatch').textContent = '✓ Watching for HD / 4K upgrade'; $('#dCamWatch').disabled = true;
@@ -3291,6 +3364,9 @@ async function openDetail(it) {
     };
     if ($('#seasonSel')) { $('#seasonSel').value = startSeason; $('#seasonSel').onchange = (e) => drawEps(e.target.value); }
     drawEps(startSeason);
+    if (nu && $('#dPlay')) {
+      $('#dPlay').dataset.prewarm = JSON.stringify({ kind: 'series', id: nu.id, ext: nu.ext || '', sid: d.id, season: nu.season, n: nu.rawN ?? nu.n });
+    }
     $('#dPlay').onclick = () => nu ? playEpisode(d, flat, nu, nu.progress < 0.94 ? nu.resume : 0) : toast('No episodes available');
     if ($('#dStartOver')) $('#dStartOver').onclick = () => nu ? playEpisode(d, flat, nu, 0) : toast('No episodes available');
   } else {
@@ -3452,6 +3528,20 @@ const Player = (() => {
   let dvrRec = null; let dvrTimer = null;
   let aiSubBusy = false; let aiSubPoll = null;
   let castVolTimer = null;
+  // ABR adaptive quality & rebuffer stall ladder
+  const ABR_LADDER = ['orig', '1080p', '720p', '480p'];
+  let abrAutoTier = null;
+  let abrStalls = [];
+  let abrWaitTimer = null;
+  let abrCountedThisStall = false;
+  // Screen Wake Lock & mobile touch brightness
+  let wakeLockSentinel = null;
+  let touchBright = 1;
+  // Unified Native Shell Engine (window.__PHOSPHOR_SHELL__)
+  let shellActive = false;
+  let shellState = { pos: 0, dur: 0, paused: true, eof: false, cacheDur: 0, tracks: [], hwdec: '', vCodec: '', hdr: '' };
+  let shellResizeObs = null;
+  let shellPrefsCache = null;
   // Fullscreen Theater Dock state (in-player Episodes, Chapters, Bookmarks, Stream, Cast X-Ray, More, Sleep Timer, A-B Loop)
   let dockTab = 'episodes'; let dockSeason = null; let dockEpQuery = ''; let dockEpFilter = 'all';
   let dockShowSubOnly = false; let dockHideSpoilers = localGet('dockHideSpoilers', '0') === '1';
@@ -3472,6 +3562,187 @@ const Player = (() => {
   const mpvCtl = (cmd, v) => post('/api/mpv/control', v === undefined ? { cmd } : { cmd, v }).catch(() => {});
   const focusPlayer = () => { if (!el.hidden) { try { el.focus({ preventScroll: true }); } catch {} } };
   const volIcon = (v, muted) => (muted || v <= 0.001 ? I.mute : v < 0.5 ? I.volLow : I.vol);
+
+  // ---- Screen Wake Lock & Touch Brightness
+  async function syncWakeLock(shouldHold) {
+    if (!('wakeLock' in navigator)) return;
+    if (shouldHold) {
+      if (wakeLockSentinel && !wakeLockSentinel.released) return;
+      try { wakeLockSentinel = await navigator.wakeLock.request('screen'); } catch {}
+    } else if (wakeLockSentinel) {
+      const s = wakeLockSentinel; wakeLockSentinel = null;
+      try { await s.release(); } catch {}
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && o && !pro && !casting) {
+      const playing = shellActive ? !shellState.paused : !!(video && !video.paused);
+      if (playing) syncWakeLock(true);
+    }
+  });
+  function setTouchBrightness(b) {
+    touchBright = Math.max(0.35, Math.min(1, Math.round(b * 100) / 100));
+    const flt = touchBright < 0.99 ? `brightness(${touchBright.toFixed(2)})` : '';
+    if (video) video.style.filter = flt;
+    const sh = $('#pVideoShell', el);
+    if (sh) sh.style.filter = shellActive ? flt : '';
+  }
+
+  // ---- ABR Quality Ladder
+  function effectiveQuality() {
+    const pref = getStreamQuality();
+    if (pref !== 'auto') return pref;
+    if (!abrAutoTier) {
+      if (REMOTE_CLIENT) {
+        const dl = navigator.connection?.downlink;
+        abrAutoTier = (Number.isFinite(dl) && dl >= 12) ? '1080p' : '720p';
+      } else {
+        abrAutoTier = 'orig';
+      }
+    }
+    return abrAutoTier;
+  }
+  function syncQualityUi() {
+    const pref = getStreamQuality();
+    const eff = effectiveQuality();
+    const lbl = pref === 'auto' ? `Auto (${eff})` : (ABR_TIERS.find(([k]) => k === pref)?.[1] || pref);
+    const qb = $('#pQualBtn', el);
+    if (qb) {
+      const sp = $('span', qb);
+      if (sp) sp.textContent = pref === 'auto' ? `Auto · ${eff}` : (pref === 'orig' ? 'Orig' : pref);
+      qb.classList.toggle('on', pref !== 'orig');
+      qb.title = `Stream quality: ${lbl}`;
+    }
+    $$('.p-menu [data-abr], .abr-menu [data-abr], #pDock [data-abr]', el).forEach((b) => {
+      b.classList.toggle('on', b.dataset.abr === pref);
+    });
+  }
+  function setStreamQuality(tier, { hud = true } = {}) {
+    if (!['auto', 'orig', '1080p', '720p', '480p'].includes(tier)) return;
+    localSet('streamQuality', tier);
+    abrStalls = [];
+    abrAutoTier = null;
+    const eff = effectiveQuality();
+    syncQualityUi();
+    if (hud) showOsd(tier === 'auto' ? `Quality: Auto (${eff})` : `Quality: ${ABR_TIERS.find(([k]) => k === tier)?.[1] || tier}`);
+    if (o && !o.live && !pro && !casting && !shellActive) {
+      const at = pos(); offset = at;
+      load({ target: at, resetMse: mseActive && started, why: `Quality: ${eff}…` });
+    }
+  }
+  function stepDownAbr() {
+    if (!o || o.live || pro || casting || shellActive || getStreamQuality() !== 'auto') return false;
+    const curTier = effectiveQuality();
+    const idx = ABR_LADDER.indexOf(curTier);
+    if (idx < 0 || idx >= ABR_LADDER.length - 1) return false;
+    abrAutoTier = ABR_LADDER[idx + 1];
+    abrStalls = [];
+    syncQualityUi();
+    const at = pos(); offset = at;
+    toast(`Auto quality → ${abrAutoTier} for smooth playback`);
+    load({ target: at, resetMse: mseActive && started, why: `Auto quality → ${abrAutoTier}…` });
+    return true;
+  }
+
+  // ---- Unified Native Desktop Shell Bridge
+  function sendShellRect() {
+    if (!shellActive || !SHELL?.send || !o || el.hidden) return;
+    const host = $('#pVideoShell', el) || $('#pStage', el);
+    if (!host) return;
+    const hiddenMini = el.classList.contains('mini-hidden');
+    const r = host.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const visible = !hiddenMini && r.width > 8 && r.height > 8 && r.bottom > 0 && r.top < window.innerHeight;
+    SHELL.send({
+      cmd: 'rect',
+      visible,
+      x: Math.round(r.left * dpr),
+      y: Math.round(r.top * dpr),
+      w: Math.round(r.width * dpr),
+      h: Math.round(r.height * dpr),
+    });
+  }
+  function stopShellObs() {
+    if (shellResizeObs) { try { shellResizeObs.disconnect(); } catch {} shellResizeObs = null; }
+  }
+  function startShellObs() {
+    stopShellObs();
+    if (!shellActive || typeof ResizeObserver === 'undefined') return;
+    const host = $('#pVideoShell', el) || $('#pStage', el);
+    if (!host) return;
+    shellResizeObs = new ResizeObserver(() => sendShellRect());
+    shellResizeObs.observe(host);
+    const stg = $('#pStage', el);
+    if (stg && stg !== host) shellResizeObs.observe(stg);
+  }
+  function buildShellShaderList(prefs) {
+    const preset = prefs?.mpvShaders || 'auto';
+    const vh = probe?.pic?.h || 0;
+    const isNative4k = vh >= 1800 || (probe?.pic?.w || 0) >= 3600;
+    if (preset === 'off' || prefs?.mpvVsr || isNative4k) return [];
+    if (o?.isAnime) {
+      return preset === 'anime_hq'
+        ? ['Anime4K_Clamp_Highlights.glsl', 'Anime4K_Restore_CNN_VL.glsl', 'Anime4K_Upscale_CNN_x2_VL.glsl', 'Anime4K_AutoDownscalePre_x2.glsl', 'Anime4K_AutoDownscalePre_x4.glsl', 'Anime4K_Upscale_CNN_x2_M.glsl']
+        : ['Anime4K_Clamp_Highlights.glsl', 'Anime4K_Restore_CNN_M.glsl', 'Anime4K_Upscale_CNN_x2_M.glsl', 'Anime4K_AutoDownscalePre_x2.glsl', 'Anime4K_AutoDownscalePre_x4.glsl', 'Anime4K_Upscale_CNN_x2_S.glsl'];
+    }
+    if (preset === 'auto' && vh > 0 && vh < 1800) {
+      return ['FSRCNNX_x2_8-0-4-1.glsl', 'KrigBilateral.glsl'];
+    }
+    return [];
+  }
+  async function resolveShellUrl() {
+    const a = cur();
+    if (o.live) {
+      const st = await api('/api/streamstats').catch(() => null);
+      if (st?.livebuf?.url) return { url: st.livebuf.url, isDirectCopy: true };
+      const ss = await api(`/api/streamstart?kind=live&id=${encodeURIComponent(a.id)}`).catch(() => null);
+      if (ss?.livebufUrl || ss?.url) return { url: ss.livebufUrl || ss.url, isDirectCopy: true };
+      return { url: new URL(src(), location.origin).href, isDirectCopy: false };
+    }
+    if (probe?.spoolUrl) return { url: probe.spoolUrl, isDirectCopy: true };
+    const st = await api('/api/streamstats').catch(() => null);
+    if (st?.spool?.url) return { url: st.spool.url, isDirectCopy: true };
+    return { url: new URL(src({ t: offset }), location.origin).href, isDirectCopy: false };
+  }
+  async function loadShell(why) {
+    if (!o || !SHELL?.send || !shellActive) return;
+    const me = o; const lg = ++loadGen;
+    started = false; showMsg(null); spin(true, why || 'Loading…');
+    loadT = performance.now(); reportedStart = false; stallAt = 0; clearTimeout(stallTimer2);
+    if (!shellPrefsCache) shellPrefsCache = await api('/api/prefs').catch(() => ({}));
+    const resolved = await resolveShellUrl();
+    if (o !== me || loadGen !== lg || !shellActive) return;
+    const fullUrl = resolved.url.startsWith('http') ? resolved.url : new URL(resolved.url, location.origin).href;
+    const startSec = (o.live || !resolved.isDirectCopy) ? 0 : Math.max(0, offset || 0);
+    const savedVol = Math.max(0, Math.min(1, +localGet('vol', 1)));
+    const savedMuted = localGet('muted', '0') === '1';
+    const subUrl = subSel === -3 ? (o.extSubAss || o.extSub || '') : '';
+    const shaders = buildShellShaderList(shellPrefsCache);
+    shellState = { pos: startSec, dur: duration || 0, paused: false, eof: false, cacheDur: 0, tracks: [], hwdec: '', vCodec: '', hdr: '' };
+    document.body.classList.add('shell-video');
+    el.classList.add('shell-video');
+    startShellObs();
+    sendShellRect();
+    SHELL.send({
+      cmd: 'play',
+      url: fullUrl,
+      start: startSec,
+      volume: Math.round(savedVol * 100),
+      muted: savedMuted,
+      speed: playRate || 1,
+      shaders,
+      aid: (audio || 0) + 1,
+      sid: subSel >= 0 ? subSel + 1 : 0,
+      subUrl: subUrl ? (subUrl.startsWith('http') ? subUrl : new URL(subUrl, location.origin).href) : '',
+      subDelay: ((+localGet('subshift.' + sk(), 0) || 0) / 1000),
+      night: localGet('night', '0') === '1',
+      title: o.title || '',
+      hdr: !!(probe?.pic?.hdr),
+    });
+    requestAnimationFrame(() => sendShellRect());
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => { if (o === me && shellActive && !started) fail('timeout'); }, o.live ? 20000 : 30000);
+  }
   function showOsd(text, iconHtml = '') {
     const box = ui.osdCenter || (ui.osdCenter = $('.p-osd-center', el)); if (!box) return;
     box.innerHTML = (iconHtml ? `<span class="osd-ico">${iconHtml}</span>` : '') + (text ? `<span>${esc(text)}</span>` : '');
@@ -3481,9 +3752,9 @@ const Player = (() => {
     osdTimer = setTimeout(() => box.classList.remove('on'), text ? 1050 : 650);
   }
   function showVolOsd() {
-    const box = ui.osdVol || (ui.osdVol = $('.p-osd-vol', el)); if (!box || (!video && !casting)) return;
-    const rawV = casting ? (casting.vol ?? 1) : video.volume;
-    const isMuted = casting ? !!casting.muted : video.muted;
+    const box = ui.osdVol || (ui.osdVol = $('.p-osd-vol', el)); if (!box || (!video && !casting && !shellActive)) return;
+    const rawV = casting ? (casting.vol ?? 1) : (video ? video.volume : Math.max(0, Math.min(1, +localGet('vol', 1))));
+    const isMuted = casting ? !!casting.muted : (video ? video.muted : localGet('muted', '0') === '1');
     const muted = isMuted || rawV <= 0.001;
     const pct = muted ? 0 : Math.round(rawV * 100);
     box.innerHTML = `<span class="osd-ico">${volIcon(rawV, isMuted)}</span><div class="osd-vbar"><i style="width:${pct}%"></i></div><span class="osd-vpct">${muted ? 'Muted' : `${pct}%`}</span>`;
@@ -3506,9 +3777,9 @@ const Player = (() => {
     box._t = setTimeout(() => box.classList.remove('on'), 850);
   }
   function syncVolUi() {
-    if (!video && !casting) return;
-    const rawV = casting ? (casting.vol ?? 1) : video.volume;
-    const isMuted = casting ? !!casting.muted : video.muted;
+    if (!video && !casting && !shellActive) return;
+    const rawV = casting ? (casting.vol ?? 1) : (video ? video.volume : Math.max(0, Math.min(1, +localGet('vol', 1))));
+    const isMuted = casting ? !!casting.muted : (video ? video.muted : localGet('muted', '0') === '1');
     const eff = isMuted ? 0 : rawV;
     const muteKey = (isMuted || rawV <= 0.001) ? 0 : rawV < 0.5 ? 1 : 2;
     const mb = ui.pMute || $('#pMute', el);
@@ -3550,11 +3821,12 @@ const Player = (() => {
     localSet('vol', String(clamped));
     localSet('muted', video.muted ? '1' : '0');
     if (clamped > 0) localSet('volLast', String(clamped));
+    if (shellActive && SHELL?.send) SHELL.send({ cmd: 'volume', volume: Math.round(clamped * 100), muted: video.muted });
     syncVolUi();
     if (hud) showVolOsd();
   }
   function stepVolume(delta) {
-    if (!video && !casting) return;
+    if (!video && !casting && !shellActive) return;
     const curV = casting ? (casting.muted ? 0 : (casting.vol ?? 1)) : (video.muted ? 0 : video.volume);
     const next = Math.max(0, Math.min(1, Math.round((curV + delta) * 20) / 20));
     if (next > 0 && !casting && video) video.muted = false;
@@ -3587,13 +3859,15 @@ const Player = (() => {
       video.muted = true;
     }
     localSet('muted', video.muted ? '1' : '0');
+    if (shellActive && SHELL?.send) SHELL.send({ cmd: 'volume', volume: Math.round(video.volume * 100), muted: video.muted });
     syncVolUi();
     if (hud) showVolOsd();
   }
   function setSpeed(r, hud = true) {
-    if (!o || o.live || pro || casting || !video) return;
+    if (!o || o.live || pro || casting || (!video && !shellActive)) return;
     playRate = SPEEDS.reduce((b, x) => (Math.abs(x - r) < Math.abs(b - r) ? x : b), 1);
-    try { video.playbackRate = playRate; } catch {}
+    if (shellActive && SHELL?.send) SHELL.send({ cmd: 'speed', speed: playRate });
+    else { try { video.playbackRate = playRate; } catch {} }
     const btn = $('#pTune', el);
     if (btn) {
       btn.classList.toggle('on', playRate !== 1 || zoomMode !== 'fit');
@@ -3612,6 +3886,7 @@ const Player = (() => {
     zoomMode = mode;
     el.classList.toggle('zoom-fill', mode === 'fill');
     el.classList.toggle('zoom-110', mode === 'zoom');
+    if (shellActive && SHELL?.send) SHELL.send({ cmd: 'zoom', mode });
     const btn = $('#pTune', el);
     if (btn) btn.classList.toggle('on', (!o?.live && playRate !== 1) || zoomMode !== 'fit');
     $$('.p-menu [data-zm]', el).forEach((b) => b.classList.toggle('on', b.dataset.zm === mode));
@@ -3677,15 +3952,62 @@ const Player = (() => {
     } catch (e) { showOsd(e?.message || 'Picture-in-Picture failed'); }
   }
   function hasOpenPopover() {
-    return !!$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el) || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden);
+    return !!$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el) || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden);
   }
   function closePopovers() {
     let closed = false;
-    $$('.p-menu, .cast-menu, .extsub-menu, .dvr-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el).forEach((n) => { n.remove(); closed = true; });
+    $$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el).forEach((n) => { n.remove(); closed = true; });
     const dr = $('#pDrawer', el);
     if (dr && !dr.hidden) { toggleMiniGuide(false); closed = true; }
     if (closed) { focusPlayer(); wakeControls(); }
     return closed;
+  }
+  function toggleQualityMenu(force) {
+    const old = $('.abr-menu', el);
+    if (old && force !== true) { old.remove(); focusPlayer(); wakeControls(); return; }
+    if (old) return;
+    closePopovers();
+    const pref = getStreamQuality();
+    const eff = effectiveQuality();
+    const versions = [];
+    const seen = new Set();
+    for (let i = 0; i < attempts.length; i++) {
+      const a = attempts[i];
+      if (a.tx || a.alt || seen.has(a.id)) continue;
+      seen.add(a.id);
+      versions.push({ idx: i, a });
+    }
+    const curId = cur().id;
+    const m = document.createElement('div');
+    m.className = 'cast-menu abr-menu';
+    m.innerHTML = `${!o?.live && !shellActive ? `<div class="pm-sec"><div class="pm-lbl">Stream quality (ABR) <span>${esc(pref === 'auto' ? `Now: ${eff}` : eff)}</span></div><div class="pm-pills">${ABR_TIERS.map(([k, l]) => `<button type="button" data-abr="${k}" class="${k === pref ? 'on' : ''}">${esc(l)}</button>`).join('')}</div></div>` : ''}
+      ${versions.length > 1 ? `<div class="pm-sec"><div class="pm-lbl">${o?.live ? 'Backup feeds' : 'Video Version'} ${is4kLocked() ? '<span>🔒 4K</span>' : ''}</div><div class="abr-ver-list">${versions.map(({ idx, a }) => {
+        const active = a.id === curId;
+        const is4k = is4kVariant(a);
+        const badge = a.dv ? 'DV' : (is4k ? '4K' : 'HD');
+        return `<button type="button" class="abr-ver-btn ${active ? 'on' : ''}" data-abr-ver="${idx}"><span>${esc(a.label || (o?.live ? 'Main feed' : 'Original'))}${a.cat ? ` · ${esc(a.cat.slice(0, 20))}` : ''}</span><span class="pill ${is4k ? 'uhd' : ''}">${badge}</span></button>`;
+      }).join('')}</div></div>` : ''}`;
+    stageHost().appendChild(m);
+    $$('[data-abr]', m).forEach((b) => (b.onclick = () => {
+      setStreamQuality(b.dataset.abr, { hud: true });
+      const sp = $('.pm-lbl span', m);
+      if (sp) sp.textContent = getStreamQuality() === 'auto' ? `Now: ${effectiveQuality()}` : effectiveQuality();
+      focusPlayer();
+    }));
+    $$('[data-abr-ver]', m).forEach((b) => (b.onclick = () => {
+      const idx = +b.dataset.abrVer;
+      const a = attempts[idx];
+      if (!a) return;
+      o.manualOverride = !is4kVariant(a);
+      useAttempt(idx);
+      m.remove();
+      focusPlayer();
+    }));
+    wakeControls();
+    setTimeout(() => document.addEventListener('click', function off(e) {
+      if (!m.isConnected) return document.removeEventListener('click', off);
+      if (!m.contains(e.target) && !e.target.closest('#pQualBtn')) { m.remove(); document.removeEventListener('click', off); wakeControls(); }
+    }), 0);
   }
   function toggleSettingsMenu(force) {
     const old = $('.p-menu', el);
@@ -3696,10 +4018,14 @@ const Player = (() => {
     const asIntro = localGet('autoskip', '1') === '1';
     const asRecap = localGet('autoSkipRecap', '1') === '1';
     const asEnd = localGet('autoSkipCredits', '1') === '1';
+    const abrPref = getStreamQuality();
+    const assOn = AssSub.isEnabled();
     const m = document.createElement('div'); m.className = 'cast-menu p-menu';
     m.innerHTML = `${!o?.live ? `<div class="pm-sec"><div class="pm-lbl">Playback speed <span>&lt; / &gt;</span></div><div class="pm-pills">${SPEEDS.map((s) => `<button type="button" data-spd="${s}" class="${s === playRate ? 'on' : ''}">${s}×</button>`).join('')}</div></div>` : ''}
+      ${!o?.live && !shellActive ? `<div class="pm-sec"><div class="pm-lbl">Stream quality (ABR) <span>${esc(abrPref === 'auto' ? `Now: ${effectiveQuality()}` : abrPref)}</span></div><div class="pm-pills">${ABR_TIERS.map(([k, l]) => `<button type="button" data-abr="${k}" class="${k === abrPref ? 'on' : ''}">${esc(l)}</button>`).join('')}</div></div>` : ''}
       <div class="pm-sec"><div class="pm-lbl">Picture fit <span>Z</span></div><div class="pm-pills">${ZOOMS.map(([k, l]) => `<button type="button" data-zm="${k}" class="${k === zoomMode ? 'on' : ''}">${l}</button>`).join('')}</div></div>
       ${!o?.live ? `<div class="pm-sec"><div class="pm-lbl">Subtitle size</div><div class="pm-pills">${SUB_SIZES.map(([k, l]) => `<button type="button" data-ssz="${k}" class="${k === subSize ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+      <div class="pm-sec"><div class="pm-lbl">Styled ASS (libass)</div><div class="pm-pills"><button type="button" id="pmAssTog" class="${assOn ? 'on' : ''}">${assOn ? 'Styled ASS: On' : 'Styled ASS: Off'}</button></div></div>
       <div class="pm-sec"><div class="pm-lbl">OLED subtitle luminance</div><div class="pm-pills">${SUB_LUMS.map(([k, l, short]) => `<button type="button" data-slum="${k}" class="${k === subLum ? 'on' : ''}" title="${esc(l)}">${esc(short)}</button>`).join('')}</div></div>
       <div class="pm-sec"><div class="pm-lbl">Subtitle backdrop</div><div class="pm-pills">${SUB_BGS.map(([k, l, short]) => `<button type="button" data-sbg="${k}" class="${k === subBg ? 'on' : ''}" title="${esc(l)}">${esc(short)}</button>`).join('')}</div></div>
       <div class="pm-sec"><div class="pm-lbl">Subtitle bottom offset <span id="pmSubOffVal">${subOffset}px</span></div><input type="range" class="sub-off-range" id="pmSubOff" min="0" max="96" step="8" value="${subOffset}" aria-label="Subtitle bottom offset"></div>` : ''}
@@ -3715,8 +4041,23 @@ const Player = (() => {
       <button type="button" class="pm-link" id="pmHelp"><span>Keyboard shortcuts</span><kbd>?</kbd></button>`;
     stageHost().appendChild(m);
     $$('[data-spd]', m).forEach((b) => (b.onclick = () => { setSpeed(+b.dataset.spd, true); focusPlayer(); }));
+    $$('[data-abr]', m).forEach((b) => (b.onclick = () => {
+      setStreamQuality(b.dataset.abr, { hud: true });
+      const sp = b.closest('.pm-sec')?.querySelector('.pm-lbl span');
+      if (sp) sp.textContent = getStreamQuality() === 'auto' ? `Now: ${effectiveQuality()}` : effectiveQuality();
+      focusPlayer();
+    }));
     $$('[data-zm]', m).forEach((b) => (b.onclick = () => { setZoom(b.dataset.zm, true); focusPlayer(); }));
     $$('[data-ssz]', m).forEach((b) => (b.onclick = () => { setSubSize(b.dataset.ssz, true); focusPlayer(); }));
+    $('#pmAssTog', m)?.addEventListener('click', (ev) => {
+      const next = !AssSub.isEnabled();
+      AssSub.setEnabled(next);
+      ev.currentTarget.classList.toggle('on', next);
+      ev.currentTarget.textContent = next ? 'Styled ASS: On' : 'Styled ASS: Off';
+      showOsd(next ? 'Styled ASS (libass): On' : 'Styled ASS (libass): Off');
+      if (subSel >= 0 || subSel === -3) setSubs(subSel, { temp: true });
+      focusPlayer();
+    });
     $$('[data-slum]', m).forEach((b) => (b.onclick = () => { setSubLum(b.dataset.slum, true); focusPlayer(); }));
     $$('[data-sbg]', m).forEach((b) => (b.onclick = () => { setSubBg(b.dataset.sbg, true); focusPlayer(); }));
     const pmOff = $('#pmSubOff', m);
@@ -3919,6 +4260,7 @@ const Player = (() => {
 
   const pos = () => {
     if (casting || pro) return offset;
+    if (shellActive) return Number.isFinite(shellState.pos) ? shellState.pos : offset;
     if (mseActive) return (video && Number.isFinite(video.currentTime) && (started || video.readyState >= 1)) ? video.currentTime : mseTarget;
     return offset + (video?.currentTime || 0);
   };
@@ -3937,6 +4279,10 @@ const Player = (() => {
     if (localGet('night', '0') === '1') q.set('nd', '1');
     if (a.tx) q.set('tx', '1'); if (a.alt) q.set('alt', '1');
     if (extra.mse) q.set('mse', '1');
+    if (!o.live) {
+      const effQ = effectiveQuality();
+      if (effQ && effQ !== 'orig') q.set('q', effQ);
+    }
     if (SURROUND_OUT) q.set('sc', '1');
     q.set('pg', PAGE_ID);
     const ad = +localGet('ad.' + (o.progressKey || o.id), 0) || 0; if (ad && !o.live) q.set('ad', ad);
@@ -4371,6 +4717,7 @@ const Player = (() => {
                 offset = 0; base = 0; baseKnown = true;
                 if (!sync.deltas) sync.baseSec = s0;
                 rebuildCues();
+                AssSub.syncDelay();
               }
             } else if (typ === 'moof') {
               pendingMoof = buf.slice(off, off + sz);
@@ -4502,7 +4849,9 @@ const Player = (() => {
 
   function loadDirect(why) {
     if (!o || pro || casting) return;
+    if (shellActive) return loadShell(why);
     Mse.destroy();
+    clearTimeout(abrWaitTimer); abrWaitTimer = null; abrCountedThisStall = false;
     started = false; showMsg(null); spin(true, why || 'Loading…'); loadT = performance.now(); reportedStart = false; stallAt = 0; clearTimeout(stallTimer2); loadGen++;
     resetSubs(); base = 0; baseKnown = false; if (!o.live) restoreSync();
     video.src = src();
@@ -4519,6 +4868,8 @@ const Player = (() => {
   }
   function load(opts = {}) {
     if (!o || pro || casting) return;
+    if (shellActive) return loadShell(opts.why);
+    clearTimeout(abrWaitTimer); abrWaitTimer = null; abrCountedThisStall = false;
     if (!o.live && !o.catchup && !casting && !pro && mseEnabled()) {
       const target = opts.target ?? offset;
       const keepPaused = !!opts.keepPaused;
@@ -4631,7 +4982,7 @@ const Player = (() => {
     flushWatched();
     let at = pos();
     if (!o.live) offset = at;
-    stalls = []; retries = 0;
+    stalls = []; retries = 0; abrStalls = [];
     const prevA = probe?.audio?.[audio]?.lang; const prevS = subSel >= 0 ? probe?.subs?.find((x) => x.i === subSel)?.lang : null;
     const was = cur().id; ai = i; const a = cur(); const me = o;
     if (a.id !== was && !o.live && !o.catchup) {
@@ -4645,7 +4996,7 @@ const Player = (() => {
         const ql = qLabel(probe?.pic, probe?.audio);
         const oldQ = $('.qbadge', el); if (oldQ) oldQ.remove();
         if (ql) $('#pSub')?.insertAdjacentHTML('beforeend', ` <span class="qbadge">${esc(ql)}</span>`);
-        if (proRule(probe?.pic) && (await proInfo()).available) { renderSources(); if (await toPro()) return; }
+        if (!shellActive && proRule(probe?.pic) && (await proInfo()).available) { renderSources(); if (await toPro()) return; }
         matchDisplay(p.pic?.fps, !!p.pic?.hdr);
       }
       if (!o.live) { at = pos(); offset = at; }
@@ -4739,8 +5090,178 @@ const Player = (() => {
   let base = 0; let baseKnown = false;
   let rawCues = []; let sync = { ratio: 1, deltas: null, tail: 0, analyzed: 0, baseSec: 0, deltaStart: 0 }; let userShift = 0; let syncTimer; let syncChecks = 0; let syncedOnce = false;
   const sk = () => o?.progressKey || o?.id;
+
+  // ---- Native .ass / .ssa subtitle renderer (JASSUB / libass WASM)
+  let JassubCtor = null;
+  const AssSub = (() => {
+    let inst = null;
+    let active = false;
+    let curSubUrl = '';
+    let lastLen = 0;
+    let attachGen = 0;
+    let zeroBased = false;
+    let fontsSessionKey = '';
+    let fontsPromise = null;
+    const isEnabled = () => localGet('assSub', '1') === '1';
+    const setEnabled = (on) => localSet('assSub', on ? '1' : '0');
+    const parseAssSec = (ts) => {
+      const m = String(ts || '').trim().match(/^(\d+):(\d{1,2}):(\d{1,2}(?:[.,]\d+)?)$/);
+      if (!m) return NaN;
+      return (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3].replace(',', '.'));
+    };
+    const detectZeroBased = (text, streamStart) => {
+      if (!(streamStart > 60)) return false;
+      const lines = text.split(/\r?\n/);
+      const starts = [];
+      for (let idx = 0; idx < lines.length && starts.length < 6; idx++) {
+        const l = lines[idx];
+        if (!l.startsWith('Dialogue:')) continue;
+        const parts = l.split(',');
+        if (parts.length < 3) continue;
+        const s = parseAssSec(parts[1]);
+        if (Number.isFinite(s)) starts.push(s);
+      }
+      if (!starts.length) return false;
+      return Math.max(...starts) < Math.min(45, streamStart - 15);
+    };
+    const computeOffset = (delayOverride) => {
+      const delaySec = delayOverride !== undefined ? delayOverride : ((sync.tail || 0) + (userShift || 0)) / 1000;
+      const tvst = zeroBased ? (mseActive ? -mseSessionStart : 0) : (mseActive ? 0 : base);
+      return (tvst || 0) - (delaySec || 0);
+    };
+    async function getSessionFonts() {
+      const key = `${o?.kind || ''}:${cur()?.id || ''}:${loadGen}`;
+      if (fontsPromise && fontsSessionKey === key) return fontsPromise;
+      fontsSessionKey = key;
+      fontsPromise = api('/api/subfonts')
+        .then((r) => (Array.isArray(r?.fonts) ? r.fonts : []))
+        .catch(() => []);
+      return fontsPromise;
+    }
+    function clearSessionFonts() {
+      fontsSessionKey = '';
+      fontsPromise = null;
+    }
+    function destroy() {
+      attachGen++;
+      active = false;
+      curSubUrl = '';
+      lastLen = 0;
+      zeroBased = false;
+      const old = inst;
+      inst = null;
+      if (old) {
+        try { old.destroy(); } catch {}
+      }
+    }
+    function syncDelay(delayOverride) {
+      if (!active || !inst) return;
+      inst.timeOffset = computeOffset(delayOverride);
+      try { if (video?.paused) inst._demandRender?.(true); } catch {}
+    }
+    async function attach(videoEl, { subUrl, codec, delaySec, tvst, fonts } = {}) {
+      if (!videoEl || !subUrl || shellActive || pro || casting || !isEnabled()) return false;
+      const myGen = ++attachGen;
+      const old = inst;
+      inst = null;
+      active = false;
+      if (old) { try { old.destroy(); } catch {} }
+      const me = o; const lg = loadGen;
+      try {
+        const res = await fetch(subUrl);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        if (myGen !== attachGen || o !== me || lg !== loadGen) return false;
+        if (!text || !/\[Events\]/i.test(text)) throw new Error('Invalid ASS payload');
+        if (!JassubCtor) {
+          const mod = await import('/vendor/jassub/jassub.js');
+          JassubCtor = mod.default || mod.JASSUB || mod;
+        }
+        if (myGen !== attachGen || o !== me || lg !== loadGen) return false;
+        const fontList = Array.isArray(fonts) ? fonts : await getSessionFonts();
+        if (myGen !== attachGen || o !== me || lg !== loadGen) return false;
+        const streamStart = mseActive ? mseSessionStart : (tvst ?? base);
+        zeroBased = subSel >= 0 ? detectZeroBased(text, streamStart) : false;
+        const off = (tvst !== undefined && !zeroBased ? tvst : (zeroBased ? (mseActive ? -mseSessionStart : 0) : (mseActive ? 0 : base))) - (delaySec || 0);
+        const created = new JassubCtor({
+          video: videoEl,
+          subContent: text,
+          fonts: fontList,
+          availableFonts: { 'liberation sans': '/vendor/jassub/default.woff2' },
+          defaultFont: 'liberation sans',
+          workerUrl: '/vendor/jassub/worker.js',
+          wasmUrl: '/vendor/jassub/wasm/jassub-worker.wasm',
+          modernWasmUrl: '/vendor/jassub/wasm/jassub-worker-modern.wasm',
+          wasmWorkerUrl: '/vendor/jassub/wasm/jassub-worker.js',
+          modernWasmWorkerUrl: '/vendor/jassub/wasm/jassub-worker-modern.js',
+          queryFonts: 'local',
+          timeOffset: off,
+        });
+        await created.ready;
+        if (myGen !== attachGen || o !== me || lg !== loadGen) {
+          try { created.destroy(); } catch {}
+          return false;
+        }
+        inst = created;
+        active = true;
+        curSubUrl = subUrl;
+        lastLen = text.length;
+        if (subTrack) subTrack.mode = 'disabled';
+        try { created.resize?.(!!videoEl.paused); } catch {}
+        return true;
+      } catch (err) {
+        if (myGen === attachGen) {
+          destroy();
+          if (subTrack && (subSel >= 0 || subSel === -3)) subTrack.mode = 'showing';
+        }
+        return false;
+      }
+    }
+    async function refresh(subUrl, g) {
+      if (!active || !inst || !subUrl || g !== loadGen || !started) return;
+      try {
+        const res = await fetch(subUrl);
+        if (!res.ok) return;
+        const text = await res.text();
+        if (g !== loadGen || !active || !inst) return;
+        if (text && text.length > lastLen && /\[Events\]/i.test(text)) {
+          lastLen = text.length;
+          await inst.renderer?.setTrack?.(text);
+          if (video?.paused) inst._demandRender?.(true);
+        }
+      } catch {}
+    }
+    return {
+      isEnabled,
+      setEnabled,
+      attach,
+      refresh,
+      syncDelay,
+      clearSessionFonts,
+      destroy,
+      isActive: () => active,
+      url: () => curSubUrl,
+    };
+  })();
+
+  function activeAssSource() {
+    if (!o || o.live || shellActive || pro || casting || !AssSub.isEnabled()) return null;
+    if (subSel >= 0) {
+      const subObj = probe?.subs?.find((s) => s.i === subSel);
+      const codec = (subObj?.codec || '').toLowerCase();
+      if (codec === 'ass' || codec === 'ssa') return { url: `/api/subs/${subSel}/ass`, codec };
+      return null;
+    }
+    if (subSel === -3) {
+      const assUrl = o.extSubAss || (/\.ass($|\?)|\.ssa($|\?)/i.test(o.extSub || '') ? o.extSub : null);
+      if (assUrl) return { url: assUrl, codec: 'ass' };
+    }
+    return null;
+  }
+
   function resetSubs() {
     subSeen = 0; rawCues = [];
+    AssSub.destroy();
     if (subTrack) for (const c of [...(subTrack.cues || [])]) subTrack.removeCue(c);
   }
   function parseVtt(text) {
@@ -4785,8 +5306,24 @@ const Player = (() => {
   function rebuildCues() { if (!subTrack) return; for (const c of [...(subTrack.cues || [])]) subTrack.removeCue(c); for (let i = 0; i < rawCues.length; i++) addCue(i); }
   let replaySubTimer = null; let replayPrevSub = null;
   async function pollSubs() {
-    if (!o || (subSel < 0 && subSel !== -3) || !subTrack || !started) return;
+    if (!o || (subSel < 0 && subSel !== -3) || shellActive || !started) return;
     const g = loadGen;
+    const assSrc = activeAssSource();
+    if (assSrc) {
+      if (AssSub.isActive() && AssSub.url() === assSrc.url) {
+        if (subSel >= 0) await AssSub.refresh(assSrc.url, g);
+        return;
+      }
+      const ok = await AssSub.attach(video, {
+        subUrl: assSrc.url,
+        codec: assSrc.codec,
+        delaySec: ((sync.tail || 0) + (userShift || 0)) / 1000,
+        tvst: mseActive ? 0 : base,
+      });
+      if (ok || g !== loadGen || !started) return;
+    }
+    if (!subTrack) return;
+    if (!AssSub.isActive() && (subSel >= 0 || subSel === -3)) subTrack.mode = 'showing';
     const url = subSel === -3 ? o.extSub : `/api/subs/${subSel}`;
     if (!url) return;
     const text = await fetch(url).then((r) => r.text()).catch(() => '');
@@ -4803,7 +5340,7 @@ const Player = (() => {
     const baseSec = resolveSyncBaseSec(r);
     if (!r.improves) {
       if (sync.ratio !== 1 || sync.deltas || Math.abs(sync.tail) > 150) {
-        sync = { ratio: 1, deltas: null, tail: 0, analyzed: r.analyzed, baseSec, deltaStart: 0 }; rebuildCues();
+        sync = { ratio: 1, deltas: null, tail: 0, analyzed: r.analyzed, baseSec, deltaStart: 0 }; rebuildCues(); AssSub.syncDelay();
         localSet('subauto2.' + sk(), JSON.stringify({ ratio: 1, tail: 0, baseSec }));
         toast('Subtitles re-synced');
       }
@@ -4813,7 +5350,7 @@ const Player = (() => {
     const prevTail = sync.tail;
     const deltaStart = baseSec > 0.5 && rawCues.length ? Math.max(0, rawCues.findIndex((c) => c[1] > baseSec)) : 0;
     sync = { ratio: r.ratio || 1, deltas: r.deltas, tail: r.tailOffset ?? r.offset, analyzed: r.analyzed, baseSec, deltaStart };
-    rebuildCues();
+    rebuildCues(); AssSub.syncDelay();
     localSet('subauto2.' + sk(), JSON.stringify({ ratio: sync.ratio, tail: sync.tail, baseSec: sync.baseSec }));
     const s = (sync.tail / 1000).toFixed(1);
     if (!syncedOnce) toast(`Subtitles auto-synced (${sync.tail > 0 ? '+' : ''}${s}s${sync.ratio !== 1 ? ', frame rate corrected' : ''})`);
@@ -4856,11 +5393,28 @@ const Player = (() => {
         localSet('subs', subVal);
       }
     }
+    if (shellActive && SHELL?.send) {
+      const subUrl = i === -3 ? (o.extSubAss || o.extSub || '') : '';
+      SHELL.send({
+        cmd: 'sub',
+        sid: i >= 0 ? i + 1 : 0,
+        subUrl: subUrl ? (subUrl.startsWith('http') ? subUrl : new URL(subUrl, location.origin).href) : '',
+        delay: ((+localGet('subshift.' + sk(), 0) || 0) / 1000),
+      });
+      return;
+    }
     if (!subTrack) { subTrack = video.addTextTrack('subtitles', 'Subtitles', 'en'); }
     resetSubs(); subTrack.mode = (i >= 0 || i === -3) ? 'showing' : 'hidden';
     clearInterval(subTimer);
     if (i >= 0) { pollSubs(); subTimer = setInterval(pollSubs, 4000); }
-    else if (i === -3) { pollSubs(); }
+    else if (i === -3) {
+      if (!o.extSubAss && o.extSub) {
+        api(`/api/extsubs/cached?key=${encodeURIComponent(o.progressKey || `${o.kind}_${o.id}`)}`).then((c) => {
+          if (c?.assUrl && o && subSel === -3) { o.extSubAss = c.assUrl; pollSubs(); }
+        }).catch(() => {});
+      }
+      pollSubs();
+    }
     syncChecks = 0; scheduleSync();
   }
   function setAiSubBadge(text) {
@@ -4892,10 +5446,11 @@ const Player = (() => {
     const key = o.key || o.progressKey || `${o.kind}:${o.id}`;
     aiSubBusy = true;
     setAiSubBadge('✨ Generating AI Subtitles (Local GPU)…');
-    const finish = (vttUrl, cues) => {
+    const finish = (vttUrl, cues, assUrl) => {
       clearAiSubJob();
       if (o !== me || !vttUrl) return;
       o.extSub = vttUrl;
+      o.extSubAss = assUrl || null;
       o.extSubIsAi = true;
       o.extSubLabel = 'English (AI · Local GPU)';
       applyTracks(null, 'ext');
@@ -4914,7 +5469,7 @@ const Player = (() => {
       });
       if (o !== me) return clearAiSubJob();
       if (r.vttUrl && (r.done || r.status === 'done' || r.ready || !r.running)) {
-        return finish(r.vttUrl, r.cues);
+        return finish(r.vttUrl, r.cues, r.assUrl);
       }
       const statusUrl = r.statusUrl || `/api/extsubs/whisper?key=${encodeURIComponent(r.jobId || key)}`;
       const startedAt = Date.now();
@@ -4931,7 +5486,7 @@ const Player = (() => {
           return toast(j.error || 'AI subtitle error');
         }
         if (j.vttUrl && (j.done || j.ready || j.status === 'done')) {
-          return finish(j.vttUrl, j.cues);
+          return finish(j.vttUrl, j.cues, j.assUrl);
         }
         const pct = Number.isFinite(j.progress) ? Math.round(j.progress) : Number.isFinite(j.pct) ? Math.round(j.pct) : null;
         const baseStage = j.stage || j.message || `AI Subtitles: ${pct ?? 0}%`;
@@ -4977,6 +5532,7 @@ const Player = (() => {
           if (o.kind === 'series' && o.season != null && o.epn != null) { fetchBody.s = +o.season; fetchBody.e = +o.epn; }
           const r = await post('/api/extsubs/fetch', fetchBody);
           o.extSub = r.vttUrl;
+          o.extSubAss = r.assUrl || null;
           o.extSubIsAi = false;
           o.extSubLabel = 'English (Downloaded)';
           m.remove();
@@ -5042,11 +5598,12 @@ const Player = (() => {
     baseKnown = true; const me = o; const g = loadGen;
     const r = await api('/api/streamstart').catch(() => null);
     if (!r?.ok || !Number.isFinite(r.start) || o !== me || g !== loadGen) return;
-    offset = r.start; base = r.start; if (!sync.deltas) sync.baseSec = r.start; rebuildCues(); tick();
+    offset = r.start; base = r.start; if (!sync.deltas) sync.baseSec = r.start; rebuildCues(); AssSub.syncDelay(); tick();
   }
   function nudgeSubs(ms) {
     if (!o || o.live || pro || casting) return;
-    userShift += ms; localSet('subshift.' + sk(), userShift); rebuildCues();
+    userShift += ms; localSet('subshift.' + sk(), userShift); rebuildCues(); AssSub.syncDelay();
+    if (shellActive && SHELL?.send) SHELL.send({ cmd: 'sub_delay', delay: userShift / 1000 });
     toast(`Subtitle delay ${userShift > 0 ? '+' : ''}${(userShift / 1000).toFixed(2)}s (G earlier · H later)`);
   }
   function nudgeAudio(ms) {
@@ -5118,21 +5675,22 @@ const Player = (() => {
       lastBytes = st?.bytes ?? null;
       const pic = probe?.pic || {}; const q = video?.getVideoPlaybackQuality?.() || {};
       const dpr = window.devicePixelRatio || 1; const sw = Math.round(screen.width * dpr), sh = Math.round(screen.height * dpr);
-      const vw = video?.videoWidth || 0, vh = video?.videoHeight || 0;
-      let ahead = 0; try { for (let i = 0; i < video.buffered.length; i++) if (video.buffered.start(i) <= video.currentTime + 0.5 && video.buffered.end(i) > video.currentTime) ahead = video.buffered.end(i) - video.currentTime; } catch {}
+      const vw = shellActive ? (pic.w || 0) : (video?.videoWidth || 0), vh = shellActive ? (pic.h || 0) : (video?.videoHeight || 0);
+      let ahead = shellActive ? (shellState.cacheDur || 0) : 0;
+      if (!shellActive) { try { for (let i = 0; i < video.buffered.length; i++) if (video.buffered.start(i) <= video.currentTime + 0.5 && video.buffered.end(i) > video.currentTime) ahead = video.buffered.end(i) - video.currentTime; } catch {} }
       const a = probe?.audio?.[audio]; const ch = a?.ch || 0;
       const rows = [
-        ['Picture', vw ? `${vw}×${vh}${pic.codec || probe?.video ? ` · ${(pic.codec || probe.video).toUpperCase()}` : ''}${pic.bits > 8 ? ` ${pic.bits}-bit` : ''}` : '…'],
-        ['Dynamic range', pic.hdr ? (pic.hdr === 'DV' ? `Dolby Vision${pic.dv ? ` profile ${pic.dv}` : ''}` : pic.hdr + (pic.dv ? ` (+DV ${pic.dv})` : '')) : o.live ? 'SDR (broadcast)' : 'SDR'],
+        ['Picture', vw ? `${vw}×${vh}${shellState.vCodec || pic.codec || probe?.video ? ` · ${(shellState.vCodec || pic.codec || probe.video).toUpperCase()}` : ''}${pic.bits > 8 ? ` ${pic.bits}-bit` : ''}` : '…'],
+        ['Dynamic range', (shellState.hdr || pic.hdr) ? ((shellState.hdr || pic.hdr) === 'DV' ? `Dolby Vision${pic.dv ? ` profile ${pic.dv}` : ''}` : (shellState.hdr || pic.hdr) + (pic.dv ? ` (+DV ${pic.dv})` : '')) : o.live ? 'SDR (broadcast)' : 'SDR'],
         ['Frame rate', `${pic.fps || o.fps || '…'} fps${pic.interlaced ? ' interlaced' : ''}`],
         ['Screen', `${sw}×${sh}${disp ? ` · ${disp.hz} Hz` : ''} · ${matchMedia('(dynamic-range: high)').matches ? 'HDR on' : 'SDR'}`],
-        ['Scaling', vw && vw < sw * 0.95 ? `${(sw / vw).toFixed(1)}× up to the screen (RTX Super Resolution sharpens this when it's on)` : 'native'],
+        ['Scaling', shellActive ? (shellState.hwdec ? `Native Shell (${shellState.hwdec})` : 'Native Shell (mpv)') : (vw && vw < sw * 0.95 ? `${(sw / vw).toFixed(1)}× up to the screen` : 'native')],
         ['Bitrate', `${rate ? (rate / 1000).toFixed(1) + ' Mb/s now' : '…'}${pic.kbps ? ` · ${(pic.kbps / 1000).toFixed(1)} Mb/s average` : ''}`],
-        ['Buffer', `${ahead.toFixed(1)} s instant in player (cap ${mseMaxAhead}s)`],
+        ['Buffer', shellActive ? `${ahead.toFixed(1)} s mpv cache` : `${ahead.toFixed(1)} s instant in player (cap ${mseMaxAhead}s)`],
         ['Read-ahead', st?.spool ? `${st.spool.eof ? '100% cached in PC RAM' : (st.spool.aheadSecs >= 0 ? st.spool.aheadSecs + ' s' : st.spool.aheadMB + ' MB') + ' ahead in PC RAM'} (${st.spool.memMB} MB${st.spool.totalMB ? ` / ${st.spool.totalMB} MB` : ''}) · ${st.spool.connected ? 'downloading (gigabit)' : 'provider idle'}${st.spool.reconnects ? ` · ${st.spool.reconnects} reconnects` : ''}` : st?.livebuf ? `${st.livebuf.bufferedSecs} s live ring (${st.livebuf.behindSecs > 3 ? `${fmtTime(st.livebuf.behindSecs)} behind live` : 'at live edge'}) · ${st.livebuf.memMB} MB${st.livebuf.reconnects ? ` · ${st.livebuf.reconnects} reconnects absorbed` : ''}` : o.live ? 'live (direct)' : 'direct'],
-        ['Dropped frames', q.totalVideoFrames ? `${q.droppedVideoFrames} of ${q.totalVideoFrames}` : '…'],
+        ['Dropped frames', shellActive ? 'Native mpv' : (q.totalVideoFrames ? `${q.droppedVideoFrames} of ${q.totalVideoFrames}` : '…')],
         ['Sound', a ? (ch >= 6 && SURROUND_OUT ? `5.1 surround (from ${(a.codec || '').toUpperCase()} ${ch >= 8 ? '7.1' : '5.1'})` : ch >= 6 ? `Stereo mix of ${(a.codec || '').toUpperCase()} ${ch >= 8 ? '7.1' : '5.1'} (your output is stereo)` : `Stereo (from ${(a.codec || '').toUpperCase()}${ch === 1 ? ' mono' : ''})`) : o.live ? 'Stereo' : '…'],
-        ['Delivery', `${cur().tx ? 'Converted (compatibility mode)' : 'Original stream, untouched'}${mseActive ? ' · MSE' : ''}${cur().label || o.label ? ` · ${esc(cur().label || o.label)}` : ''}`],
+        ['Delivery', `${shellActive ? 'Unified Native Shell' : (cur().tx ? 'Converted (compatibility mode)' : 'Original stream, untouched')}${mseActive ? ' · MSE' : ''}${!shellActive && !o.live ? ` · ABR: ${getStreamQuality() === 'auto' ? `Auto (${effectiveQuality()})` : effectiveQuality()}` : ''}${cur().label || o.label ? ` · ${esc(cur().label || o.label)}` : ''}`],
         ...(o.kind === 'series' ? [['Skip data', `${gpuSceneExact ? '<span class="pill gpu-scene">⚡ GPU Scene-Exact</span> ' : ''}${probe?.skipSource ? `${esc(probe.skipSource)}${SKIPS.some((x) => x.uncertain) ? ' (manual — cuts conflict)' : ''}${SKIPS.some((x) => x.kind === 'ending') ? ' · C-part preserved' : ''}` : (gpuSceneExact ? 'Active' : 'None')}`]] : []),
       ];
       box.innerHTML = `<b>Playback info</b><button class="stats-x" aria-label="Close">×</button>` + rows.map(([k, v]) => `<div><span>${k}</span><span>${v}</span></div>`).join('');
@@ -5195,6 +5753,15 @@ const Player = (() => {
     clearUndoSkip();
     $('#pSkip', el)?.remove();
     $('.next-up', el)?.remove();
+    AssSub.destroy();
+    if (shellActive) {
+      shellActive = false;
+      stopShellObs();
+      SHELL?.send?.({ cmd: 'stop' });
+      document.body.classList.remove('shell-video');
+      el.classList.remove('shell-video');
+    }
+    syncWakeLock(false);
     Mse.destroy();
     if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
     spin(false);
@@ -5316,6 +5883,7 @@ const Player = (() => {
         rememberSeriesAudio(audio);
         if (pro) { mpvCtl('audio', audio); return; }
         if (casting) return;
+        if (shellActive && SHELL?.send) { SHELL.send({ cmd: 'audio', aid: audio + 1 }); return; }
         const at = pos(); offset = at; load({ target: at, resetMse: mseActive && started, why: 'Switching audio…' });
       };
     } else if (as) as.hidden = true;
@@ -5530,6 +6098,7 @@ const Player = (() => {
     const hid = $('#pmHide', el);
     if (hid) hid.title = 'Close player';
     syncDockLiveBar();
+    if (shellActive) { requestAnimationFrame(() => sendShellRect()); setTimeout(() => sendShellRect(), 220); }
   }
   function expandFromMini() {
     if (!o || !miniFloat) return;
@@ -5544,6 +6113,7 @@ const Player = (() => {
     if (hid) hid.title = 'Hide corner preview';
     focusPlayer();
     wakeControls();
+    if (shellActive) { requestAnimationFrame(() => sendShellRect()); setTimeout(() => sendShellRect(), 220); }
   }
   function toggleMiniFloat() {
     if (miniFloat) expandFromMini();
@@ -5931,12 +6501,13 @@ const Player = (() => {
         wakeControls();
       }
     }
+    if (shellActive) sendShellRect();
   }
 
   function syncDockLiveBar() {
     if (!o) return;
     const dockOpen = canDock() && el.classList.contains('dock-open');
-    const paused = video ? video.paused : (casting ? casting.state !== 'PLAYING' : false);
+    const paused = shellActive ? !!shellState.paused : (video ? video.paused : (casting ? casting.state !== 'PLAYING' : false));
     if (paused !== ui.lastPausedCls) {
       ui.lastPausedCls = paused;
       el.classList.toggle('is-paused', paused);
@@ -6029,8 +6600,8 @@ const Player = (() => {
         <div class="pd-tel-stat"><span>Dropped Frames</span><b>${q.totalVideoFrames ? `${q.droppedVideoFrames} / ${q.totalVideoFrames}` : '0'}</b></div>
       </div>
       <div class="pd-meter">
-        <div class="pd-meter-hd"><span>Instant Browser MSE Buffer</span><b>${mseAhead.toFixed(1)}s ready (0ms clicks)</b></div>
-        <div class="pd-meter-bar"><i style="width:${msePct}%"></i></div>
+        <div class="pd-meter-hd"><span>${shellActive ? 'Unified Native Shell Buffer' : 'Instant Browser MSE Buffer'}</span><b>${shellActive ? `${(shellState.cacheDur || 0).toFixed(1)}s cached` : `${mseAhead.toFixed(1)}s ready (0ms clicks)`}</b></div>
+        <div class="pd-meter-bar"><i style="width:${shellActive ? Math.min(100, Math.round(((shellState.cacheDur || 0) / 60) * 100)) : msePct}%"></i></div>
       </div>
       <div class="pd-meter">
         <div class="pd-meter-hd"><span>PC RAM Gigabit Spool</span><b>${esc(spLabel)}${sp?.reconnects ? ` · ${sp.reconnects} rec` : ''}</b></div>
@@ -6627,6 +7198,7 @@ const Player = (() => {
             <button type="button" class="btn btn-accent btn-sm" id="pdAiSub">✨ Generate AI Subtitles (GPU)</button>
             <button type="button" class="btn btn-ghost btn-sm" id="pdExtSub">🔍 Search Online Subtitles</button>
             <button type="button" class="btn btn-ghost btn-sm" id="pdReplay8">⟲ Replay 8s w/ Subs</button>
+            <button type="button" class="chip sm ${AssSub.isEnabled() ? 'on' : ''}" id="pdAssTog">Styled ASS (libass)</button>
           </div>
           <div class="pd-sub-row">
             <div class="pd-nudge"><span>Size:</span>${SUB_SIZES.map(([k, l]) => `<button type="button" class="${subSize === k ? 'on' : ''}" data-pdssz="${k}">${l}</button>`).join('')}</div>
@@ -6679,6 +7251,7 @@ const Player = (() => {
             <h4>Source &amp; Video Quality (${versions.length})</h4>
             ${is4kLocked() ? '<span class="pd-lock-pill">🔒 4K Locked (No auto-1080p)</span>' : ''}
           </div>
+          ${!o.live && !shellActive ? `<div class="pd-abr-row"><span class="pd-abr-lbl">Stream Quality:</span>${ABR_TIERS.map(([k, l]) => `<button type="button" class="chip sm ${getStreamQuality() === k ? 'on' : ''}" data-abr="${k}">${esc(l)}</button>`).join('')}</div>` : ''}
           <div class="pd-ver-list">${versions.map(({ idx, a }) => {
             const active = a.id === curId;
             const is4k = is4kVariant(a);
@@ -6692,6 +7265,10 @@ const Player = (() => {
       </div>
     </div>`;
 
+    $$('[data-abr]', body).forEach((b) => (b.onclick = () => {
+      setStreamQuality(b.dataset.abr, { hud: true });
+      renderDockStream(body);
+    }));
     $$('[data-pdver]', body).forEach((b) => (b.onclick = () => {
       const idx = +b.dataset.pdver;
       const a = attempts[idx]; if (!a) return;
@@ -6725,6 +7302,13 @@ const Player = (() => {
     $('#pdAiSub', body).onclick = () => generateAiSubs();
     $('#pdExtSub', body).onclick = () => { closeDock(); setTimeout(() => openExtSubsPicker(), 220); };
     $('#pdReplay8', body).onclick = () => { replayWithSubs(); closeDock(); };
+    $('#pdAssTog', body)?.addEventListener('click', () => {
+      const next = !AssSub.isEnabled();
+      AssSub.setEnabled(next);
+      showOsd(next ? 'Styled ASS (libass): On' : 'Styled ASS (libass): Off');
+      if (subSel >= 0 || subSel === -3) setSubs(subSel, { temp: true });
+      renderDockStream(body);
+    });
     $$('[data-pdssz]', body).forEach((b) => (b.onclick = () => { setSubSize(b.dataset.pdssz, true); renderDockStream(body); }));
     $$('[data-pdslum]', body).forEach((b) => (b.onclick = () => { setSubLum(b.dataset.pdslum, true); renderDockStream(body); }));
     $$('[data-pdsbg]', body).forEach((b) => (b.onclick = () => { setSubBg(b.dataset.pdsbg, true); renderDockStream(body); }));
@@ -6741,7 +7325,7 @@ const Player = (() => {
       renderDockStream(body);
     };
     $$('[data-pdsd]', body).forEach((b) => (b.onclick = () => {
-      if (b.dataset.pdsd === 'reset') { userShift = 0; localSet('subshift.' + sk(), 0); rebuildCues(); toast('Subtitle delay reset to 0.0s'); }
+      if (b.dataset.pdsd === 'reset') { userShift = 0; localSet('subshift.' + sk(), 0); rebuildCues(); AssSub.syncDelay(); if (shellActive && SHELL?.send) SHELL.send({ cmd: 'sub_delay', delay: 0 }); toast('Subtitle delay reset to 0.0s'); }
       else nudgeSubs(+b.dataset.pdsd);
       renderDockStream(body);
     }));
@@ -7118,6 +7702,11 @@ const Player = (() => {
     if (my !== openGen) return;
     o = opts; credits = null; creditsEnd = null; creditsMixed = false; hasPostCredits = false; skipped = new Set(); userDismissed = new Set(); creditsDismissed = false; clearUndoSkip(); stalls = []; watchedSecs = 0; watchedAt = 0; offset = opts.resume > 5 ? opts.resume : 0; duration = opts.duration || 0; audio = 0; probe = null; historySent = false; nextShown = false; prespoolSent = false; nextSubPrewarmed = false; clearScenePolls();
     subSel = -1; subTrack = null; clearInterval(subTimer); clearAiSubJob(); clearDvrTimer(); dvrRec = null;
+    AssSub.destroy(); AssSub.clearSessionFonts();
+    abrAutoTier = null; abrStalls = []; clearTimeout(abrWaitTimer); abrWaitTimer = null; abrCountedThisStall = false;
+    touchBright = 1;
+    shellActive = !!(SHELL && SHELL.mpvAvailable && shellEngineEnabled() && !casting && !pro);
+    shellState = { pos: offset, dur: duration, paused: false, eof: false, cacheDur: 0, tracks: [], hwdec: '', vCodec: '', hdr: '' };
     mseFailed = false; mseActive = false; mseTarget = offset; mseSessionStart = offset; mseMaxAhead = 240;
     spoolAheadSecs = 0; spoolEof = false; clearInterval(vodPollTimer); clearTimeout(spinDelayTimer); spinDelayTimer = null;
     playRate = 1; zoomMode = 'fit'; draggingSeek = false; hoveringCtrl = false;
@@ -7183,6 +7772,7 @@ const Player = (() => {
             <select id="pSubs" hidden title="Subtitles (C)"></select>
             <select id="pAudio" hidden title="Audio track (A)"></select>
             <select id="pSrc" hidden title="${o.live ? 'Backup feeds' : 'Version'}"></select>
+            ${!o.live && !shellActive ? '<button class="pbtn pbtn-txt" id="pQualBtn" title="Stream quality &amp; version"><span>Orig</span></button>' : ''}
             ${o.live ? `<button class="pbtn pbtn-txt ${localGet('di.' + o.id, '0') === '1' ? 'on' : ''}" id="pDeint" title="Deinterlace 1080i broadcast to 50fps">50fps</button>` : ''}
             <button class="pbtn pbtn-txt ${localGet('night', '0') === '1' ? 'on' : ''}" id="pNight" title="Clear Voice / Night Mode (V)">Voice</button>
             <button class="pbtn ${o.live ? '' : 'pbtn-txt'}" id="pTune" title="${o.live ? 'Picture fit & shortcuts (Z)' : 'Playback speed, picture fit & subtitle size (< / > / Z)'}">${o.live ? I.tune : '<span class="tune-lbl">1×</span>'}</button>
@@ -7203,7 +7793,10 @@ const Player = (() => {
     el.classList.remove('dock-open', 'mini-hidden', 'mini-float', 'is-paused');
     el.classList.toggle('spoiler-free', !!o.spoilerFree);
     el.classList.remove('zoom-fill', 'zoom-110');
+    document.body.classList.toggle('shell-video', shellActive);
+    el.classList.toggle('shell-video', shellActive);
     applySubStyle();
+    syncQualityUi();
     syncStatusPills();
     document.body.style.overflow = 'hidden'; SKIPS = [];
     if (!PLAYER_STATE.open) {
@@ -7282,8 +7875,11 @@ const Player = (() => {
       const subMode = slang?.subMode || (slang?.sub === 'off' ? 'off' : slang?.sub === 'ext' ? 'ext' : slang?.subForced ? 'forced' : null);
       if (cachedSub?.cached && cachedSub.vttUrl && subMode !== 'off') {
         o.extSub = cachedSub.vttUrl;
+        o.extSubAss = cachedSub.assUrl || p0?.cachedSubAss || null;
         o.extSubIsAi = !!cachedSub.isAi;
         o.extSubLabel = cachedSub.isAi ? 'English (AI · Local GPU)' : 'English (Cached)';
+      } else if (p0?.cachedSubAss && subMode !== 'off') {
+        o.extSubAss = p0.cachedSubAss;
       }
       // English-audio safety gate: if a cross-market 4K copy ever lacks English audio, prefer native-EN 4K first
       if (!o.isAnime && cur().subMarket && probe?.audio?.length > 0 && probe?.hasEnAudio === false) {
@@ -7343,6 +7939,7 @@ const Player = (() => {
           if (!o || o !== opts || !r) return;
           if (r.ok && r.vttUrl) {
             o.extSub = r.vttUrl;
+            o.extSubAss = r.assUrl || null;
             o.extSubIsAi = !!r.isAi;
             o.extSubLabel = r.isAi ? 'English (AI · Local GPU)' : 'English (Auto)';
             applyTracks(null, 'ext');
@@ -7372,8 +7969,8 @@ const Player = (() => {
       if (/scene|rust-gpu/i.test(probe?.skipSource || '')) gpuSceneExact = true;
       renderSeekMarkers();
       const ql = qLabel(probe?.pic, probe?.audio); if (ql) $('#pSub').insertAdjacentHTML('beforeend', ` <span class="qbadge">${esc(ql)}</span>`);
-      if (proRule(probe?.pic) && (await proInfo()).available) { renderSources(); setMediaSession(); if (await toPro()) return; }
-      if (probe?.pic?.hdr === 'DV' && !(await proInfo()).available) toast('Dolby Vision: colours may look off in this player. The pro player shows it properly (Settings › Picture & display)');
+      if (!shellActive && proRule(probe?.pic) && (await proInfo()).available) { renderSources(); setMediaSession(); if (await toPro()) return; }
+      if (!shellActive && probe?.pic?.hdr === 'DV' && !(await proInfo()).available) toast('Dolby Vision: colours may look off in this player. The pro player shows it properly (Settings › Picture & display)');
       if (!o || o !== opts) return;
       matchDisplay(probe?.pic?.fps, !!probe?.pic?.hdr);
       if (!o || o !== opts) return;
@@ -7604,6 +8201,22 @@ const Player = (() => {
       }
       if (!creditsDismissed && credits && clamped < credits - 15) nextShown = false;
     }
+    if (shellActive && SHELL?.send) {
+      if (o.live) return;
+      const prev = pos();
+      const clamped = duration ? Math.max(0, Math.min(duration - 3, t)) : Math.max(0, t);
+      if (byUser) {
+        clearUndoSkip();
+        for (const c of SKIPS) {
+          if ((clamped >= c.s - 2 && clamped < c.e) || (clamped < prev - 1 && prev >= c.s && clamped < c.e)) userDismissed.add(c);
+        }
+        if (!creditsDismissed && credits && clamped < credits - 15) nextShown = false;
+      }
+      offset = clamped; shellState.pos = clamped;
+      SHELL.send({ cmd: 'seek', to: clamped });
+      tick();
+      return;
+    }
     if (casting) { offset = clamped; tick(); return castCtl('seek', { t: offset }); }
     // MSE instant in-buffer seek (0ms, zero ffmpeg restart, zero subtitle reset!)
     if (mseActive && Mse.isBuffered(clamped)) {
@@ -7640,6 +8253,17 @@ const Player = (() => {
     hudSeekAccum += d;
     clearTimeout(hudSeekTimer);
     hudSeekTimer = setTimeout(() => { hudSeekDir = 0; hudSeekAccum = 0; }, 750);
+
+    if (shellActive && SHELL?.send) {
+      if (o.live) return;
+      const curPos = pendingSeekTarget !== null ? pendingSeekTarget : pos();
+      const target = duration ? Math.max(0, Math.min(duration - 3, curPos + d)) : Math.max(0, curPos + d);
+      showSeekOsd(dir, hudSeekAccum, duration ? target : null);
+      if (duration) paintSeekPreview(target);
+      offset = target; shellState.pos = target;
+      SHELL.send({ cmd: 'seek', to: target });
+      return;
+    }
 
     if (pro) {
       if (o.live) return;
@@ -7852,7 +8476,7 @@ const Player = (() => {
       lab.textContent = labelFor(left);
       t = setInterval(() => {
         if (!o || !n.isConnected) return clearInterval(t);
-        if (video.paused) return;
+        if (shellActive ? shellState.paused : video.paused) return;
         left--;
         lab.textContent = labelFor(left);
         if (left <= 0) go(false);
@@ -7864,6 +8488,9 @@ const Player = (() => {
     const pc = $('.pc', el);
     video.addEventListener('playing', () => {
       started = true; spin(false); clearTimeout(stallTimer); clearTimeout(stallTimer2);
+      clearTimeout(abrWaitTimer); abrWaitTimer = null; abrCountedThisStall = false;
+      syncWakeLock(true);
+      try { if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing'; } catch {}
       if (!o.live && playRate !== 1 && video.playbackRate !== playRate) { try { video.playbackRate = playRate; } catch {} }
       if (!o.live && !o.catchup && !baseKnown && !mseActive) learnStart();
       if (!reportedStart) { reportedStart = true; report('start', { ms: Math.round(performance.now() - loadT) }); if ((o.live || o.catchup) && !o.fps) measureFps(); }
@@ -7873,8 +8500,8 @@ const Player = (() => {
       if (!o?.live && playRate !== 1) { try { video.playbackRate = playRate; } catch {} }
       updateBufferedBar();
     });
-    video.addEventListener('canplay', () => { if (video.readyState >= 3) spin(false); });
-    video.addEventListener('seeked', () => { if (video.readyState >= 3) spin(false); });
+    video.addEventListener('canplay', () => { clearTimeout(abrWaitTimer); abrWaitTimer = null; if (video.readyState >= 3) spin(false); });
+    video.addEventListener('seeked', () => { clearTimeout(abrWaitTimer); abrWaitTimer = null; if (video.readyState >= 3) spin(false); });
     video.addEventListener('progress', updateBufferedBar);
     video.addEventListener('waiting', () => {
       // If Chromium stalled sitting inside a tiny leading/internal MSE timestamp gap (<1.5s), snap straight into buffered media
@@ -7903,6 +8530,17 @@ const Player = (() => {
       if (started && !video.seeking && video.currentSrc && (mseActive || video.currentSrc === video.src) && o) {
         hitches++;
         const me = o; const at = performance.now(); const ct = video.currentTime; stallAt = at; clearTimeout(stallTimer2);
+        if (!o.live && !pro && !casting && !shellActive && getStreamQuality() === 'auto' && !abrCountedThisStall) {
+          clearTimeout(abrWaitTimer);
+          abrWaitTimer = setTimeout(() => {
+            if (o !== me || !started || video.paused || video.seeking || abrCountedThisStall) return;
+            abrCountedThisStall = true;
+            const nowWall = Date.now();
+            abrStalls = abrStalls.filter((x) => nowWall - x <= 20000);
+            abrStalls.push(nowWall);
+            if (abrStalls.length >= 2) stepDownAbr();
+          }, 2500);
+        }
         // frozen 12 s: first reconnect the same version; a second freeze within 3 min moves to another copy/feed
         stallTimer2 = setTimeout(() => {
           if (o !== me || stallAt !== at || !started || video.paused || video.currentTime - ct >= 2) return;
@@ -7937,31 +8575,94 @@ const Player = (() => {
       }
       if (o.next && localGet('autoplay', '1') === '1' && AUTOPLAY.chain < 10) { AUTOPLAY.chain++; o.next.go(); } else close();
     });
-    video.addEventListener('pause', () => { const pb = ui.pPlay || $('#pPlay', el); if (pb) pb.innerHTML = I.play; pausedSaver(); wake(); syncDockLiveBar(); });
-    video.addEventListener('play', () => { const pb = ui.pPlay || $('#pPlay', el); if (pb) pb.innerHTML = I.pause; clearTimeout(saverTimer); wake(); syncDockLiveBar(); });
+    video.addEventListener('pause', () => { clearTimeout(abrWaitTimer); abrWaitTimer = null; syncWakeLock(false); try { if (navigator.mediaSession) navigator.mediaSession.playbackState = 'paused'; } catch {} const pb = ui.pPlay || $('#pPlay', el); if (pb) pb.innerHTML = I.play; pausedSaver(); wake(); syncDockLiveBar(); });
+    video.addEventListener('play', () => { syncWakeLock(true); try { if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing'; } catch {} const pb = ui.pPlay || $('#pPlay', el); if (pb) pb.innerHTML = I.pause; clearTimeout(saverTimer); wake(); syncDockLiveBar(); });
     video.addEventListener('volumechange', () => { syncVolUi(); syncDockLiveBar(); });
     $('#pBack').onclick = () => close();
     $('#pPlay').onclick = () => togglePlay(false);
-    video.onclick = () => {
-      if (miniFloat) { expandFromMini(); return; }
-      if (isDockOpen()) { closeDock(); return; }
-      if (closePopovers()) return;
-      clearTimeout(clickTimer);
-      clickTimer = setTimeout(() => { clickTimer = null; togglePlay(true); }, 210);
-    };
-    video.ondblclick = (e) => {
-      e.preventDefault();
-      clearTimeout(clickTimer); clickTimer = null;
-      if (miniFloat) { expandFromMini(); return; }
-      if (isDockOpen()) return closeDock();
-      fullscreen();
-    };
+    const vShell = $('#pVideoShell', el);
+    if (vShell) {
+      vShell.onclick = (e) => {
+        if (e.target.closest('.p-mini-ctl, .pmini-prog')) return;
+        if (miniFloat) { expandFromMini(); return; }
+        if (isDockOpen()) { closeDock(); return; }
+        if (closePopovers()) return;
+        clearTimeout(clickTimer);
+        clickTimer = setTimeout(() => { clickTimer = null; togglePlay(true); }, 210);
+      };
+      vShell.ondblclick = (e) => {
+        if (e.target.closest('.p-mini-ctl, .pmini-prog')) return;
+        e.preventDefault();
+        clearTimeout(clickTimer); clickTimer = null;
+        if (miniFloat) { expandFromMini(); return; }
+        if (isDockOpen()) return closeDock();
+        fullscreen();
+      };
+    }
+    const pStg = $('#pStage', el);
+    if (pStg) {
+      let tGesture = null; let lastTapAt = 0; let lastTapX = 0;
+      pStg.addEventListener('touchstart', (e) => {
+        if (!o || el.hidden || miniFloat || isDockOpen() || e.touches.length !== 1) { tGesture = null; return; }
+        const tgt = e.target;
+        if (tgt.closest?.('.pc, .p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .p-help, .p-msg, .p-br-stack, .live-drawer, .p-mini-ctl')) { tGesture = null; return; }
+        const t = e.touches[0];
+        const r = pStg.getBoundingClientRect();
+        tGesture = {
+          x0: t.clientX, y0: t.clientY, rect: r, mode: null,
+          startVol: casting ? (casting.muted ? 0 : (casting.vol ?? 1)) : (video?.muted ? 0 : (video?.volume ?? 1)),
+          startBright: touchBright,
+        };
+      }, { passive: true });
+      pStg.addEventListener('touchmove', (e) => {
+        if (!tGesture || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        const dx = t.clientX - tGesture.x0;
+        const dy = t.clientY - tGesture.y0;
+        if (!tGesture.mode) {
+          if (Math.abs(dy) > 18 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+            tGesture.mode = (tGesture.x0 - tGesture.rect.left) >= tGesture.rect.width * 0.5 ? 'vol' : 'bright';
+          } else if (Math.abs(dx) > 22) {
+            tGesture = null;
+            return;
+          } else {
+            return;
+          }
+        }
+        e.preventDefault();
+        const span = Math.max(140, tGesture.rect.height * 0.55);
+        const delta = -dy / span;
+        if (tGesture.mode === 'vol') {
+          setVolume(tGesture.startVol + delta, { hud: true, unmute: true });
+        } else {
+          setTouchBrightness(tGesture.startBright + delta * 0.65);
+          showOsd(`Brightness ${Math.round(touchBright * 100)}%`);
+        }
+      }, { passive: false });
+      pStg.addEventListener('touchend', (e) => {
+        if (!tGesture) return;
+        const g = tGesture; tGesture = null;
+        if (g.mode) return;
+        const now = performance.now();
+        const relX = g.x0 - g.rect.left;
+        const fracX = g.rect.width ? relX / g.rect.width : 0.5;
+        if (now - lastTapAt < 300 && Math.abs(g.x0 - lastTapX) < 60 && !o?.live) {
+          lastTapAt = 0;
+          if (fracX <= 0.35) seekBy(-10);
+          else if (fracX >= 0.65) seekBy(10);
+        } else {
+          lastTapAt = now;
+          lastTapX = g.x0;
+        }
+      }, { passive: true });
+      pStg.addEventListener('touchcancel', () => { tGesture = null; }, { passive: true });
+    }
     if ($('#pDockBtn')) $('#pDockBtn').onclick = () => toggleDock();
     if ($('#pScrollCue')) $('#pScrollCue').onclick = () => openDock();
     if ($('#pmPlay')) $('#pmPlay').onclick = (e) => { e.stopPropagation(); togglePlay(false); syncDockLiveBar(); };
     if ($('#pmMute')) $('#pmMute').onclick = (e) => { e.stopPropagation(); toggleMute(true); syncDockLiveBar(); };
     if ($('#pmExpand')) $('#pmExpand').onclick = (e) => { e.stopPropagation(); if (miniFloat) expandFromMini(); else closeDock(); };
-    if ($('#pmHide')) $('#pmHide').onclick = (e) => { e.stopPropagation(); if (miniFloat) close(); else { el.classList.add('mini-hidden'); renderDockHeaderOnly(); } };
+    if ($('#pmHide')) $('#pmHide').onclick = (e) => { e.stopPropagation(); if (miniFloat) close(); else { el.classList.add('mini-hidden'); renderDockHeaderOnly(); if (shellActive) sendShellRect(); } };
     if ($('#pMini')) $('#pMini').onclick = (e) => { e.stopPropagation(); minimizeToCorner(); };
     if ($('#pLoopPill')) $('#pLoopPill').onclick = (e) => {
       e.stopPropagation();
@@ -7998,6 +8699,7 @@ const Player = (() => {
     if ($('#pRec')) $('#pRec').onclick = (e) => { e.stopPropagation(); toggleDvr(); };
     if ($('#pHelp')) $('#pHelp').onclick = (e) => { e.stopPropagation(); toggleShortcutsHelp(); };
     if ($('#pTune')) $('#pTune').onclick = (e) => { e.stopPropagation(); toggleSettingsMenu(); };
+    if ($('#pQualBtn')) $('#pQualBtn').onclick = (e) => { e.stopPropagation(); toggleQualityMenu(); };
     if ($('#pPip')) $('#pPip').onclick = () => togglePip();
     if ($('#pDeint')) $('#pDeint').onclick = () => {
       const next = localGet('di.' + o.id, '0') !== '1';
@@ -8012,6 +8714,7 @@ const Player = (() => {
       localSet('night', next ? '1' : '0');
       $('#pNight').classList.toggle('on', next);
       showOsd(next ? 'Clear Voice: On' : 'Clear Voice: Off');
+      if (shellActive && SHELL?.send) { SHELL.send({ cmd: 'night', enabled: next }); return; }
       const at = pos(); offset = at; load({ target: at, resetMse: mseActive && started && !o.live, why: 'Updating audio…' });
     };
     if ($('#pNextEp')) $('#pNextEp').onclick = () => o.next.go();
@@ -8155,10 +8858,11 @@ const Player = (() => {
         lastWakeArmAt = now;
         clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
-          if (video && !video.paused && !hoveringCtrl && !draggingSeek && !hasOpenPopover() && !isDockOpen()) el.classList.add('idle');
+          const isPlaying = shellActive ? !shellState.paused : (video && !video.paused);
+          if (isPlaying && !hoveringCtrl && !draggingSeek && !hasOpenPopover() && !isDockOpen()) el.classList.add('idle');
         }, oled() ? 2500 : 3000);
       }
-      if (video?.paused) pausedSaver();
+      if (shellActive ? shellState.paused : video?.paused) pausedSaver();
     };
     wakeControls = wake;
     el.addEventListener('mousemove', wake, { passive: true }); wake();
@@ -8199,6 +8903,15 @@ const Player = (() => {
     casting = { device, name, state: 'PLAYING', vol: Math.max(0, Math.min(1, +localGet('vol', 0.5))), muted: false }; offset = t; started = false;
     clearTimeout(pendingSeekTimer); pendingSeekTimer = null; pendingSeekTarget = null; pendingLiveBack = null;
     clearUndoSkip(); $('#pSkip', el)?.remove(); $('.next-up', el)?.remove();
+    AssSub.destroy();
+    if (shellActive) {
+      shellActive = false;
+      stopShellObs();
+      SHELL?.send?.({ cmd: 'stop' });
+      document.body.classList.remove('shell-video');
+      el.classList.remove('shell-video');
+    }
+    syncWakeLock(false);
     Mse.destroy();
     syncVolUi();
     if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
@@ -8220,6 +8933,17 @@ const Player = (() => {
   const castCtl = (action, extra = {}) => post('/api/cast/control', { action, ...extra }).catch((e) => toast(e.message));
   function togglePlay(showHud = false) {
     if (pro) { post('/api/mpv/control', { cmd: 'toggle' }).catch(() => {}); return; }
+    if (shellActive && SHELL?.send) {
+      const nextPaused = !shellState.paused;
+      shellState.paused = nextPaused;
+      SHELL.send({ cmd: nextPaused ? 'pause' : 'play' });
+      const pb = ui.pPlay || $('#pPlay', el); if (pb) pb.innerHTML = nextPaused ? I.play : I.pause;
+      if (showHud) showOsd('', nextPaused ? I.pause : I.play);
+      syncWakeLock(!nextPaused);
+      try { if (navigator.mediaSession) navigator.mediaSession.playbackState = nextPaused ? 'paused' : 'playing'; } catch {}
+      syncDockLiveBar();
+      return;
+    }
     if (casting) { const playNow = casting.state !== 'PLAYING'; casting.state = playNow ? 'PLAYING' : 'PAUSED_PLAYBACK'; $('#pPlay').innerHTML = playNow ? I.pause : I.play; if (showHud) showOsd('', playNow ? I.play : I.pause); return castCtl(playNow ? 'play' : 'pause'); }
     if (!video) return;
     if (video.paused) {
@@ -8245,7 +8969,15 @@ const Player = (() => {
       video.pause();
     }
   }
-  function fullscreen() { if (document.fullscreenElement) document.exitFullscreen(); else el.requestFullscreen?.(); }
+  function fullscreen() {
+    if (shellActive && SHELL?.send) {
+      SHELL.send({ cmd: 'fullscreen' });
+      requestAnimationFrame(() => sendShellRect());
+      setTimeout(() => sendShellRect(), 180);
+      return;
+    }
+    if (document.fullscreenElement) document.exitFullscreen(); else el.requestFullscreen?.();
+  }
   function zap(dir) {
     const list = o.channels; if (!list?.length) return;
     const i = list.findIndex((c) => c.id === o.id);
@@ -8367,6 +9099,17 @@ const Player = (() => {
   async function close(switching = false) {
     if (!o) return;
     const closingDetailKey = (o.kind === 'series' && o.sid) ? `/api/series/${o.sid}` : (o.kind === 'movie' && o.id) ? `/api/movie/${o.id}` : null;
+    AssSub.destroy();
+    clearTimeout(abrWaitTimer); abrWaitTimer = null; abrCountedThisStall = false;
+    syncWakeLock(false);
+    try { if (navigator.mediaSession) navigator.mediaSession.playbackState = 'none'; } catch {}
+    if (shellActive) {
+      shellActive = false;
+      stopShellObs();
+      SHELL?.send?.({ cmd: 'stop' });
+      document.body.classList.remove('shell-video');
+      el.classList.remove('shell-video');
+    }
     Mse.destroy();
     clearScenePolls();
     clearAiSubJob(); clearDvrTimer(); dvrRec = null; clearTimeout(castVolTimer);
@@ -8387,7 +9130,9 @@ const Player = (() => {
     if (document.pictureInPictureElement && document.pictureInPictureElement === video) { document.exitPictureInPicture().catch(() => {}); }
     save(); flushWatched(); clearInterval(saveTimer); clearInterval(subTimer); clearInterval(syncTimer); clearTimeout(stallTimer); clearTimeout(stallTimer2); clearTimeout(idleTimer);
     stallAt = 0; started = false; clearTimeout(stallTimer2);
-    if (video) { video.removeAttribute('src'); video.load(); }
+    if (video) { video.style.filter = ''; video.removeAttribute('src'); video.load(); }
+    const vSh = $('#pVideoShell', el); if (vSh) vSh.style.filter = '';
+    touchBright = 1;
     o = null; ui = {}; dispSettlePromise = null; lastWakeArmAt = 0; clearTimeout(stallTimer2); stallAt = 0;
     await post('/api/stop', { pg: PAGE_ID, keepPre: !!switching }).catch(() => {});
     if (!switching) {
@@ -8417,6 +9162,42 @@ const Player = (() => {
       fb.title = fs ? 'Exit fullscreen (F)' : 'Fullscreen (F)';
     }
     if (!miniFloat) focusPlayer();
+    if (shellActive) { requestAnimationFrame(() => sendShellRect()); setTimeout(() => sendShellRect(), 180); }
+  });
+  window.addEventListener('resize', () => { if (shellActive && o && !el.hidden) sendShellRect(); }, { passive: true });
+  window.addEventListener('phosphor-shell-state', (ev) => {
+    if (!o || !shellActive) return;
+    const st = ev.detail || {};
+    if (Number.isFinite(st.pos)) { offset = st.pos; shellState.pos = st.pos; }
+    if (Number.isFinite(st.dur) && st.dur > 0) { duration = st.dur; shellState.dur = st.dur; }
+    if (typeof st.paused === 'boolean') shellState.paused = st.paused;
+    if (typeof st.eof === 'boolean') shellState.eof = st.eof;
+    if (Number.isFinite(st.cacheDur)) shellState.cacheDur = st.cacheDur;
+    if (Array.isArray(st.tracks)) shellState.tracks = st.tracks;
+    if (st.hwdec !== undefined) shellState.hwdec = st.hwdec;
+    if (st.vCodec !== undefined) shellState.vCodec = st.vCodec;
+    if (st.hdr !== undefined) shellState.hdr = st.hdr;
+    if (!started && (st.pos > 0 || st.paused === false || st.vCodec)) {
+      started = true; spin(false); clearTimeout(stallTimer); clearTimeout(stallTimer2);
+      if (!reportedStart) { reportedStart = true; report('start', { ms: Math.round(performance.now() - loadT) }); }
+      syncWakeLock(!shellState.paused);
+    }
+    const pb = ui.pPlay || $('#pPlay', el);
+    if (pb) pb.innerHTML = shellState.paused ? I.play : I.pause;
+    syncWakeLock(!shellState.paused);
+    try { if (navigator.mediaSession) navigator.mediaSession.playbackState = shellState.paused ? 'paused' : 'playing'; } catch {}
+    tick();
+    syncDockLiveBar();
+    if (st.eof && !o.live) {
+      save();
+      if (sleepMode === 'ep') {
+        clearSleepTimer(false);
+        showOsd('Sleep timer: Stopped after episode');
+        toast('⏱ Sleep timer finished at the end of the episode');
+        return;
+      }
+      if (o.next && localGet('autoplay', '1') === '1' && AUTOPLAY.chain < 10) { AUTOPLAY.chain++; o.next.go(); } else close();
+    }
   });
 
   // Smart wheel control:
@@ -8659,6 +9440,7 @@ const Player = (() => {
   // closing the window: save where we are (beacons survive unload; fetch doesn't), stop only our own stream
   window.addEventListener('beforeunload', () => {
     if (!o) return;
+    if (shellActive) SHELL?.send?.({ cmd: 'stop' });
     save(true); flushWatched(true);
     const b = (x) => new Blob([JSON.stringify(x)], { type: 'application/json' });
     navigator.sendBeacon?.('/api/stop', b({ pg: PAGE_ID }));
@@ -8668,8 +9450,8 @@ const Player = (() => {
     const ms = navigator.mediaSession; if (!ms || !o) return;
     try {
       ms.metadata = new MediaMetadata({ title: o.title, artist: o.sub || '', artwork: o.item?.poster ? [{ src: o.item.poster }] : [] });
-      ms.setActionHandler('play', () => (pro || casting || video?.paused) && togglePlay(false));
-      ms.setActionHandler('pause', () => (pro || casting || !video?.paused) && togglePlay(false));
+      ms.setActionHandler('play', () => (pro || casting || (shellActive ? shellState.paused : video?.paused)) && togglePlay(false));
+      ms.setActionHandler('pause', () => (pro || casting || !(shellActive ? shellState.paused : video?.paused)) && togglePlay(false));
       ms.setActionHandler('seekbackward', () => seekBy(-10));
       ms.setActionHandler('seekforward', () => seekBy(10));
       ms.setActionHandler('seekto', (d) => { if (!o?.live && Number.isFinite(d?.seekTime)) seekTo(d.seekTime); });
@@ -8709,6 +9491,7 @@ const Player = (() => {
     const as = $('#pAudio', el); if (as) as.value = String(idx);
     const a = tracks[idx];
     showOsd(`Audio: ${langName(a.lang) || `Track ${idx + 1}`}${a.ch > 2 ? ' · 5.1' : ''}`);
+    if (shellActive && SHELL?.send) { SHELL.send({ cmd: 'audio', aid: idx + 1 }); return; }
     const at = pos(); offset = at; load({ target: at, resetMse: mseActive && started, why: 'Switching audio…' });
   }
   function jumpChapter(dir) {
@@ -8740,15 +9523,17 @@ const Player = (() => {
   }
   // commands from the phone remote
   function cmd(c, v) {
-    if (!o || (!video && !casting && !pro)) return;
+    if (!o || (!video && !casting && !pro && !shellActive)) return;
     el.dispatchEvent(new Event('mousemove'));
     if (c === 'toggle') togglePlay(true);
     else if (c === 'pause') {
       if (pro) mpvCtl('pause');
+      else if (shellActive) { if (!shellState.paused) togglePlay(true); }
       else if (casting) { if (casting.state === 'PLAYING') togglePlay(true); }
       else if (video && !video.paused) togglePlay(true);
     } else if (c === 'play') {
       if (pro) mpvCtl('play');
+      else if (shellActive) { if (shellState.paused) togglePlay(true); }
       else if (casting) { if (casting.state !== 'PLAYING') togglePlay(true); }
       else if (video && video.paused) togglePlay(true);
     } else if (c === 'seek') seekBy(+v || 0);
@@ -8760,7 +9545,7 @@ const Player = (() => {
     else if (c === 'sub_sync') {
       if (pro) mpvCtl('sub_sync', v);
       else if (!casting && !o.live) {
-        if (v === 'reset' || v === 0 || v === '0') { userShift = 0; localSet('subshift.' + sk(), 0); rebuildCues(); toast('Subtitle delay reset to 0.0s'); }
+        if (v === 'reset' || v === 0 || v === '0') { userShift = 0; localSet('subshift.' + sk(), 0); rebuildCues(); AssSub.syncDelay(); if (shellActive && SHELL?.send) SHELL.send({ cmd: 'sub_delay', delay: 0 }); toast('Subtitle delay reset to 0.0s'); }
         else if (v !== undefined && v !== null && !Number.isNaN(+v)) nudgeSubs(+v);
         else { checkSync(); toast('Checking subtitle sync…'); }
       }
@@ -8801,7 +9586,7 @@ const Player = (() => {
       : (sleepMode === 'time' && sleepEndAt > 0 ? Math.max(0, Math.ceil((sleepEndAt - Date.now()) / 1000)) : 0);
     return {
       title: o.title, sub: o.sub || '', live: !!o.live, pos: pos(), dur: duration,
-      paused: casting ? casting.state !== 'PLAYING' : !!video?.paused,
+      paused: shellActive ? !!shellState.paused : (casting ? casting.state !== 'PLAYING' : !!video?.paused),
       vol: casting ? (casting.vol ?? 1) : (video?.volume ?? 1),
       muted: casting ? !!casting.muted : !!video?.muted,
       casting: casting?.name || null, pro: !!pro, night: localGet('night', '0') === '1',
@@ -8947,6 +9732,7 @@ async function openSettings() {
     <h4>System & network health</h4><div id="sysHealthBox"><p>…</p></div>
     <h4>Daily Autonomous Health &amp; Improvement Loop</h4><div id="dailyHealthBox"><p>…</p></div>
     <h4>Phone remote</h4><div id="remoteBox"><p>…</p></div>
+    <h4>Direct LAN &amp; Tailscale Full-App PWA</h4><div id="pwaBox"><p>…</p></div>
     <h4>Import & sync</h4>
     <p><b>Letterboxd</b>: on <a href="https://letterboxd.com/settings/data/" target="_blank" rel="noopener">letterboxd.com/settings/data</a> choose <i>Export your data</i>, then pick the .zip here. Watched films, ratings (3½★+ = like, 2★ or less = dislike) and your watchlist come across.</p>
     <div class="btns"><label class="btn btn-ghost btn-sm" style="cursor:pointer">Choose Letterboxd export<input type="file" id="lbFile" accept=".zip,.csv" multiple hidden></label><span class="muted" id="lbStatus"></span></div>
@@ -8990,7 +9776,7 @@ async function openSettings() {
   $$('[data-set-slum]', modal).forEach((b) => (b.onclick = () => { localSet('subLum', b.dataset.setSlum); refreshSubSet(); }));
   $$('[data-set-sbg]', modal).forEach((b) => (b.onclick = () => { localSet('subBg', b.dataset.setSbg); refreshSubSet(); }));
   if ($('#setSubOff', modal)) $('#setSubOff', modal).oninput = (e) => { localSet('subOffset', String(e.target.value)); refreshSubSet(); };
-  renderRemote(); renderTrakt(); renderDisplay(prefs); renderSysHealth(); renderDailyHealth();
+  renderRemote(); renderPwaSettings(); renderTrakt(); renderDisplay(prefs); renderSysHealth(); renderDailyHealth();
   $('#saveLensCfg').onclick = async () => {
     const btn = $('#saveLensCfg');
     const llmEndpoint = $('#llmEndpoint').value.trim();
@@ -9407,7 +10193,8 @@ async function renderDisplay(prefs) {
       ${tog('opt4k', prefs.prefer4k !== false, 'Pick the best picture first (4K / surround)')}
       ${tog('optPrefHdr', !!prefs.preferHdr, 'Prefer HDR copies in the browser player too (mpv already plays HDR natively)')}
       ${tog('optMse', prefs.mse !== undefined ? !!prefs.mse : localGet('mse', '1') === '1', 'Fast seeking & seamless version switching (MSE engine)')}
-      ${tog('optOled', localGet('oled', '1') === '1', 'OLED care (black screensaver, pixel shift, quick-hiding controls)')}</div>
+      ${tog('optOled', localGet('oled', '1') === '1', 'OLED care (black screensaver, pixel shift, quick-hiding controls)')}
+      ${SHELL?.mpvAvailable ? tog('optShellEngine', localGet('shellEngine', '1') === '1', 'Unified Native Shell Engine (HDR/Dolby Vision/Shaders)') : ''}</div>
     ${t && max >= t.hz * 1.5 ? `<p class="tip">Your screen runs at ${t.hz} Hz. Setting Windows to <b>${max} Hz</b> (Settings › System › Display › Advanced display › refresh rate) makes menus smoother, and ${max % 24 === 0 ? '24, 30 and 60 fps then play without any switching' : 'more videos play without switching'}.</p>` : ''}
     <p class="tip"><b>OLED True Black tip:</b> Windows 11 lifts near-blacks on SDR video whenever desktop HDR is on. Keep <b>OLED True Black</b> checked above (and leave NVIDIA <i>RTX HDR</i> off if blacks look grey); in the NVIDIA App you can still enable <b>RTX Video Super Resolution</b> (quality 4) for crisp 1080p→4K upscaling.</p>
     <h4 style="margin-top:18px">Pro player (mpv · OLED tuned)</h4>
@@ -9429,6 +10216,11 @@ async function renderDisplay(prefs) {
   $('#opt4k').onchange = async (e) => { await setp({ prefer4k: e.target.checked }); prefs.prefer4k = e.target.checked; toast(e.target.checked ? 'Best picture first' : 'HD versions first (less data)'); };
   $('#optMse').onchange = (e) => { localSet('mse', e.target.checked ? '1' : '0'); setp({ mse: e.target.checked }); toast(e.target.checked ? 'MSE engine enabled' : 'Direct stream mode enabled'); };
   $('#optOled').onchange = (e) => { localSet('oled', e.target.checked ? '1' : '0'); document.body.classList.toggle('oled', e.target.checked); };
+  $('#optShellEngine')?.addEventListener('change', (e) => {
+    localSet('shellEngine', e.target.checked ? '1' : '0');
+    setp({ shellEngine: e.target.checked });
+    toast(e.target.checked ? 'Unified Native Shell Engine enabled' : 'Unified Native Shell Engine disabled');
+  });
   $('#proSel')?.addEventListener('change', (e) => { localSet('pro', e.target.value); setp({ pro: e.target.value }); });
   $('#shaderSel')?.addEventListener('change', (e) => { prefs.mpvShaders = e.target.value; setp({ mpvShaders: e.target.value }); toast('GPU shader preset saved'); });
   $('#peakSel')?.addEventListener('change', (e) => { prefs.oledPeak = e.target.value; setp({ oledPeak: e.target.value }); toast(`OLED peak set to ${e.target.value}`); });
@@ -9593,6 +10385,90 @@ async function renderRemote() {
     $('.rd-cancel', row).onclick = () => renderRemote();
     inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } else if (e.key === 'Escape') { e.preventDefault(); renderRemote(); } };
     inp.focus(); inp.select();
+  }));
+}
+
+async function renderPwaSettings() {
+  const box = $('#pwaBox'); if (!box) return;
+  const p = await api('/api/pwa/info').catch(() => null);
+  if (!box.isConnected) return;
+  if (!p) {
+    box.innerHTML = '<p class="muted">Full-app LAN &amp; Tailscale PWA pairing activates once the server endpoint is available.</p>';
+    return;
+  }
+  const cfg = p.pwaConfig || p;
+  const enabled = !!cfg.enabled;
+  const tailscaleOnly = !!cfg.tailscaleOnly;
+  const code = String(p.code || p.pairingCode || '').trim();
+  const lanUrl = p.lanUrl || (Array.isArray(p.lanUrls) ? p.lanUrls[0] : '') || p.urls?.lan || '';
+  const tailscaleUrl = p.tailscaleUrl || p.urls?.tailscale || '';
+  const lanQr = p.qrLanSvg || p.lanQr || p.qrLan || '';
+  const tailscaleQr = p.qrTailscaleSvg || p.tailscaleQr || p.qrTailscale || '';
+  const devs = Array.isArray(p.devices) ? p.devices : [];
+  const fmtSeen = (ts) => {
+    if (!ts) return '';
+    const d = new Date(ts > 1e12 ? ts : ts * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    const diff = Math.max(0, Math.floor((Date.now() - d.getTime()) / 60000));
+    if (diff < 2) return 'active now';
+    if (diff < 60) return `${diff}m ago`;
+    if (diff < 1440) return `${Math.floor(diff / 60)}h ago`;
+    return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+  };
+  const epCard = (label, url, qrSvg) => (!url && !qrSvg) ? '' : `<div class="pwa-ep">
+    <div class="pwa-ep-hd">${esc(label)}</div>
+    ${qrSvg ? `<div class="qr">${qrSvg}</div>` : ''}
+    ${url ? `<div class="pwa-url-row"><span class="pwa-url-txt mono" title="${esc(url)}">${esc(url)}</span><button type="button" class="btn btn-ghost btn-sm" data-pwa-copy="${esc(url)}">Copy</button></div>` : ''}
+  </div>`;
+  const devsHtml = devs.length ? `<div class="remote-devs">${devs.map((dev) => {
+    const seen = fmtSeen(dev.lastSeen || dev.pairedAt);
+    return `<div class="remote-dev" data-pdev="${esc(dev.id)}">
+      <div class="rd-info"><b class="rd-lbl">${esc(dev.label || dev.name || 'Paired Device')}</b>${seen ? `<small class="muted">${esc(seen)}</small>` : ''}</div>
+      <div class="rd-acts"><button type="button" class="btn btn-ghost btn-sm rd-rev" data-pdev-rev="${esc(dev.id)}">Revoke</button></div>
+    </div>`;
+  }).join('')}</div>` : '';
+
+  box.innerHTML = `<div class="pwa-card">
+    <div class="hide-grid">
+      <label class="tog"><input type="checkbox" id="optPwaOn" ${enabled ? 'checked' : ''}> Enable LAN / Tailscale Full-App PWA</label>
+      <label class="tog"><input type="checkbox" id="optPwaTsOnly" ${tailscaleOnly ? 'checked' : ''} ${enabled ? '' : 'disabled'}> Tailscale-Only access (block local LAN clients)</label>
+    </div>
+    ${enabled ? `${p.error ? `<p class="muted" style="color:#f87171;margin-bottom:6px">${esc(p.error)}</p>` : ''}${code ? `<div><p class="muted" style="margin-bottom:4px">Active 6-digit pairing code:</p><div class="pair-code">${esc(code.replace(/(\d{3})(\d{3})/, '$1 $2'))}</div></div>` : ''}
+      ${(lanUrl || tailscaleUrl || lanQr || tailscaleQr) ? `<div class="pwa-urls">${epCard('Home Wi-Fi (LAN)', lanUrl, lanQr)}${epCard('Tailscale', tailscaleUrl, tailscaleQr)}</div>` : '<p class="muted">No active LAN or Tailscale address detected.</p>'}
+      ${devsHtml}` : '<p class="muted">Turn on to stream, browse, and install the full OLED PWA on phones and tablets over LAN or Tailscale with 6-digit device pairing.</p>'}
+  </div>`;
+
+  const saveCfg = async (patch) => {
+    try {
+      await post('/api/pwa/config', patch);
+      renderPwaSettings();
+    } catch (e) {
+      toast(e.message || 'Could not update PWA config');
+      renderPwaSettings();
+    }
+  };
+  $('#optPwaOn', box)?.addEventListener('change', (e) => saveCfg({ enabled: e.target.checked, tailscaleOnly }));
+  $('#optPwaTsOnly', box)?.addEventListener('change', (e) => saveCfg({ enabled, tailscaleOnly: e.target.checked }));
+  $$('[data-pwa-copy]', box).forEach((btn) => (btn.onclick = async () => {
+    const val = btn.dataset.pwaCopy;
+    try {
+      await navigator.clipboard?.writeText(val);
+      toast('Copied URL');
+    } catch {
+      toast(val);
+    }
+  }));
+  $$('[data-pdev-rev]', box).forEach((btn) => (btn.onclick = async () => {
+    const id = btn.dataset.pdevRev;
+    btn.disabled = true;
+    try {
+      await post('/api/pwa/config', { revoke: id });
+      toast('Device revoked');
+      renderPwaSettings();
+    } catch (e) {
+      btn.disabled = false;
+      toast(e.message || 'Could not revoke device');
+    }
   }));
 }
 

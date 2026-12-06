@@ -407,6 +407,10 @@ pub fn pick_subs(subs: &Value) -> Value {
         )
     });
     v.truncate(8);
+    for s in &mut v {
+        let codec = s["codec"].as_str().unwrap_or("").to_ascii_lowercase();
+        s["codec"] = json!(codec);
+    }
     Value::Array(v)
 }
 
@@ -438,6 +442,16 @@ struct FfmpegBuildCfg<'a> {
     night: bool,
     deint: bool,
     sdir: &'a Path,
+    pub quality: Option<&'a str>,
+}
+
+fn abr_profile(quality: Option<&str>) -> Option<(u32, &'static str, &'static str)> {
+    match quality.map(|q| q.trim().to_ascii_lowercase()).as_deref() {
+        Some("1080p") => Some((1080, "8M", "12M")),
+        Some("720p") => Some((720, "3500k", "5500k")),
+        Some("480p") => Some((480, "1500k", "2500k")),
+        _ => None,
+    }
 }
 
 struct FfmpegBuildPlan {
@@ -459,7 +473,9 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
     let pic = cfg.info.map(|i| i["pic"].clone()).unwrap_or(json!({}));
     let ten_bit_avc = vcodec == "h264" && pic["bits"].as_i64().unwrap_or(8) > 8; // Hi10P: no browser decodes it
     let do_deint = cfg.live && cfg.deint;
-    let must_tx = cfg.transcode
+    let abr = abr_profile(cfg.quality);
+    let must_tx = abr.is_some()
+        || cfg.transcode
         || do_deint
         || ten_bit_avc
         || (!vcodec.is_empty() && !["h264", "hevc", "av1", "vp9"].contains(&vcodec.as_str()));
@@ -551,15 +567,89 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
     }
     a.push(format!("0:a:{}?", cfg.audio));
 
+    let mut vf_parts: Vec<String> = Vec::new();
     if do_deint {
+        vf_parts.push("bwdif=mode=1:parity=-1:deint=1".into());
+    }
+    if let Some((abr_h, _, _)) = abr {
+        vf_parts.push(format!("scale=-2:min(ih\\,{abr_h}):flags=lanczos"));
+        if hdr && !is_dv_p5 {
+            vf_parts.push(
+                "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+                    .into(),
+            );
+        }
+    }
+    if !vf_parts.is_empty() {
         a.push("-vf".into());
-        a.push("bwdif=mode=1:parity=-1:deint=1".into());
+        a.push(vf_parts.join(","));
     }
 
     // NVENC VBR CQ mode with spatial+temporal AQ for clean OLED dark scenes; automatic libx264
     // software fallback when NVENC is unavailable or fails to initialize.
     let mut used_nvenc = false;
-    if must_tx && cfg.use_sw {
+    if let Some((_, maxrate, bufsize)) = abr {
+        if !cfg.use_sw && nvenc_available("h264_nvenc") {
+            used_nvenc = true;
+            for x in [
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-tune",
+                "ull",
+                "-rc",
+                "vbr",
+                "-cq",
+                "23",
+                "-b:v",
+                "0",
+                "-maxrate",
+                maxrate,
+                "-bufsize",
+                bufsize,
+                "-g",
+                "48",
+                "-bf",
+                "0",
+                "-profile:v",
+                "high",
+                "-level:v",
+                "4.1",
+                "-pix_fmt",
+                "yuv420p",
+            ] {
+                a.push(x.into());
+            }
+        } else {
+            for x in [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "23",
+                "-maxrate",
+                maxrate,
+                "-bufsize",
+                bufsize,
+                "-g",
+                "48",
+                "-bf",
+                "0",
+                "-profile:v",
+                "high",
+                "-level:v",
+                "4.1",
+                "-pix_fmt",
+                "yuv420p",
+            ] {
+                a.push(x.into());
+            }
+        }
+    } else if must_tx && cfg.use_sw {
         for x in [
             "-c:v",
             "libx264",
@@ -777,6 +867,22 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
                 cfg.sdir.join(format!("sub_{i}.vtt")).to_string_lossy().to_string(),
             ] {
                 a.push(x);
+            }
+            let sub_codec = s["codec"].as_str().unwrap_or("").to_ascii_lowercase();
+            if matches!(sub_codec.as_str(), "ass" | "ssa") {
+                for x in [
+                    "-map".to_string(),
+                    format!("0:s:{i}?"),
+                    "-c:s".into(),
+                    "copy".into(),
+                    "-flush_packets".into(),
+                    "1".into(),
+                    "-f".into(),
+                    "ass".into(),
+                    cfg.sdir.join(format!("sub_{i}.ass")).to_string_lossy().to_string(),
+                ] {
+                    a.push(x);
+                }
             }
         }
         if !cfg.live && has_v {
@@ -1289,6 +1395,62 @@ impl Streamer {
         std::fs::read_to_string(self.sub_path_in(&self.active_dir(), i)).unwrap_or_default()
     }
 
+    pub fn read_sub_ass(&self, i: i64) -> String {
+        std::fs::read_to_string(self.active_dir().join(format!("sub_{i}.ass"))).unwrap_or_default()
+    }
+
+    /// Extract embedded subtitle attachment fonts from a local spool or local file into `active_dir/fonts/`.
+    /// Never opens an upstream provider connection.
+    pub async fn extract_sub_fonts(&self, local_src: &str) -> Vec<String> {
+        let is_local = local_src.starts_with("http://127.0.0.1:") || Path::new(local_src).is_file();
+        if !is_local {
+            return vec![];
+        }
+        let dir = self.active_dir();
+        if !dir.is_dir() {
+            return vec![];
+        }
+        let fonts_dir = dir.join("fonts");
+        let done_flag = fonts_dir.join(".done");
+        if done_flag.is_file() {
+            return list_font_files(&fonts_dir);
+        }
+        if std::fs::create_dir_all(&fonts_dir).is_err() {
+            return vec![];
+        }
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-y", "-dump_attachment:t", "", "-i", local_src])
+            .current_dir(&fonts_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output()).await;
+        let _ = std::fs::write(&done_flag, b"1");
+        list_font_files(&fonts_dir)
+    }
+
+    /// Safely read an extracted subtitle font file from `active_dir/fonts/`, validating single-segment
+    /// filenames and returning `(bytes, content_type)`.
+    pub fn read_sub_font(&self, name: &str) -> Option<(Vec<u8>, &'static str)> {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')' | '[' | ']'))
+        {
+            return None;
+        }
+        let mime = font_mime_type(name)?;
+        let path = self.active_dir().join("fonts").join(name);
+        let bytes = std::fs::read(&path).ok()?;
+        Some((bytes, mime))
+    }
+
     /// First packet of a framecrc marker: (dts, pts) in seconds, plus the audio sample rate if any.
     fn marker_in(&self, dir: &Path, name: &str) -> Option<(f64, f64, f64)> {
         let t = std::fs::read_to_string(dir.join(name)).ok()?;
@@ -1393,6 +1555,44 @@ impl Streamer {
         night: bool,
         deint: bool,
     ) -> Option<(u64, tokio::process::ChildStdout)> {
+        self.start_with_quality(
+            url,
+            ua,
+            key,
+            live,
+            start,
+            audio,
+            transcode,
+            info,
+            audio_delay_ms,
+            ts,
+            surround_out,
+            local_override,
+            night,
+            deint,
+            None,
+        )
+    }
+
+    /// Start ffmpeg with an optional ABR quality target (`"orig"`, `"1080p"`, `"720p"`, `"480p"`).
+    pub fn start_with_quality(
+        &self,
+        url: &str,
+        ua: &str,
+        key: &str,
+        live: bool,
+        start: f64,
+        audio: i64,
+        transcode: bool,
+        info: Option<&Value>,
+        audio_delay_ms: i64,
+        ts: bool,
+        surround_out: bool,
+        local_override: Option<&str>,
+        night: bool,
+        deint: bool,
+        quality: Option<&str>,
+    ) -> Option<(u64, tokio::process::ChildStdout)> {
         self.stop("replaced");
         self.bytes.store(0, Ordering::Relaxed);
 
@@ -1447,9 +1647,14 @@ impl Streamer {
             night,
             deint,
             sdir: &sdir,
+            quality,
         });
         if plan.used_nvenc {
-            let codec = if need_hdr_enc { "hevc_nvenc" } else { "h264_nvenc" };
+            let codec = if need_hdr_enc && abr_profile(quality).is_none() {
+                "hevc_nvenc"
+            } else {
+                "h264_nvenc"
+            };
             if !nvenc_available(codec) {
                 use_sw = true;
                 plan = build_ffmpeg_args(&FfmpegBuildCfg {
@@ -1467,6 +1672,7 @@ impl Streamer {
                     night,
                     deint,
                     sdir: &sdir,
+                    quality,
                 });
             }
         }
@@ -1545,6 +1751,7 @@ impl Streamer {
                     night,
                     deint,
                     sdir: &sdir,
+                    quality,
                 });
                 match spawn_ffmpeg(&sw_plan.args) {
                     Ok(c) => c,
@@ -1670,6 +1877,43 @@ impl Streamer {
     pub fn finished(&self, seq: u64) {
         self.stop_if(seq, "client closed");
     }
+}
+
+fn font_mime_type(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".ttf") {
+        Some("font/ttf")
+    } else if lower.ends_with(".otf") {
+        Some("font/otf")
+    } else if lower.ends_with(".woff") {
+        Some("font/woff")
+    } else if lower.ends_with(".woff2") {
+        Some("font/woff2")
+    } else if lower.ends_with(".ttc") {
+        Some("font/collection")
+    } else {
+        None
+    }
+}
+
+fn list_font_files(fonts_dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(fonts_dir) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if font_mime_type(s).is_some() {
+            out.push(s.to_string());
+        }
+    }
+    out.sort();
+    out
 }
 
 async fn run_ffprobe_json(
@@ -2086,6 +2330,7 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(hdr_plan.must_tx);
         assert!(hdr_plan.used_nvenc);
@@ -2122,6 +2367,7 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(dv5_plan.args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
         assert!(dv5_plan.args.windows(2).any(|w| w == ["-spatial-aq", "1"]));
@@ -2145,6 +2391,7 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(!sw_plan.used_nvenc);
         assert!(sw_plan.args.windows(2).any(|w| w == ["-c:v", "libx264"]));
@@ -2171,6 +2418,7 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(hlg_plan.args.windows(2).any(|w| w == ["-color_trc", "arib-std-b67"]));
 
@@ -2196,6 +2444,7 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(sdr_plan.must_tx);
         assert!(sdr_plan.args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
@@ -2220,6 +2469,7 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(!copy_plan.must_tx);
         assert!(copy_plan.args.windows(2).any(|w| w == ["-c:v", "copy"]));
@@ -2254,6 +2504,7 @@ mod tests {
             night: true,
             deint: false,
             sdir,
+            quality: None,
         });
         let main_af_pos = vod_plan.args.iter().position(|x| x == "-af").unwrap();
         let main_af = &vod_plan.args[main_af_pos + 1];
@@ -2297,6 +2548,7 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(!surr_plan.args.iter().any(|x| x.contains("pan=stereo")));
         assert!(surr_plan.args.windows(2).any(|w| w == ["-ac", "6"]));
@@ -2318,6 +2570,7 @@ mod tests {
             night: false,
             deint: true,
             sdir,
+            quality: None,
         });
         assert!(live_plan.must_tx);
         assert!(live_plan.args.windows(2).any(|w| w == ["-vf", "bwdif=mode=1:parity=-1:deint=1"]));
@@ -2509,6 +2762,7 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(fast_vod.args.windows(2).any(|w| w == ["-analyzeduration", "500000"]));
         assert!(fast_vod.args.windows(2).any(|w| w == ["-probesize", "1000000"]));
@@ -2530,10 +2784,152 @@ mod tests {
             night: false,
             deint: false,
             sdir,
+            quality: None,
         });
         assert!(unprobed_vod.args.windows(2).any(|w| w == ["-analyzeduration", "3000000"]));
         assert!(unprobed_vod.args.windows(2).any(|w| w == ["-probesize", "3000000"]));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffmpeg_args_abr_ladder_ass_dual_output_and_font_guard() {
+        let sdir = Path::new("s_abr");
+        let ass_info = json!({
+            "video": "hevc",
+            "pic": { "w": 3840, "h": 2160, "bits": 8, "hdr": "" },
+            "audio": [{ "i": 0, "ch": 2, "lang": "jpn" }],
+            "subs": [{ "i": 0, "codec": "ASS", "lang": "eng" }]
+        });
+
+        let picked = pick_subs(&ass_info["subs"]);
+        assert_eq!(picked[0]["codec"], "ass");
+
+        // 720p ABR forces transcode (h264_nvenc or libx264), scale=720, 3500k maxrate, and dual VTT+ASS
+        let abr_720 = build_ffmpeg_args(&FfmpegBuildCfg {
+            src: "http://127.0.0.1:7878/spool/720",
+            ua: "TestUA",
+            live: false,
+            start: 0.0,
+            audio: 0,
+            transcode: false,
+            use_sw: false,
+            info: Some(&ass_info),
+            audio_delay_ms: 0,
+            ts: false,
+            surround_out: false,
+            night: false,
+            deint: false,
+            sdir,
+            quality: Some("720p"),
+        });
+        assert!(abr_720.must_tx);
+        assert!(
+            abr_720.args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"])
+                || abr_720.args.windows(2).any(|w| w == ["-c:v", "libx264"])
+        );
+        assert!(abr_720.args.windows(2).any(|w| w == ["-maxrate", "3500k"]));
+        assert!(abr_720.args.windows(2).any(|w| w == ["-bufsize", "5500k"]));
+        assert!(abr_720.args.windows(2).any(|w| w == ["-g", "48"]));
+        let vf_pos = abr_720.args.iter().position(|x| x == "-vf").unwrap();
+        assert!(abr_720.args[vf_pos + 1].contains("scale=-2:min(ih\\,720):flags=lanczos"));
+        assert!(abr_720.args.windows(2).any(|w| w == ["-c:s", "webvtt"]));
+        assert!(abr_720.args.iter().any(|x| x.ends_with("sub_0.vtt")));
+        assert!(abr_720.args.windows(2).any(|w| w == ["-c:s", "copy"]));
+        assert!(abr_720.args.windows(2).any(|w| w == ["-f", "ass"]));
+        assert!(abr_720.args.iter().any(|x| x.ends_with("sub_0.ass")));
+
+        // 1080p & 480p bitrates
+        let abr_1080 = build_ffmpeg_args(&FfmpegBuildCfg {
+            src: "http://127.0.0.1:7878/spool/1080",
+            ua: "TestUA",
+            live: false,
+            start: 0.0,
+            audio: 0,
+            transcode: false,
+            use_sw: true,
+            info: Some(&ass_info),
+            audio_delay_ms: 0,
+            ts: false,
+            surround_out: false,
+            night: false,
+            deint: false,
+            sdir,
+            quality: Some("1080p"),
+        });
+        assert!(abr_1080.args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(abr_1080.args.windows(2).any(|w| w == ["-maxrate", "8M"]));
+        assert!(abr_1080.args.windows(2).any(|w| w == ["-bufsize", "12M"]));
+
+        let abr_480 = build_ffmpeg_args(&FfmpegBuildCfg {
+            src: "http://127.0.0.1:7878/spool/480",
+            ua: "TestUA",
+            live: false,
+            start: 0.0,
+            audio: 0,
+            transcode: false,
+            use_sw: true,
+            info: Some(&ass_info),
+            audio_delay_ms: 0,
+            ts: false,
+            surround_out: false,
+            night: false,
+            deint: false,
+            sdir,
+            quality: Some("480p"),
+        });
+        assert!(abr_480.args.windows(2).any(|w| w == ["-maxrate", "1500k"]));
+        assert!(abr_480.args.windows(2).any(|w| w == ["-bufsize", "2500k"]));
+
+        // quality: None and Some("orig") keep -c:v copy
+        for q in [None, Some("orig"), Some("")] {
+            let orig_plan = build_ffmpeg_args(&FfmpegBuildCfg {
+                src: "http://127.0.0.1:7878/spool/orig",
+                ua: "TestUA",
+                live: false,
+                start: 0.0,
+                audio: 0,
+                transcode: false,
+                use_sw: false,
+                info: Some(&ass_info),
+                audio_delay_ms: 0,
+                ts: false,
+                surround_out: false,
+                night: false,
+                deint: false,
+                sdir,
+                quality: q,
+            });
+            assert!(!orig_plan.must_tx);
+            assert!(orig_plan.args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        }
+
+        // read_sub_ass and read_sub_font path validation
+        let dir = std::env::temp_dir().join(format!(
+            "tv_stream_ass_fonts_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let st = Streamer::new(&dir);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        st.cur_seq.store(1, Ordering::SeqCst);
+        let fonts_dir = st.active_dir().join("fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::write(st.active_dir().join("sub_0.ass"), "[Script Info]\n").unwrap();
+        std::fs::write(fonts_dir.join("Noto Sans (Bold) [1].ttf"), b"TTF").unwrap();
+        std::fs::write(fonts_dir.join(".done"), b"1").unwrap();
+
+        assert_eq!(st.read_sub_ass(0), "[Script Info]\n");
+        assert_eq!(
+            st.read_sub_font("Noto Sans (Bold) [1].ttf"),
+            Some((b"TTF".to_vec(), "font/ttf"))
+        );
+        assert!(st.read_sub_font("../sub_0.ass").is_none());
+        assert!(st.read_sub_font("a/b.ttf").is_none());
+        assert!(st.read_sub_font("a\\b.ttf").is_none());
+        assert!(st.read_sub_font(".done").is_none());
+        assert!(st.read_sub_font("").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
