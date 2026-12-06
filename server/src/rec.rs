@@ -663,6 +663,9 @@ pub(crate) struct TasteVector {
     cast_w: HashMap<String, f64>,
     era_sum: f64,
     era_w: f64,
+    g_tot_movie: f64,
+    g_tot_tv: f64,
+    kw_tot: f64,
 }
 
 impl TasteVector {
@@ -672,6 +675,12 @@ impl TasteVector {
             && self.kw_w.is_empty()
             && self.dir_w.is_empty()
             && self.cast_w.is_empty()
+    }
+
+    pub(crate) fn finalize(&mut self) {
+        self.g_tot_movie = self.gw_movie.values().map(|x| x.abs()).sum::<f64>().max(1.0);
+        self.g_tot_tv = self.gw_tv.values().map(|x| x.abs()).sum::<f64>().max(1.0);
+        self.kw_tot = self.kw_w.values().map(|x| x.abs()).sum::<f64>().max(4.0);
     }
 
     fn ingest_meta(&mut self, m: &Meta, w: f64) {
@@ -701,22 +710,36 @@ impl TasteVector {
     /// Bounded pure-taste affinity bonus (`[-0.8, 1.5]`) for reranking curated/mood rows & concierge picks.
     pub(crate) fn affinity_bonus(&self, is_tv: bool, m: &Meta, cur_year: i32) -> f64 {
         let gw = if is_tv { &self.gw_tv } else { &self.gw_movie };
-        let g_tot = gw.values().map(|x| x.abs()).sum::<f64>().max(1.0);
+        let g_tot = if is_tv {
+            if self.g_tot_tv > 0.0 { self.g_tot_tv } else { gw.values().map(|x| x.abs()).sum::<f64>().max(1.0) }
+        } else if self.g_tot_movie > 0.0 {
+            self.g_tot_movie
+        } else {
+            gw.values().map(|x| x.abs()).sum::<f64>().max(1.0)
+        };
         let g_sc: f64 = m.g.iter().map(|id| gw.get(id).copied().unwrap_or(0.0)).sum::<f64>() / g_tot;
 
-        let kw_tot = self.kw_w.values().map(|x| x.abs()).sum::<f64>().max(4.0);
+        let kw_tot = if self.kw_tot > 0.0 { self.kw_tot } else { self.kw_w.values().map(|x| x.abs()).sum::<f64>().max(4.0) };
         let kw_raw: f64 = m.kw.iter().map(|k| self.kw_w.get(k).copied().unwrap_or(0.0)).sum::<f64>();
         let kw_sc = (kw_raw / kw_tot).clamp(-1.0, 1.5);
 
-        let dir_sc: f64 = m.dir.iter()
-            .map(|d| self.dir_w.get(&d.to_lowercase()).copied().unwrap_or(0.0))
-            .sum::<f64>()
-            .clamp(-1.5, 2.0);
+        let dir_sc: f64 = if self.dir_w.is_empty() || m.dir.is_empty() {
+            0.0
+        } else {
+            m.dir.iter()
+                .map(|d| self.dir_w.get(&d.to_lowercase()).copied().unwrap_or(0.0))
+                .sum::<f64>()
+                .clamp(-1.5, 2.0)
+        };
 
-        let cast_sc: f64 = m.cast.iter()
-            .map(|c| self.cast_w.get(&c.to_lowercase()).copied().unwrap_or(0.0))
-            .sum::<f64>()
-            .clamp(-1.0, 1.2);
+        let cast_sc: f64 = if self.cast_w.is_empty() || m.cast.is_empty() {
+            0.0
+        } else {
+            m.cast.iter()
+                .map(|c| self.cast_w.get(&c.to_lowercase()).copied().unwrap_or(0.0))
+                .sum::<f64>()
+                .clamp(-1.0, 1.2)
+        };
 
         let yr = m.year();
         let era_sc = if self.era_w > 0.0 && yr >= 1950 {
@@ -734,22 +757,36 @@ impl TasteVector {
 
     fn score_meta(&self, is_tv: bool, m: &Meta, cur_year: i32) -> f64 {
         let gw = if is_tv { &self.gw_tv } else { &self.gw_movie };
-        let g_tot = gw.values().map(|x| x.abs()).sum::<f64>().max(1.0);
+        let g_tot = if is_tv {
+            if self.g_tot_tv > 0.0 { self.g_tot_tv } else { gw.values().map(|x| x.abs()).sum::<f64>().max(1.0) }
+        } else if self.g_tot_movie > 0.0 {
+            self.g_tot_movie
+        } else {
+            gw.values().map(|x| x.abs()).sum::<f64>().max(1.0)
+        };
         let g_sc: f64 = m.g.iter().map(|id| gw.get(id).copied().unwrap_or(0.0)).sum::<f64>() / g_tot;
 
-        let kw_tot = self.kw_w.values().map(|x| x.abs()).sum::<f64>().max(4.0);
+        let kw_tot = if self.kw_tot > 0.0 { self.kw_tot } else { self.kw_w.values().map(|x| x.abs()).sum::<f64>().max(4.0) };
         let kw_raw: f64 = m.kw.iter().map(|k| self.kw_w.get(k).copied().unwrap_or(0.0)).sum::<f64>();
         let kw_sc = (kw_raw / kw_tot).clamp(-1.5, 2.0);
 
-        let dir_sc: f64 = m.dir.iter()
-            .map(|d| self.dir_w.get(&d.to_lowercase()).copied().unwrap_or(0.0))
-            .sum::<f64>()
-            .clamp(-2.5, 3.0);
+        let dir_sc: f64 = if self.dir_w.is_empty() || m.dir.is_empty() {
+            0.0
+        } else {
+            m.dir.iter()
+                .map(|d| self.dir_w.get(&d.to_lowercase()).copied().unwrap_or(0.0))
+                .sum::<f64>()
+                .clamp(-2.5, 3.0)
+        };
 
-        let cast_sc: f64 = m.cast.iter()
-            .map(|c| self.cast_w.get(&c.to_lowercase()).copied().unwrap_or(0.0))
-            .sum::<f64>()
-            .clamp(-1.5, 2.0);
+        let cast_sc: f64 = if self.cast_w.is_empty() || m.cast.is_empty() {
+            0.0
+        } else {
+            m.cast.iter()
+                .map(|c| self.cast_w.get(&c.to_lowercase()).copied().unwrap_or(0.0))
+                .sum::<f64>()
+                .clamp(-1.5, 2.0)
+        };
 
         let yr = m.year();
         let era_sc = if self.era_w > 0.0 && yr >= 1950 {
@@ -796,6 +833,7 @@ fn build_local_taste(app: &App) -> (TasteVector, Vec<(String, String, f64)>) {
             None => missing_local.push((mt.clone(), id.clone(), -2.2)),
         }
     }
+    tv.finalize();
     (tv, missing_local)
 }
 
@@ -913,6 +951,7 @@ pub async fn for_you(app: Arc<App>) -> Value {
                 }
             }
         }
+        tv.finalize();
     }
 
     let mut top_movie_g: Vec<(i64, f64)> = tv.gw_movie.iter().filter(|x| *x.1 > 0.0).map(|(&a, &b)| (a, b)).collect();
@@ -1124,18 +1163,18 @@ pub async fn home_shared(app: Arc<App>) -> Value {
 
 pub async fn home(app: &Arc<App>) -> Value {
     let mut out: Vec<Value> = vec![];
-    let cw = continue_watching(app).await;
-    if !cw.is_empty() { out.push(json!({ "id": "continue", "title": "Continue Watching", "items": cw, "style": "continue" })); }
     let ne = new_episodes(app);
-    if !ne.is_empty() { out.push(json!({ "id": "new-eps", "title": "New Episodes", "sub": "From shows you follow", "items": ne, "style": "wide" })); }
     let arrived: Vec<Value> = app.state.read(|st| { let mut v: Vec<Value> = st["arrived"].as_object().map(|m| m.values().cloned().collect()).unwrap_or_default(); v.sort_by(|a, b| b["t"].as_i64().cmp(&a["t"].as_i64())); v });
-    if !arrived.is_empty() { out.push(json!({ "id": "arrived", "title": "Now Available", "sub": "From your Wanted list", "items": arrived })); }
     let my_list = my_list_cards(app);
-    let (shared, byw, fy, au) = tokio::join!(
+    let (cw, shared, byw, fy, au) = tokio::join!(
+        continue_watching(app),
         app.memo("home-shared", 30 * 60_000, home_shared),
         because_you_watched(app),
         app.memo("foryou", 20 * 60_000, for_you),
         async { if app.tmdb.enabled() { app.memo("au-tv", 3 * 3_600_000, |a| async move { Value::Array(au_providers(&a, "tv").await) }).await } else { Arc::new(json!([])) } });
+    if !cw.is_empty() { out.push(json!({ "id": "continue", "title": "Continue Watching", "items": cw, "style": "continue" })); }
+    if !ne.is_empty() { out.push(json!({ "id": "new-eps", "title": "New Episodes", "sub": "From shows you follow", "items": ne, "style": "wide" })); }
+    if !arrived.is_empty() { out.push(json!({ "id": "arrived", "title": "Now Available", "sub": "From your Wanted list", "items": arrived })); }
     let fy = fy.as_array().cloned().unwrap_or_default(); let au = au.as_array().cloned().unwrap_or_default();
     let mut fy_added = false;
     for r in shared.as_array().into_iter().flatten() {
@@ -1322,6 +1361,7 @@ mod tests {
         };
         tv.ingest_meta(&liked, 2.0);
         tv.ingest_meta(&disliked, -2.5);
+        tv.finalize();
 
         let match_film = Meta {
             g: vec![878],

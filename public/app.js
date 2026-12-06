@@ -28,6 +28,7 @@ function resetRouteCleanups() {
 const isAbort = (e) => !!(e && (e.name === 'AbortError' || e.aborted));
 
 const SWR = new Map(); // url -> { data, ts, promise }
+const LOCAL_CACHE = new Map();
 function invalidateCache(...prefixes) {
   if (!prefixes.length) { SWR.clear(); return; }
   for (const k of [...SWR.keys()]) {
@@ -189,7 +190,7 @@ function qualityBadgeHTML(it) {
 
 function poster(it) {
   const k = remember(it);
-  const img = it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy" onerror="this.remove()">` : '';
+  const img = it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : '';
   const dur = it.k === 's' ? (it.seasons ? `${it.seasons}S` : '') : (it.runtime ? runtime(it.runtime) : '');
   const isAnimeCard = !!it.isAnime;
   const subParts = isAnimeCard && (it.studio || it.demographic || it.sourceMat || it.sourceMaterial)
@@ -213,7 +214,7 @@ function poster(it) {
 
 function richCard(it) {
   const k = remember(it);
-  const img = it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy" onerror="this.remove()">` : '';
+  const img = it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : '';
   const typeLabel = it.isDoc ? (it.k === 's' ? 'Docuseries' : 'Documentary') : it.isAnime ? (it.k === 's' ? 'Anime Series' : 'Anime Film') : (it.k === 's' ? 'Series' : 'Movie');
   const subScore = typeof it.substanceScore === 'number' ? it.substanceScore : (typeof it.substance === 'number' ? it.substance : null);
   const srcMat = it.sourceMat || it.sourceMaterial || '';
@@ -260,7 +261,7 @@ const renderCards = (items, mode) => mode === 'list'
 function newEpCard(it) {
   const k = remember(it); const img = it.backdrop || it.poster;
   return `<div class="wide" data-open="${k}" tabindex="0" role="button">
-    <div class="thumb">${img ? `<img src="${esc(img)}" alt="" loading="lazy" onerror="this.remove()">` : ''}<span class="new-badge">NEW</span>
+    <div class="thumb">${img ? `<img src="${esc(img)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}<span class="new-badge">NEW</span>
       <div class="play-ov"><span>${I.play}</span></div></div>
     <div class="w-title">${esc(it.title)}</div><div class="w-sub">${esc(it.sub || '')}</div></div>`;
 }
@@ -268,7 +269,7 @@ async function rateItem(it, v, quiet) {
   const mt = it.k === 's' ? 'tv' : 'movie';
   try { await post('/api/rate', { mt, tmdb: it.tmdb, v, title: it.title }); }
   catch (e) { return toast(e.message); }
-  invalidateCache('/api/home', '/api/movies', '/api/series', '/api/anime', '/api/docs', '/api/showcase', '/api/mylist');
+  invalidateCache('/api/home', '/api/movies', '/api/series', '/api/anime', '/api/docs', '/api/showcase', '/api/mylist', '/api/browse', `/api/${it.k === 's' ? 'series' : 'movie'}/${it.id}`);
   if (!quiet) toast(v > 0 ? `Got it, more like ${it.title}` : v < 0 ? `${it.title} hidden. You won't see it again` : 'Rating cleared');
   if (v < 0) $$(`[data-open="${keyOf(it)}"]`).forEach((c) => (c.closest('.top10') || c).remove());
 }
@@ -292,7 +293,7 @@ function continueCard(it) {
   const subLine = it.sub || '';
   const doneTitle = it.k === 'e' ? 'Mark episode watched (advance to next)' : 'Mark as watched';
   return `<div class="wide" data-resume="${k}" data-cw-card="${esc(cwKey)}" tabindex="0" role="button">
-    <div class="thumb">${img ? `<img src="${esc(img)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
+    <div class="thumb">${img ? `<img src="${esc(img)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}
       ${it.pinned ? '<span class="cw-pin-pill">PINNED</span>' : ''}
       ${it.nextUp ? `<span class="cw-next-pill ${it.pinned ? 'shifted' : ''}">NEXT UP</span>` : ''}
       ${cwKey ? `<div class="cw-acts">
@@ -326,7 +327,7 @@ function channelWide(ch) {
   const k = remember({ k: 'l', id: ch.id, title: ch.title, logo: ch.logo, epg: ch.epg });
   const pct = ch.now ? Math.min(100, Math.max(0, ((Date.now() - ch.now.s) / (ch.now.e - ch.now.s)) * 100)) : 0;
   return `<div class="wide" data-live="${k}" tabindex="0" role="button">
-    <div class="thumb">${ch.logo ? `<img class="contain" src="${esc(ch.logo)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
+    <div class="thumb">${ch.logo ? `<img class="contain" src="${esc(ch.logo)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}
       <div class="play-ov"><span>${I.play}</span></div>${ch.now ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ''}</div>
     <div class="w-title">${esc(ch.now?.title || ch.title)}</div>
     <div class="w-sub">${esc(ch.now ? `${ch.title} · until ${fmtClock(ch.now.e)}` : ch.catName || '')}</div>
@@ -337,7 +338,7 @@ function channelRow(ch) {
   const pct = ch.now ? Math.min(100, Math.max(0, ((Date.now() - ch.now.s) / (ch.now.e - ch.now.s)) * 100)) : 0;
   const qt = ch.qtag ? `<span class="qtag ${/^4K/i.test(ch.qtag) ? 'uhd' : ''}">${esc(ch.qtag)}</span>` : '';
   return `<div class="ch" data-live="${k}" tabindex="0" role="button">
-    <div class="logo">${ch.logo ? `<img src="${esc(ch.logo)}" alt="" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('b'),{textContent:'TV'}))">` : '<b>TV</b>'}</div>
+    <div class="logo">${ch.logo ? `<img src="${esc(ch.logo)}" alt="" loading="lazy" decoding="async" onerror="this.replaceWith(Object.assign(document.createElement('b'),{textContent:'TV'}))">` : '<b>TV</b>'}</div>
     <div style="min-width:0">
       <div class="ch-name">${esc(ch.title)}${qt}</div>
       ${ch.now ? `<div class="ch-now">${esc(ch.now.title)} <em>· ${fmtClock(ch.now.s)}–${fmtClock(ch.now.e)}</em>${ch.next ? ` <em>· Next: ${esc(ch.next.title)}</em>` : ''}</div><div class="ch-prog"><i style="width:${pct}%"></i></div>` : ''}
@@ -382,7 +383,7 @@ async function openManageCw() {
         ? `Next up${it.totalEps ? ` · ${it.watchedEps || 0}/${it.totalEps} eps watched` : ''}`
         : `${Math.round((it.progress || 0) * 100)}% · ${fmtLeft(it.remainingSecs)}${it.totalEps ? ` · ${it.watchedEps || 0}/${it.totalEps} eps` : ''}`;
       return `<div class="cw-mgr-row">
-        <div class="th">${img ? `<img src="${esc(img)}" alt="" loading="lazy">` : ''}${it.progress > 0 ? `<div class="bar"><i style="width:${Math.min(100, Math.round(it.progress * 100))}%"></i></div>` : ''}</div>
+        <div class="th">${img ? `<img src="${esc(img)}" alt="" loading="lazy" decoding="async">` : ''}${it.progress > 0 ? `<div class="bar"><i style="width:${Math.min(100, Math.round(it.progress * 100))}%"></i></div>` : ''}</div>
         <div class="info"><b>${it.pinned ? '📌 ' : ''}${esc(it.title)}</b><small>${esc([it.sub, status].filter(Boolean).join(' · '))}</small></div>
         <div class="acts">
           <button class="btn btn-primary btn-sm" data-m-play="${k}">${I.play}${it.nextUp ? 'Play' : 'Resume'}</button>
@@ -453,12 +454,29 @@ function renderRow(r) {
   return row(r, r.items.map(poster).join(''));
 }
 function wireRows(root = view) {
+  const rows = [];
   for (const w of $$('.row-wrap', root)) {
     const sc = $('.scroller', w); const l = $('.arrow.l', w); const r = $('.arrow.r', w);
-    const upd = () => { l.disabled = sc.scrollLeft < 8; r.disabled = sc.scrollLeft + sc.clientWidth >= sc.scrollWidth - 8; };
+    if (!sc || !l || !r) continue;
+    const upd = () => {
+      const sl = sc.scrollLeft; const cw = sc.clientWidth; const sw = sc.scrollWidth;
+      l.disabled = sl < 8;
+      r.disabled = sl + cw >= sw - 8;
+    };
     l.onclick = () => sc.scrollBy({ left: -sc.clientWidth * 0.85 });
     r.onclick = () => sc.scrollBy({ left: sc.clientWidth * 0.85 });
-    sc.addEventListener('scroll', debounce(upd, 60), { passive: true }); upd();
+    sc.addEventListener('scroll', debounce(upd, 60), { passive: true });
+    rows.push({ sc, l, r });
+  }
+  if (rows.length) {
+    requestAnimationFrame(() => {
+      const states = rows.map(({ sc }) => [sc.scrollLeft, sc.clientWidth, sc.scrollWidth]);
+      for (let i = 0; i < rows.length; i++) {
+        const [sl, cw, sw] = states[i];
+        rows[i].l.disabled = sl < 8;
+        rows[i].r.disabled = sl + cw >= sw - 8;
+      }
+    });
   }
 }
 
@@ -481,7 +499,7 @@ function stopHero() {
 function heroHTML(items) {
   if (!items?.length) return '<div style="height:96px"></div>';
   return `<section class="hero">
-    ${items.map((h, i) => `<div class="hero-slide ${i ? '' : 'on'}"><img src="${esc(h.backdrop)}" alt="" ${i ? 'loading="lazy"' : ''}></div>`).join('')}
+    ${items.map((h, i) => `<div class="hero-slide ${i ? '' : 'on'}"><img src="${esc(h.backdrop)}" alt="" ${i ? 'loading="lazy" decoding="async"' : 'fetchpriority="high" decoding="async"'}></div>`).join('')}
     <div class="hero-info" id="heroInfo"></div>
     ${items.length > 1 ? `<div class="hero-dots">${items.map((_, i) => `<button data-hero="${i}" class="${i ? '' : 'on'}" aria-label="Slide ${i + 1}"></button>`).join('')}</div>` : ''}
   </section>`;
@@ -571,7 +589,7 @@ const spoilerFree = () => localGet('spoilers', '0') === '1';
 function teamHTML(t, f) {
   const showScore = f.state !== 'pre' && !spoilerFree() && t.score !== '' && t.score != null;
   return `<div class="fx-team ${f.state === 'post' && t.winner && !spoilerFree() ? 'win' : ''}">
-    ${t.logo ? `<img src="${esc(t.logo)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : '<span class="fx-nologo"></span>'}
+    ${t.logo ? `<img src="${esc(t.logo)}" alt="" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">` : '<span class="fx-nologo"></span>'}
     <span class="fx-name">${esc(t.short || t.name)}</span>${showScore ? `<b class="fx-score">${esc(t.score)}</b>` : ''}</div>`;
 }
 function fixtureCard(f) {
@@ -1206,7 +1224,7 @@ function fightCardHTML(f) {
   return `<article class="fcard" data-fight-play="${fk}" tabindex="0" role="button">
     <div class="fcard-thumb">
       <div class="fcard-ph">${esc(f.eventNum ? `UFC ${f.eventNum}` : (f.sportLabel || 'UFC'))}</div>
-      ${img ? `<img src="${esc(img)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
+      ${img ? `<img src="${esc(img)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}
       <div class="fcard-badges">${tag}${f.isAnz ? '<span class="fbadge anz">ANZ</span>' : ''}${f.watched ? '<span class="fbadge watched">✓ Watched</span>' : ''}</div>
       ${showProg ? `<div class="bar"><i style="width:${Math.min(100, Math.round(f.progress * 100))}%"></i></div>` : ''}
     </div>
@@ -1242,7 +1260,7 @@ async function pageFights(qs) {
   if (h) FIGHT_ITEMS.set(`f:${h.id}`, h);
   const heroBg = h?.backdrop || h?.poster || '';
   const heroHtml = h ? `<section class="hero" style="min-height:420px;height:min(62vh,560px)">
-    <div class="hero-slide on">${heroBg ? `<img src="${esc(heroBg)}" alt="" onerror="this.remove()">` : ''}</div>
+    <div class="hero-slide on">${heroBg ? `<img src="${esc(heroBg)}" alt="" fetchpriority="high" decoding="async" onerror="this.remove()">` : ''}</div>
     <div class="hero-info">
       <div class="hero-kicker">🥊 Latest UFC PPV Replay · ${cnt.ufc || 0} UFC Events Ready</div>
       <h1 class="hero-title">${esc(h.cleanTitle || h.title)}</h1>
@@ -1355,9 +1373,10 @@ async function pageFights(qs) {
 let radarTab = 'all';
 async function pageRadar() {
   const my = routeGen;
-  const sig = routeAbort?.signal;
-  view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">Release Radar</h1></div><div class="empty">Scanning your followed shows, digital drops &amp; UFC schedule…</div></div>';
-  const d = await api('/api/radar', { signal: sig }).catch(() => null);
+  if (!SWR.get('/api/radar')?.data) {
+    view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">Release Radar</h1></div><div class="empty">Scanning your followed shows, digital drops &amp; UFC schedule…</div></div>';
+  }
+  const d = await apiCached('/api/radar', 120000).catch(() => null);
   if (my !== routeGen) return;
   if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Couldn’t load Release Radar.</div></div>'; return; }
   const cnt = d.counts || {};
@@ -1371,7 +1390,7 @@ async function pageRadar() {
       body += eps.length ? `<div class="radar-grid">${eps.map((e) => {
         const k = e.sid ? remember({ k: 's', id: e.sid, tmdb: e.tmdb, title: e.showTitle, poster: e.poster, backdrop: e.backdrop }) : '';
         return `<div class="radar-card" ${k ? `data-open="${k}" tabindex="0" role="button" style="cursor:pointer"` : ''}>
-          <div class="radar-thumb">${e.poster ? `<img src="${esc(e.poster)}" alt="" loading="lazy">` : ''}</div>
+          <div class="radar-thumb">${e.poster ? `<img src="${esc(e.poster)}" alt="" loading="lazy" decoding="async">` : ''}</div>
           <div>
             <div class="radar-kicker"><span class="rcd-pill ${e.daysUntil <= 0 ? 'ok' : ''}">${esc(fmtDays(e.daysUntil))}</span><span class="rcd-pill muted">S${e.season}:E${e.episode}</span>${e.airDate ? `<span class="muted" style="font-size:12px">${esc(e.airDate)}</span>` : ''}</div>
             <div class="radar-title">${esc(e.showTitle)}</div>
@@ -1405,7 +1424,7 @@ async function pageRadar() {
         const stCls = m.libraryState === '4k' ? 'ok' : m.libraryState === 'cam' ? 'cam' : '';
         const k = m.inLibrary && m.id ? remember({ k: 'm', id: m.id, tmdb: m.tmdb, title: m.title, year: m.year, poster: m.poster, backdrop: m.backdrop }) : '';
         return `<div class="radar-card" ${k ? `data-open="${k}" tabindex="0" role="button" style="cursor:pointer"` : ''}>
-          <div class="radar-thumb">${m.poster ? `<img src="${esc(m.poster)}" alt="" loading="lazy">` : ''}</div>
+          <div class="radar-thumb">${m.poster ? `<img src="${esc(m.poster)}" alt="" loading="lazy" decoding="async">` : ''}</div>
           <div>
             <div class="radar-kicker">
               <span class="rcd-pill ${stCls}">${esc(m.status || m.libraryState)}</span>
@@ -1477,7 +1496,7 @@ async function pageMarathons(slug, qs) {
     const fmtMins = (m) => { const h = Math.floor((m || 0) / 60), r = (m || 0) % 60; return h ? `${h}h ${r}m` : `${r}m`; };
     const nextKey = d.nextUp?.id ? remember(d.nextUp) : '';
     view.innerHTML = `<section class="hero" style="min-height:380px;height:min(54vh,480px)">
-      <div class="hero-slide on">${d.backdrop ? `<img src="${esc(d.backdrop)}" alt="">` : ''}</div>
+      <div class="hero-slide on">${d.backdrop ? `<img src="${esc(d.backdrop)}" alt="" fetchpriority="high" decoding="async">` : ''}</div>
       <div class="hero-info">
         <div class="hero-kicker"><a href="#/marathons" style="color:var(--muted)">← All Marathons</a> · ${d.watchedCount}/${d.availableCount} Watched (${d.pctComplete}%)</div>
         <h1 class="hero-title">${esc(d.icon || '🎬')} ${esc(d.title)}</h1>
@@ -1496,7 +1515,7 @@ async function pageMarathons(slug, qs) {
         const k = it.available ? remember(it) : '';
         return `<div class="mar-step ${it.available ? 'avail' : ''} ${isNext ? 'nextup' : ''} ${it.watched ? 'done' : ''}" ${k ? `data-open="${k}" tabindex="0" role="button"` : ''}>
           <div class="mar-num">${it.index}</div>
-          <div class="mar-step-thumb">${it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy">` : ''}</div>
+          <div class="mar-step-thumb">${it.poster ? `<img src="${esc(it.poster)}" alt="" loading="lazy" decoding="async">` : ''}</div>
           <div style="min-width:0">
             <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap">
               <b>${esc(it.title)}</b>
@@ -1522,9 +1541,9 @@ async function pageMarathons(slug, qs) {
   if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Couldn’t load marathons.</div></div>'; return; }
   const card = (m) => `<a class="mar-card" href="#/marathons/${encodeURIComponent(m.slug)}">
     <div class="mar-hero">
-      ${m.backdrop ? `<img src="${esc(m.backdrop)}" alt="" loading="lazy">` : ''}
+      ${m.backdrop ? `<img src="${esc(m.backdrop)}" alt="" loading="lazy" decoding="async">` : ''}
       <div class="mar-head"><h3>${esc(m.icon || '🎬')} ${esc(m.title)}</h3><p>${esc(m.tagline || '')}</p></div>
-      <div class="mar-posters">${(m.posters || []).slice(0, 4).map((p) => `<img src="${esc(p)}" alt="" loading="lazy">`).join('')}</div>
+      <div class="mar-posters">${(m.posters || []).slice(0, 4).map((p) => `<img src="${esc(p)}" alt="" loading="lazy" decoding="async">`).join('')}</div>
     </div>
     <div class="mar-body">
       <div class="mar-stats">
@@ -1547,9 +1566,10 @@ async function pageMarathons(slug, qs) {
 // ---------------------------------------------------------------- Personal Cinema DNA (#/dna)
 async function pageDna() {
   const my = routeGen;
-  const sig = routeAbort?.signal;
-  view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">Cinema DNA</h1></div><div class="empty">Analyzing your watch history, ratings &amp; filmmakers…</div></div>';
-  const d = await api('/api/dna', { signal: sig }).catch(() => null);
+  if (!SWR.get('/api/dna')?.data) {
+    view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">Cinema DNA</h1></div><div class="empty">Analyzing your watch history, ratings &amp; filmmakers…</div></div>';
+  }
+  const d = await apiCached('/api/dna', 120000).catch(() => null);
   if (my !== routeGen) return;
   if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Couldn’t load Cinema DNA.</div></div>'; return; }
   const maxG = Math.max(1, ...(d.topGenres || []).map((x) => x.pct || x.count || 1));
@@ -1582,8 +1602,8 @@ async function pageDna() {
         ${(d.topPlatforms || []).length ? `<div class="chips" style="margin-top:14px">${d.topPlatforms.map((p) => `<a class="chip sm" href="#/browse?platform=${encodeURIComponent(p.name.toLowerCase().replace(/[^a-z]/g, ''))}">${esc(p.name)} <span class="chip-cnt">${p.count}</span></a>`).join('')}</div>` : ''}
       </div>
       ${(d.topDirectors || []).length || (d.topActors || []).length ? `<div class="dna-panel">
-        ${(d.topDirectors || []).length ? `<h3>Favorite Directors</h3><div class="dna-people" style="margin-bottom:16px">${d.topDirectors.slice(0, 8).map((p) => `<a class="dna-person" href="#/person/${p.id}">${p.photo ? `<img src="${esc(p.photo)}" alt="">` : ''}<span>${esc(p.name)} <small>(${p.count})</small></span></a>`).join('')}</div>` : ''}
-        ${(d.topActors || []).length ? `<h3>Most-Watched Actors</h3><div class="dna-people">${d.topActors.slice(0, 10).map((p) => `<a class="dna-person" href="#/person/${p.id}">${p.photo ? `<img src="${esc(p.photo)}" alt="">` : ''}<span>${esc(p.name)} <small>(${p.count})</small></span></a>`).join('')}</div>` : ''}
+        ${(d.topDirectors || []).length ? `<h3>Favorite Directors</h3><div class="dna-people" style="margin-bottom:16px">${d.topDirectors.slice(0, 8).map((p) => `<a class="dna-person" href="#/person/${p.id}">${p.photo ? `<img src="${esc(p.photo)}" alt="" loading="lazy" decoding="async">` : ''}<span>${esc(p.name)} <small>(${p.count})</small></span></a>`).join('')}</div>` : ''}
+        ${(d.topActors || []).length ? `<h3>Most-Watched Actors</h3><div class="dna-people">${d.topActors.slice(0, 10).map((p) => `<a class="dna-person" href="#/person/${p.id}">${p.photo ? `<img src="${esc(p.photo)}" alt="" loading="lazy" decoding="async">` : ''}<span>${esc(p.name)} <small>(${p.count})</small></span></a>`).join('')}</div>` : ''}
       </div>` : ''}
     </div>
     <div class="rows">${(d.becauseYouLoved || []).map(renderRow).join('')}</div>
@@ -1715,7 +1735,7 @@ async function openTeams(onDone) {
   const draw = () => {
     const f = ($('#teamFilter')?.value || '').toLowerCase();
     $('#teamGrid').innerHTML = teams.filter((t) => !f || t.name.toLowerCase().includes(f)).map((t, i) => `<button class="team ${t.fav ? 'on' : ''}" data-ti="${teams.indexOf(t)}">
-      ${t.logo ? `<img src="${esc(t.logo)}" alt="" loading="lazy">` : ''}<span>${esc(t.name)}</span><i>${t.fav ? I.star : I.starO}</i></button>`).join('') || '<div class="empty">No teams found.</div>';
+      ${t.logo ? `<img src="${esc(t.logo)}" alt="" loading="lazy" decoding="async">` : ''}<span>${esc(t.name)}</span><i>${t.fav ? I.star : I.starO}</i></button>`).join('') || '<div class="empty">No teams found.</div>';
     $$('[data-ti]', modal).forEach((b) => (b.onclick = async () => {
       const t = teams[+b.dataset.ti]; t.fav = !t.fav;
       await post('/api/teams', { team: t, on: t.fav }); invalidateCache('/api/sports', '/api/home'); draw();
@@ -1750,7 +1770,7 @@ async function pageLive() {
     cancelAnimationFrame(chRaf);
     const el = $('#channelList'); if (!el || !el.isConnected) return;
     const strip = recent.length && liveState.group !== 'recent' && !liveState.chFilter.trim()
-      ? `<div class="recent-strip">${recent.slice(0, 8).map((c) => { const k = remember({ k: 'l', id: c.id, title: c.title, logo: c.logo, epg: c.epg }); return `<button class="recent-pill" data-live="${k}" title="${esc(c.now ? `${c.title} · ${c.now.title}` : c.title)}">${c.logo ? `<img src="${esc(c.logo)}" alt="" loading="lazy" onerror="this.remove()">` : ''}<span>${esc(c.title)}</span></button>`; }).join('')}</div>`
+      ? `<div class="recent-strip">${recent.slice(0, 8).map((c) => { const k = remember({ k: 'l', id: c.id, title: c.title, logo: c.logo, epg: c.epg }); return `<button class="recent-pill" data-live="${k}" title="${esc(c.now ? `${c.title} · ${c.now.title}` : c.title)}">${c.logo ? `<img src="${esc(c.logo)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}<span>${esc(c.title)}</span></button>`; }).join('')}</div>`
       : '';
     const q = liveState.chFilter.trim().toLowerCase();
     const list = q
@@ -1802,8 +1822,11 @@ async function pageLive() {
     const el = $('#channelList'); if (!el) return;
     curChs = [];
     if ($('#liveChCnt')) $('#liveChCnt').textContent = '';
-    el.innerHTML = '<div class="loading" style="min-height:200px"><div class="spinner"></div></div>';
-    const chs = await api(`/api/live/channels?cat=${encodeURIComponent(liveState.group || '')}`, { signal: routeAbort?.signal }).catch((e) => { if (isAbort(e)) return null; throw e; });
+    const chUrl = `/api/live/channels?cat=${encodeURIComponent(liveState.group || '')}`;
+    if (!SWR.get(chUrl)?.data) {
+      el.innerHTML = '<div class="loading" style="min-height:200px"><div class="spinner"></div></div>';
+    }
+    const chs = await apiCached(chUrl, 45000).catch((e) => { if (isAbort(e)) return null; throw e; });
     if (!chs || myCh !== chGen || my !== routeGen || !el.isConnected) return;
     curChs = chs;
     CHANNEL_CONTEXT = chs;
@@ -1818,8 +1841,7 @@ let CHANNEL_CONTEXT = [];
 
 async function pageMyList() {
   const my = routeGen;
-  const sig = routeAbort?.signal;
-  const d = await api('/api/mylist', { signal: sig });
+  const d = await apiCached('/api/mylist', 30000);
   if (my !== routeGen) return;
   let html = `<div class="page-pad"><div class="page-head"><h1 class="page-title">My List</h1></div>`;
   if (d.continue.length) html += renderRow({ id: 'continue', title: 'Continue Watching', items: d.continue, style: 'continue' });
@@ -1898,7 +1920,7 @@ async function pageSearch(q) {
     const totalShown = movies.length + series.length + docs.length + anime.length + topicHits.length + live.length + smart.length + people.length + missing.length;
     if (!totalShown) html += '<div class="empty">No matches. Try fewer words, clear filters, or switch to All regions.</div>';
     if (t === 'all' && smart.length) html += `<div class="section-label">Smart results · ${esc(d.smart.label)}</div>${renderCards(smart, mode)}`;
-    if ((t === 'all' || t === 'people') && people.length) html += `<div class="section-label">People (${people.length})</div><div class="people">${people.map((p) => `<a class="person" href="#/person/${p.id}"><img src="${esc(p.photo)}" alt="" loading="lazy"><b>${esc(p.name)}</b><small>${esc(p.dept || '')}</small></a>`).join('')}</div>`;
+    if ((t === 'all' || t === 'people') && people.length) html += `<div class="section-label">People (${people.length})</div><div class="people">${people.map((p) => `<a class="person" href="#/person/${p.id}"><img src="${esc(p.photo)}" alt="" loading="lazy" decoding="async"><b>${esc(p.name)}</b><small>${esc(p.dept || '')}</small></a>`).join('')}</div>`;
     if (t === 'all' && d.fuzzy) html += '<div class="section-label dim-note">Showing close matches for your spelling</div>';
     if ((t === 'all' || t === 'docs') && docs.length) html += `<div class="section-label">Documentaries (${docs.length})</div>${renderCards(t === 'all' ? docs.slice(0, 18) : docs, mode)}`;
     if ((t === 'all' || t === 'anime') && anime.length) html += `<div class="section-label">Anime (${anime.length})</div>${renderCards(t === 'all' ? anime.slice(0, 18) : anime, mode)}`;
@@ -1938,15 +1960,14 @@ const sel = (id, opts, v) => `<select class="sel" id="${id}">${opts.map(([k, l])
 
 async function pageBrowseAll(qs) {
   const my = routeGen;
-  const sig = routeAbort?.signal;
-  GENRES ||= await api('/api/genres', { signal: sig }).catch((e) => { if (isAbort(e)) return null; throw e; });
+  GENRES ||= await apiCached('/api/genres', 300000).catch(() => null);
   if (!GENRES || my !== routeGen) return;
   const p = Object.fromEntries(new URLSearchParams(qs || ''));
   p.kind = ['movie', 'tv', 'all', 'docs', 'anime'].includes(p.kind) ? p.kind : 'movie';
   p.sort ||= 'popular';
   const gsel = new Set((p.g || '').split(',').filter(Boolean));
   const tsel = new Set((p.topic || '').split(',').filter(Boolean));
-  const setRes = await api('/api/settings', { signal: sig }).catch((e) => { if (isAbort(e)) return null; throw e; });
+  const setRes = await apiCached('/api/settings', 120000).catch(() => null);
   if (!setRes || my !== routeGen) return;
   const saved = setRes.savedRows || [];
   resetRouteCleanups();
@@ -2021,7 +2042,10 @@ async function pageBrowseAll(qs) {
   };
   const grid = createCatalogGrid({
     metaSel: '#bMeta', itemsSel: '#bGrid', sentinelSel: '#bMore',
-    fetchPage: (pg, signal) => api(`/api/browse?${new URLSearchParams({ ...curQ, page: pg })}`, { signal }),
+    fetchPage: (pg, signal) => {
+      const bq = new URLSearchParams({ ...curQ, page: pg }).toString();
+      return pg === 0 ? apiCached(`/api/browse?${bq}`, 45000) : api(`/api/browse?${bq}`, { signal });
+    },
     formatMeta: (r) => {
       const f = r.facets || {};
       const stats = [`<b>${(r.total || 0).toLocaleString()}</b> title${r.total === 1 ? '' : 's'}`];
@@ -2047,9 +2071,10 @@ async function pageBrowseAll(qs) {
     if (!name) return;
     const q = params(); delete q.kind;
     await post('/api/saved-rows', { name, kind: p.kind, params: q });
+    invalidateCache('/api/settings');
     toast(`Saved. "${name}" now appears at the top of ${p.kind === 'tv' ? 'Series' : 'Movies'}`); pageBrowseAll(location.hash.split('?')[1]);
   };
-  $$('[data-unsave]').forEach((b) => (b.onclick = async (e) => { e.preventDefault(); await post('/api/saved-rows', { remove: b.dataset.unsave }); pageBrowseAll(location.hash.split('?')[1]); }));
+  $$('[data-unsave]').forEach((b) => (b.onclick = async (e) => { e.preventDefault(); await post('/api/saved-rows', { remove: b.dataset.unsave }); invalidateCache('/api/settings'); pageBrowseAll(location.hash.split('?')[1]); }));
   grid.reset();
 }
 function suggestName(q) {
@@ -2083,7 +2108,7 @@ async function pagePerson(id) {
   const p = await api(`/api/person/${id}`, { signal: sig });
   if (my !== routeGen) return;
   view.innerHTML = `<div class="page-pad"><div class="person-head">
-      ${p.photo ? `<img src="${esc(p.photo)}" alt="">` : ''}
+      ${p.photo ? `<img src="${esc(p.photo)}" alt="" decoding="async">` : ''}
       <div><h1 class="page-title">${esc(p.name)}</h1><div class="dim">${esc(p.dept || '')}${p.born ? ` · born ${esc(p.born.slice(0, 4))}` : ''}</div>
       ${p.bio ? `<p class="bio">${esc(p.bio)}${p.bio.length >= 700 ? '…' : ''}</p>` : ''}</div></div>
     ${p.acting.length ? `<div class="section-label">Acting · ${p.acting.length} in your library</div><div class="grid">${p.acting.map(poster).join('')}</div>` : ''}
@@ -2094,7 +2119,7 @@ async function pagePerson(id) {
 // ---------------------------------------------------------------- franchise (collection) + external titles
 function franchiseCard(it) {
   const k = remember(it);
-  return `<div class="wide" data-open="${k}" tabindex="0" role="button"><div class="thumb">${it.backdrop ? `<img src="${esc(it.backdrop.replace('/w1280/', '/w780/'))}" alt="" loading="lazy" onerror="this.remove()">` : ''}
+  return `<div class="wide" data-open="${k}" tabindex="0" role="button"><div class="thumb">${it.backdrop ? `<img src="${esc(it.backdrop.replace('/w1280/', '/w780/'))}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}
     <div class="franchise-name">${esc(it.title)}</div></div><div class="w-sub">${esc(it.sub || '')}</div></div>`;
 }
 async function openCollection(id) {
@@ -2105,11 +2130,11 @@ async function openCollection(id) {
   const avail = c.items.filter((x) => !x.missing);
   const next = avail.find((x) => !x.watched) || avail[0];
   openModal(`<div class="sheet"><button class="close" aria-label="Close">${I.close}</button>
-    <div class="sheet-hero">${c.backdrop ? `<img src="${esc(c.backdrop)}" alt="">` : ''}<div class="hero-in"><h2>${esc(c.title)}</h2>
+    <div class="sheet-hero">${c.backdrop ? `<img src="${esc(c.backdrop)}" alt="" decoding="async">` : ''}<div class="hero-in"><h2>${esc(c.title)}</h2>
       <div class="btns">${next ? `<button class="btn btn-primary" id="cPlay">${I.play}${avail.indexOf(next) > 0 ? `Continue: ${esc(next.title)}` : 'Play in order'}</button>` : ''}</div></div></div>
     <div class="sheet-section" style="padding-top:10px"><p class="overview" style="margin:0 0 18px;color:var(--muted)">${esc(c.overview)}</p>
       <div class="coll-list">${c.items.map((x, i) => `<div class="coll-item ${x.missing ? 'missing' : ''}" ${x.missing ? '' : `data-open="${remember(x)}" tabindex="0" role="button"`}>
-        <span class="n">${i + 1}</span>${x.poster ? `<img src="${esc(x.poster)}" alt="" loading="lazy">` : '<span class="ph"></span>'}
+        <span class="n">${i + 1}</span>${x.poster ? `<img src="${esc(x.poster)}" alt="" loading="lazy" decoding="async">` : '<span class="ph"></span>'}
         <div><b>${esc(x.title)}</b><small>${x.year || ''}${x.watched ? ' · watched' : ''}${x.missing ? ' · not in your library' : ''}</small></div></div>`).join('')}</div></div></div>`, { keepHistory: true, sameModal: true });
   if ($('#cPlay')) $('#cPlay').onclick = () => quickPlay(next);
 }
@@ -2120,7 +2145,7 @@ async function openExternal(it) {
   if (modal.hidden || myModal !== modalGen) return;
   const when = d.release ? new Date(d.release) : null; const future = when && when > Date.now();
   openModal(`<div class="sheet"><button class="close" aria-label="Close">${I.close}</button>
-    <div class="sheet-hero">${d.backdrop ? `<img src="${esc(d.backdrop)}" alt="">` : ''}<div class="hero-in"><h2>${esc(d.title)}</h2>
+    <div class="sheet-hero">${d.backdrop ? `<img src="${esc(d.backdrop)}" alt="" decoding="async">` : ''}<div class="hero-in"><h2>${esc(d.title)}</h2>
       <div class="btns"><button class="btn ${d.wanted ? 'btn-ghost' : 'btn-accent'}" id="xWant">${d.wanted ? `${I.bellOn}Alert set` : `${I.bell}Notify me when it's available`}</button>
       ${d.trailer ? `<button class="btn btn-ghost" id="xTrailer">${I.film}Trailer</button>` : ''}</div></div></div>
     <div class="sheet-body"><div><div class="meta"><span class="pill">Not in your library${future ? ' yet' : ''}</span>${when ? `<span>${future ? 'Out ' : ''}${when.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })}</span>` : ''}${d.rating ? `<span class="star">★ ${(+d.rating).toFixed(1)}</span>` : ''}</div>
@@ -2151,7 +2176,7 @@ const Peek = (() => {
     el = document.createElement('div'); el.className = 'peek'; el.style.cssText = `left:${left}px;top:${top}px;width:${w}px`;
     const meta = [d.rating ? `<span class="star">★ ${(+d.rating).toFixed(1)}</span>` : '', d.year || '', d.runtime && it.k === 'm' ? runtime(d.runtime) : '', d.seasons ? `${d.seasons} season${d.seasons > 1 ? 's' : ''}` : '', d.uhd ? '<span class="pill uhd">4K</span>' : '', d.watched ? '<span class="pill">Watched</span>' : ''].filter(Boolean).join(' · ');
     const k2 = remember({ ...it, ...d, k: it.k, id: d.id || it.id });
-    el.innerHTML = `<div class="peek-img">${d.backdrop || d.poster ? `<img src="${esc((d.backdrop || d.poster).replace('/w1280/', '/w780/'))}" alt="">` : ''}</div>
+    el.innerHTML = `<div class="peek-img">${d.backdrop || d.poster ? `<img src="${esc((d.backdrop || d.poster).replace('/w1280/', '/w780/'))}" alt="" loading="lazy" decoding="async">` : ''}</div>
       <div class="peek-body"><div class="peek-title">${esc(d.title)}</div><div class="peek-meta">${meta}</div>
       ${d.genres?.length ? `<div class="peek-genres">${d.genres.map(esc).join(' • ')}</div>` : ''}
       <p>${esc(d.overview || '')}</p>
@@ -2163,6 +2188,7 @@ const Peek = (() => {
     requestAnimationFrame(() => el?.classList.add('on'));
   }
   document.addEventListener('mouseover', (e) => {
+    if (document.body.classList.contains('playing')) return;
     const card = e.target.closest('.card[data-open]');
     if (!card) return;
     clearTimeout(hideT);
@@ -2170,9 +2196,9 @@ const Peek = (() => {
     clearTimeout(timer); timer = setTimeout(() => show(card), 650);
   });
   document.addEventListener('mouseout', (e) => { const card = e.target.closest('.card[data-open]'); if (card && !card.contains(e.relatedTarget)) hide(); });
-  window.addEventListener('scroll', () => { el?.remove(); el = null; curKey = null; clearTimeout(timer); }, { passive: true });
   return {
     hide: () => { el?.remove(); el = null; curKey = null; clearTimeout(timer); },
+    onScroll: () => { if (el || curKey !== null || timer) { el?.remove(); el = null; curKey = null; clearTimeout(timer); } },
     prune: () => { if (cache.size > 120) { const drop = cache.size - 80; let i = 0; for (const k of cache.keys()) { cache.delete(k); if (++i >= drop) break; } } },
   };
 })();
@@ -2273,7 +2299,7 @@ async function openConcierge(presetKind = '') {
       const topics = Array.isArray(p.docTopics) && p.docTopics.length ? p.docTopics : (Array.isArray(p.genres) ? p.genres : []);
       const genres = topics.length ? `<div class="cg-genres">${topics.slice(0, 3).map(esc).join(' • ')}</div>` : '';
       return `<article class="cg-card">
-        <div class="cg-thumb">${img ? `<img src="${esc(img.replace('/w1280/', '/w780/'))}" alt="" loading="lazy">` : ''}<div class="cg-badges">${badges}</div></div>
+        <div class="cg-thumb">${img ? `<img src="${esc(img.replace('/w1280/', '/w780/'))}" alt="" loading="lazy" decoding="async">` : ''}<div class="cg-badges">${badges}</div></div>
         <div class="cg-body">
           <h3>${esc(p.title)}</h3>
           <div class="cg-meta">${meta}</div>
@@ -2409,7 +2435,7 @@ async function route() {
     refreshStatusBg();
   }
   if (!STATUS.ready && !document.querySelector('.loading')) loadingScreen();
-  window.scrollTo(0, 0); Peek.hide();
+  Peek.hide();
   const pages = {
     browse: () => pageBrowseAll(qs), person: () => pagePerson(p.split('/')[1]), home: pageHome,
     series: () => pageBrowse('series'), movies: () => pageBrowse('movies'), docs: pageDocs, anime: pageAnime,
@@ -2420,7 +2446,7 @@ async function route() {
   };
   await guard(pages[tab] || pageHome);
   if (myRoute !== routeGen) return;
-  const y = SCROLL.get(location.hash); if (y) requestAnimationFrame(() => window.scrollTo(0, y));
+  window.scrollTo(0, SCROLL.get(location.hash) || 0);
   if (tab === 'home' && !route.prefetched) {
     route.prefetched = true;
     setTimeout(() => {
@@ -2433,9 +2459,77 @@ async function route() {
 }
 const SCROLL = new Map();
 window.addEventListener('hashchange', (e) => { try { SCROLL.set(new URL(e.oldURL).hash, LAST_Y); } catch {} });
-let LAST_Y = 0; window.addEventListener('scroll', () => { LAST_Y = scrollY; }, { passive: true });
+let LAST_Y = 0;
+let navSolid = false;
+const navEl = $('#nav');
+window.addEventListener('scroll', () => {
+  LAST_Y = scrollY;
+  const solid = LAST_Y > 30;
+  if (solid !== navSolid) { navSolid = solid; navEl?.classList.toggle('solid', solid); }
+  Peek.onScroll();
+}, { passive: true });
 window.addEventListener('hashchange', route);
-window.addEventListener('scroll', () => $('#nav').classList.toggle('solid', scrollY > 30), { passive: true });
+
+// Tab & card hover/press SWR prefetch for instant page & detail sheet opening
+const TAB_PREFETCH = {
+  home: [['/api/hero', 60000], ['/api/home', 45000]],
+  browse: [['/api/genres', 300000], ['/api/settings', 120000]],
+  series: [['/api/hero', 60000], ['/api/series', 120000]],
+  movies: [['/api/hero', 60000], ['/api/movies', 120000]],
+  docs: [['/api/docs', 120000]],
+  anime: [['/api/anime', 120000]],
+  '4k': [['/api/showcase', 120000]],
+  fights: [['/api/fights', 120000]],
+  radar: [['/api/radar', 120000]],
+  marathons: [['/api/marathons', 120000]],
+  dna: [['/api/dna', 120000]],
+  specials: [['/api/specials', 120000]],
+  tonight: [['/api/tonight', 60000], ['/api/sports', 45000]],
+  sports: [['/api/sports', 45000]],
+  live: [['/api/live/groups', 120000]],
+  mylist: [['/api/mylist', 30000]],
+};
+function prefetchTab(tab) {
+  const eps = TAB_PREFETCH[tab];
+  if (!eps) return;
+  for (const [url, ttl] of eps) apiCached(url, ttl).catch(() => {});
+}
+for (const navRoot of [$('.tabs', navEl), $('#hubsMenu')]) {
+  if (!navRoot) continue;
+  const onNavHover = (e) => { const a = e.target.closest?.('a[data-tab]'); if (a) prefetchTab(a.dataset.tab); };
+  navRoot.addEventListener('pointerenter', onNavHover, { capture: true, passive: true });
+  navRoot.addEventListener('focusin', onNavHover, { passive: true });
+}
+(() => {
+  let dwellT = 0; let lastCard = null;
+  const prefetchItem = (card) => {
+    const it = ITEMS.get(card?.dataset?.open);
+    if (!it || (it.k !== 'm' && it.k !== 's')) return;
+    apiCached(it.k === 's' ? `/api/series/${it.id}` : `/api/movie/${it.id}`, 60000).catch(() => {});
+  };
+  document.addEventListener('pointerover', (e) => {
+    if (document.body.classList.contains('playing')) return;
+    const card = e.target.closest?.('.card[data-open], .rc[data-open]');
+    if (!card || card === lastCard) return;
+    lastCard = card;
+    clearTimeout(dwellT);
+    dwellT = setTimeout(() => {
+      if (card.isConnected && !document.body.classList.contains('playing')) prefetchItem(card);
+    }, 150);
+  }, { passive: true });
+  document.addEventListener('pointerout', (e) => {
+    const card = e.target.closest?.('.card[data-open], .rc[data-open]');
+    if (card && card === lastCard && !card.contains(e.relatedTarget)) {
+      lastCard = null;
+      clearTimeout(dwellT);
+    }
+  }, { passive: true });
+  document.addEventListener('pointerdown', (e) => {
+    if (document.body.classList.contains('playing')) return;
+    const card = e.target.closest?.('.card[data-open], .rc[data-open]');
+    if (card) { clearTimeout(dwellT); prefetchItem(card); }
+  }, { passive: true });
+})();
 $('#searchInput').addEventListener('input', debounce((e) => {
   const q = e.target.value.trim();
   if (q) {
@@ -2548,7 +2642,7 @@ document.addEventListener('keydown', (e) => {
 async function toggleFav(btn) {
   const it = ITEMS.get(btn.dataset.fav); const on = !btn.classList.contains('on');
   await post('/api/fav', { key: `l:${it.id}`, on, item: { k: 'l', id: it.id, title: it.title, logo: it.logo, epg: it.epg } });
-  invalidateCache('/api/live/groups', '/api/mylist');
+  invalidateCache('/api/live/groups', '/api/live/channels', '/api/mylist');
   btn.classList.toggle('on', on); btn.innerHTML = on ? I.star : I.starO;
   toast(on ? 'Added to favourites' : 'Removed from favourites');
 }
@@ -2632,7 +2726,7 @@ const Cmdk = (() => {
     rows.forEach((r, i) => {
       if (r.sec !== lastSec) { lastSec = r.sec; html += `<div class="cmdk-sec">${esc(r.sec)}</div>`; }
       const ico = r.img
-        ? `<span class="cmdk-ico ${r.contain ? 'contain' : ''}"><img src="${esc(r.img)}" alt="" onerror="this.remove()"></span>`
+        ? `<span class="cmdk-ico ${r.contain ? 'contain' : ''}"><img src="${esc(r.img)}" alt="" loading="lazy" decoding="async" onerror="this.remove()"></span>`
         : `<span class="cmdk-ico">${esc(r.icon || '•')}</span>`;
       html += `<button type="button" class="cmdk-item ${i === selIdx ? 'on' : ''}" data-ci="${i}">
         ${ico}
@@ -2968,12 +3062,14 @@ async function openDetail(it) {
   if (it.k === 'e') return resumeItem(it);
   if (it.k === 'x') return openExternal(it);
   if (it.k === 'c') return openCollection(it.id);
-  openModal(`<div class="sheet"><div class="sheet-hero skel"></div><div style="padding:30px 40px"><div class="skel" style="height:18px;width:60%;border-radius:6px"></div></div></div>`);
+  const detailUrl = it.k === 's' ? `/api/series/${it.id}` : `/api/movie/${it.id}`;
+  const hasWarm = SWR.get(detailUrl)?.data !== undefined;
+  if (!hasWarm) openModal(`<div class="sheet"><div class="sheet-hero skel"></div><div style="padding:30px 40px"><div class="skel" style="height:18px;width:60%;border-radius:6px"></div></div></div>`);
   const myModal = modalGen;
   let d;
-  try { d = await api(it.k === 's' ? `/api/series/${it.id}` : `/api/movie/${it.id}`); }
-  catch (e) { if (myModal === modalGen) closeModal(); return toast(`Couldn't load details: ${e.message}`); }
-  if (modal.hidden || myModal !== modalGen) return;
+  try { d = await apiCached(detailUrl, 60000); }
+  catch (e) { if (!hasWarm && myModal === modalGen) closeModal(); return toast(`Couldn't load details: ${e.message}`); }
+  if ((!hasWarm && modal.hidden) || myModal !== modalGen) return;
   const listKey = `${d.k}:${d.id}`;
   const card = { k: d.k, id: d.id, tmdb: d.tmdb, title: d.title, year: d.year, poster: d.poster, backdrop: d.backdrop, rating: d.rating, uhd: d.uhd };
   const isSeries = d.kind === 'series';
@@ -3001,7 +3097,7 @@ async function openDetail(it) {
 
   openModal(`<div class="sheet">
     <button class="close" aria-label="Close">${I.close}</button>
-    <div class="sheet-hero">${d.backdrop || d.poster ? `<img src="${esc(d.backdrop || d.poster)}" alt="">` : ''}
+    <div class="sheet-hero">${d.backdrop || d.poster ? `<img src="${esc(d.backdrop || d.poster)}" alt="" decoding="async">` : ''}
       <div class="hero-in"><h2>${esc(d.title)}</h2>
         <div class="btns"><button class="btn btn-primary" id="dPlay">${I.play}${esc(playLabel)}</button>
         ${canResume ? '<button class="btn btn-ghost" id="dStartOver">⟲ Start from beginning</button>' : ''}
@@ -3029,7 +3125,7 @@ async function openDetail(it) {
     <div class="sheet-section"><div id="dLens" class="mind-lens-panel"><div class="ml-hd"><div class="ml-hd-l"><span class="ml-title">🧠 Mind Lens · Pre-Watch Briefing</span><span class="muted">Analyzing narrative framing, incentives &amp; substance…</span></div></div><div class="skel" style="height:52px;border-radius:10px"></div></div></div>
     ${isSeries ? `<div class="sheet-section"><h3><span>Episodes <button class="btn btn-ghost btn-sm" id="seasonWatched" style="margin-left:10px">Mark season watched</button></span> ${d.seasons.length > 1 ? `<select class="sel" id="seasonSel">${d.seasons.map((s) => `<option value="${s.n}">${esc(s.name)}</option>`).join('')}</select>` : ''}</h3>${airBanner}<div class="episodes" id="eps"></div></div>` : ''}
     ${d.similar?.length ? `<div class="sheet-section"><h3>More Like This</h3><div class="more-grid">${d.similar.slice(0, 12).map(poster).join('')}</div></div>` : ''}
-  </div>`, { sameModal: true });
+  </div>`, hasWarm ? {} : { sameModal: true });
 
   let variant = d.best ?? d.id;
   const loadLens = async (force = false) => {
@@ -3056,7 +3152,7 @@ async function openDetail(it) {
   };
   $('#dList').onclick = async () => {
     d.inList = !d.inList; await post('/api/list', { key: listKey, on: d.inList, item: card });
-    invalidateCache('/api/mylist', '/api/home');
+    invalidateCache('/api/mylist', '/api/home', detailUrl);
     $('#dList').innerHTML = d.inList ? I.check : I.plus; toast(d.inList ? 'Added to My List' : 'Removed from My List');
   };
   const rateBtn = (v) => async () => {
@@ -3067,11 +3163,12 @@ async function openDetail(it) {
   if ($('#dUp')) { $('#dUp').onclick = rateBtn(1); $('#dDown').onclick = rateBtn(-1); }
   if ($('#dWatched')) $('#dWatched').onclick = async () => {
     d.watched = !d.watched; await post('/api/watched', { mt: isSeries ? 'tv' : 'movie', tmdb: d.tmdb, on: d.watched, title: d.title });
-    invalidateCache('/api/home', '/api/movies', '/api/series', '/api/anime', '/api/docs', '/api/showcase', '/api/marathons');
+    invalidateCache('/api/home', '/api/movies', '/api/series', '/api/anime', '/api/docs', '/api/showcase', '/api/marathons', '/api/browse', detailUrl);
     $('#dWatched').classList.toggle('on', d.watched); toast(d.watched ? 'Marked as watched. It won\u2019t show up in discovery rows' : 'Marked as unwatched');
   };
   if ($('#dFollow')) $('#dFollow').onclick = async () => {
     d.following = !d.following; await post('/api/follow', { sid: d.id, on: d.following, item: card });
+    invalidateCache(detailUrl, '/api/radar');
     $('#dFollow').classList.toggle('on', d.following); $('#dFollow').innerHTML = d.following ? I.bellOn : I.bell;
     if ($('#dAirFollow')) { $('#dAirFollow').textContent = d.following ? '✓ Following' : '🔔 Follow for new episodes'; $('#dAirFollow').disabled = d.following; }
     toast(d.following ? `Following ${d.title}. You'll get an alert when new episodes land` : 'Stopped following');
@@ -3094,16 +3191,19 @@ async function openDetail(it) {
 
   if (isSeries) {
     const flat = d.seasons.flatMap((s) => s.episodes.map((e) => ({ ...e, season: s.n })));
+    const flatMap = new Map(flat.map((x) => [x.id, x]));
     let showSubOnly = false;
     let skipFiller = !!d.skipFiller;
+    let curSn = nu?.season ?? d.seasons[0]?.n;
     const drawEps = (sn) => {
-      const s = d.seasons.find((x) => x.n === +sn) || d.seasons[0]; if (!s) { $('#eps').innerHTML = '<div class="empty">No episodes available.</div>'; return; }
+      curSn = +sn;
+      const s = d.seasons.find((x) => x.n === curSn) || d.seasons[0]; if (!s) { $('#eps').innerHTML = '<div class="empty">No episodes available.</div>'; return; }
       const dubbedEps = d.isAnime ? s.episodes.filter((e) => e.dub !== 'no') : s.episodes;
       const subOnlyEps = d.isAnime ? s.episodes.filter((e) => e.dub === 'no') : [];
       const shown = (showSubOnly ? s.episodes : dubbedEps).filter((e) => !(d.isAnime && skipFiller && e.filler === 'filler'));
       const rowHtml = (e) => `<div class="ep ${e.dub === 'no' ? 'subonly' : ''} ${e.filler === 'filler' ? 'is-filler' : ''}" data-ep="${e.id}" tabindex="0" role="button">
         <div class="n">${e.n}</div>
-        <div class="still">${e.still || d.backdrop ? `<img src="${esc(e.still || d.backdrop)}" alt="" loading="lazy" onerror="this.remove()">` : ''}${e.progress ? `<div class="bar"><i style="width:${Math.round(e.progress * 100)}%"></i></div>` : ''}</div>
+        <div class="still">${e.still || d.backdrop ? `<img src="${esc(e.still || d.backdrop)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}${e.progress ? `<div class="bar"><i style="width:${Math.round(e.progress * 100)}%"></i></div>` : ''}</div>
         <div><div class="t"><span>${e.isNew ? '<span class="new-badge inline">NEW</span> ' : ''}${d.isAnime && e.dub === 'yes' ? '<span class="badge-dub inline">DUB</span>' : ''}${d.isAnime && e.dub === 'no' ? '<span class="pill" style="margin-right:6px">Sub only</span>' : ''}${e.filler === 'filler' ? '<span class="badge-filler inline">FILLER</span>' : e.filler === 'mixed' ? '<span class="badge-mixed inline">MIXED</span>' : ''}${esc(e.title)}</span><small>${[e.aired ? e.aired.slice(0, 10) : '', e.duration ? runtime(Math.round(e.duration / 60)) : ''].filter(Boolean).join(' · ')}</small></div>
         <p>${esc(e.plot)}</p>
         ${d.isAnime && e.dub === 'no' ? `<div style="margin-top:6px"><button class="btn btn-ghost btn-sm ${e.dubWatching ? 'on' : ''}" data-dub-watch="${e.id}" data-sn="${s.n}">${e.dubWatching ? '🔔 Watching for English dub' : '🔔 Notify when dubbed'}</button></div>` : ''}</div></div>`;
@@ -3118,46 +3218,61 @@ async function openDetail(it) {
       if (d.isAnime && unknownCnt > 0) footerParts.push(`<button class="btn btn-ghost btn-sm" id="checkSeasonDubs" style="margin-left:auto" title="Checks a few episodes when nothing is streaming">Verify English dubs (${unknownCnt} unchecked)</button>`);
       const footer = footerParts.length ? `<div class="subonly-toggle">${footerParts.join('')}</div>` : '';
       $('#eps').innerHTML = fillerSummary + (shown.length ? shown.map(rowHtml).join('') : '<div class="empty">No English-dubbed canon episodes available in this season yet.</div>') + footer;
-      $$('[data-dub-watch]', modal).forEach((btn) => (btn.onclick = async (ev) => {
-        ev.stopPropagation();
-        const ep = flat.find((x) => x.id === +btn.dataset.dubWatch); if (!ep) return;
-        const on = !ep.dubWatching;
-        await post('/api/anime/dub-watch', {
-          key: `e:${ep.id}`, kind: 'series', id: ep.id, sid: d.id, season: ep.season, epNum: ep.n,
-          ext: ep.ext, title: d.title, sub: `S${ep.season}:E${ep.n} · ${ep.title}`, on,
-        }).catch((err) => toast(err.message));
-        ep.dubWatching = on;
-        btn.classList.toggle('on', on);
-        btn.textContent = on ? '🔔 Watching for English dub' : '🔔 Notify when dubbed';
-        toast(on ? `We'll alert you the moment ${d.title} S${ep.season}:E${ep.n} gets an English dub` : 'Removed dub alert');
-      }));
-      if ($('#optSkipFiller')) $('#optSkipFiller').onchange = (ev) => {
+    };
+    const epsHost = $('#eps');
+    if (epsHost) {
+      epsHost.onchange = (ev) => {
+        if (ev.target.id !== 'optSkipFiller') return;
         skipFiller = ev.target.checked; d.skipFiller = skipFiller;
         post('/api/prefs', { skipFiller }).catch(() => {});
         toast(skipFiller ? 'Skipping anime filler episodes' : 'Showing all episodes including filler');
-        drawEps(sn);
+        drawEps(curSn);
       };
-      $$('[data-ep]', modal).forEach((el) => (el.onclick = () => {
-        const ep = flat.find((x) => x.id === +el.dataset.ep);
-        playEpisode(d, flat, ep, ep.progress < 0.94 ? ep.resume : 0, { allowSubOnly: ep.dub === 'no' });
-      }));
-      if ($('#toggleSubOnly')) $('#toggleSubOnly').onclick = () => { showSubOnly = !showSubOnly; drawEps(sn); };
-      if ($('#checkSeasonDubs')) $('#checkSeasonDubs').onclick = async (ev) => {
-        const btn = ev.currentTarget; btn.disabled = true; btn.textContent = 'Checking dubs…';
-        try {
-          const r = await post(`/api/anime/check-series/${d.id}`, { season: s.n });
-          if (r.checked > 0) {
-            toast(`Checked ${r.checked} ep${r.checked === 1 ? '' : 's'}: ${r.dubbed} English dub, ${r.subOnly} sub-only`);
-            return openDetail({ k: 's', id: d.id, title: d.title });
+      epsHost.onclick = async (ev) => {
+        const dubBtn = ev.target.closest('[data-dub-watch]');
+        if (dubBtn) {
+          ev.stopPropagation();
+          const ep = flatMap.get(+dubBtn.dataset.dubWatch); if (!ep) return;
+          const on = !ep.dubWatching;
+          await post('/api/anime/dub-watch', {
+            key: `e:${ep.id}`, kind: 'series', id: ep.id, sid: d.id, season: ep.season, epNum: ep.n,
+            ext: ep.ext, title: d.title, sub: `S${ep.season}:E${ep.n} · ${ep.title}`, on,
+          }).catch((err) => toast(err.message));
+          ep.dubWatching = on;
+          invalidateCache(detailUrl);
+          dubBtn.classList.toggle('on', on);
+          dubBtn.textContent = on ? '🔔 Watching for English dub' : '🔔 Notify when dubbed';
+          toast(on ? `We'll alert you the moment ${d.title} S${ep.season}:E${ep.n} gets an English dub` : 'Removed dub alert');
+          return;
+        }
+        if (ev.target.closest('#toggleSubOnly')) { showSubOnly = !showSubOnly; drawEps(curSn); return; }
+        const chkBtn = ev.target.closest('#checkSeasonDubs');
+        if (chkBtn) {
+          const s = d.seasons.find((x) => x.n === curSn) || d.seasons[0];
+          const unknownCnt = d.isAnime && s ? s.episodes.filter((e) => !e.dub || e.dub === 'unknown').length : 0;
+          chkBtn.disabled = true; chkBtn.textContent = 'Checking dubs…';
+          try {
+            const r = await post(`/api/anime/check-series/${d.id}`, { season: s.n });
+            if (r.checked > 0) {
+              invalidateCache(detailUrl);
+              toast(`Checked ${r.checked} ep${r.checked === 1 ? '' : 's'}: ${r.dubbed} English dub, ${r.subOnly} sub-only`);
+              return openDetail({ k: 's', id: d.id, title: d.title });
+            }
+            toast('Season dubs already checked');
+            chkBtn.remove();
+          } catch (err) {
+            toast(err.message || 'Could not check dubs right now');
+            chkBtn.disabled = false; chkBtn.textContent = `Verify English dubs (${unknownCnt} unchecked)`;
           }
-          toast('Season dubs already checked');
-          btn.remove();
-        } catch (err) {
-          toast(err.message || 'Could not check dubs right now');
-          btn.disabled = false; btn.textContent = `Verify English dubs (${unknownCnt} unchecked)`;
+          return;
+        }
+        const epEl = ev.target.closest('[data-ep]');
+        if (epEl) {
+          const ep = flatMap.get(+epEl.dataset.ep); if (!ep) return;
+          playEpisode(d, flat, ep, ep.progress < 0.94 ? ep.resume : 0, { allowSubOnly: ep.dub === 'no' });
         }
       };
-    };
+    }
     const startSeason = nu?.season ?? d.seasons[0]?.n;
     $('#seasonWatched').onclick = async () => {
       const sn = +($('#seasonSel')?.value ?? startSeason); const s = d.seasons.find((x) => x.n === sn); if (!s) return;
@@ -3170,7 +3285,8 @@ async function openDetail(it) {
         on: !allDone,
         item: { k: 'e', sid: d.id, title: d.title, poster: d.poster, backdrop: d.backdrop },
       });
-      s.episodes.forEach((e) => (e.progress = allDone ? 0 : 1)); drawEps(sn);
+      invalidateCache(detailUrl, '/api/home', '/api/mylist');
+      s.episodes.forEach((e) => { e.progress = allDone ? 0 : 1; const fe = flatMap.get(e.id); if (fe) fe.progress = e.progress; }); drawEps(sn);
       toast(allDone ? `${s.name} marked unwatched` : `${s.name} marked watched`);
     };
     if ($('#seasonSel')) { $('#seasonSel').value = startSeason; $('#seasonSel').onchange = (e) => drawEps(e.target.value); }
@@ -3243,13 +3359,15 @@ function playEpisode(d, flat, ep, resume, extra = {}) {
   const idx = flat.findIndex((x) => x.id === ep.id);
   const nxt = flat.slice(idx + 1).find((x) => (!d.isAnime || x.dub !== 'no') && (!d.isAnime || !d.skipFiller || x.filler !== 'filler')) || null;
   const prv = idx > 0 ? [...flat.slice(0, idx)].reverse().find((x) => (!d.isAnime || x.dub !== 'no') && (!d.isAnime || !d.skipFiller || x.filler !== 'filler')) || null : null;
+  const nextObj = nxt ? { id: nxt.id, ext: nxt.ext || '', sid: d.id, season: nxt.season, epn: nxt.n, epNum: nxt.n, rawN: nxt.rawN ?? nxt.n, label: `S${nxt.season}:E${nxt.n} · ${nxt.title}`, still: nxt.still, go: () => playEpisode(d, flat, nxt, nxt.progress < 0.94 ? nxt.resume : 0, { _alts: nextObj._alts || nxt._alts || null }) } : null;
   Player.open({
     kind: 'series', id: ep.id, ext: ep.ext, sid: d.id, season: ep.season, epn: ep.n, epNum: ep.n, rawN: ep.rawN ?? ep.n, abs: ep.abs || 0, title: d.title, seriesTitle: d.title, sub: `S${ep.season}:E${ep.n} · ${ep.title}`,
     resume: resume || 0, duration: ep.duration || 0, isAnime: !!d.isAnime, allowSubOnly: !!extra.allowSubOnly,
     progressKey: `e:${ep.id}`, key: `e:${ep.id}`, tmdb: d.tmdb, imdb: d.imdb || '', extSub: ep.extSub || null, historyKind: 's', historyTitle: d.title,
     item: { k: 'e', id: ep.id, sid: d.id, title: d.title, sub: `S${ep.season}:E${ep.n} · ${ep.title}`, backdrop: ep.still || d.backdrop, poster: d.poster },
     prev: prv ? { label: `S${prv.season}:E${prv.n} · ${prv.title}`, go: () => playEpisode(d, flat, prv, 0) } : null,
-    next: nxt ? { id: nxt.id, ext: nxt.ext || '', sid: d.id, season: nxt.season, epn: nxt.n, epNum: nxt.n, rawN: nxt.rawN ?? nxt.n, label: `S${nxt.season}:E${nxt.n} · ${nxt.title}`, still: nxt.still, go: () => playEpisode(d, flat, nxt, nxt.progress < 0.94 ? nxt.resume : 0) } : null,
+    next: nextObj,
+    _alts: extra._alts || ep._alts || null,
     detail: d, flatEps: flat, epObj: ep,
   });
 }
@@ -3343,42 +3461,47 @@ const Player = (() => {
   let abLoop = { a: null, b: null };
   let sleepMode = null; let sleepEndAt = 0; let sleepInterval = null; let sleepBaseVol = null;
   let miniFloat = false;
+  let dispSettlePromise = null;
+  let lastWakeArmAt = 0;
+  let ui = {};
 
   const stageHost = () => $('#pStage', el) || el;
-  const brStackHost = () => $('#pBrStack', el) || stageHost();
+  const brStackHost = () => ui.pBrStack || $('#pBrStack', el) || stageHost();
   const canDock = () => !!(o && !o.live && !o.catchup && o.kind !== 'catchup');
   const isDockOpen = () => !!(canDock() && el.scrollTop > 120);
   const mpvCtl = (cmd, v) => post('/api/mpv/control', v === undefined ? { cmd } : { cmd, v }).catch(() => {});
   const focusPlayer = () => { if (!el.hidden) { try { el.focus({ preventScroll: true }); } catch {} } };
   const volIcon = (v, muted) => (muted || v <= 0.001 ? I.mute : v < 0.5 ? I.volLow : I.vol);
   function showOsd(text, iconHtml = '') {
-    const box = $('.p-osd-center', el); if (!box) return;
+    const box = ui.osdCenter || (ui.osdCenter = $('.p-osd-center', el)); if (!box) return;
     box.innerHTML = (iconHtml ? `<span class="osd-ico">${iconHtml}</span>` : '') + (text ? `<span>${esc(text)}</span>` : '');
     box.classList.toggle('icon-only', !text && !!iconHtml);
-    box.classList.remove('on'); void box.offsetWidth; box.classList.add('on');
+    if (!box.classList.contains('on')) box.classList.add('on');
     clearTimeout(osdTimer);
     osdTimer = setTimeout(() => box.classList.remove('on'), text ? 1050 : 650);
   }
   function showVolOsd() {
-    const box = $('.p-osd-vol', el); if (!box || (!video && !casting)) return;
+    const box = ui.osdVol || (ui.osdVol = $('.p-osd-vol', el)); if (!box || (!video && !casting)) return;
     const rawV = casting ? (casting.vol ?? 1) : video.volume;
     const isMuted = casting ? !!casting.muted : video.muted;
     const muted = isMuted || rawV <= 0.001;
     const pct = muted ? 0 : Math.round(rawV * 100);
     box.innerHTML = `<span class="osd-ico">${volIcon(rawV, isMuted)}</span><div class="osd-vbar"><i style="width:${pct}%"></i></div><span class="osd-vpct">${muted ? 'Muted' : `${pct}%`}</span>`;
-    box.classList.add('on');
+    if (!box.classList.contains('on')) box.classList.add('on');
     clearTimeout(volOsdTimer);
     volOsdTimer = setTimeout(() => box.classList.remove('on'), 1150);
   }
   function showSeekOsd(dir, accumSecs, targetSec, customSub) {
     const side = dir < 0 ? 'left' : 'right';
     const other = dir < 0 ? 'right' : 'left';
-    const box = $(`.p-osd-seek.${side}`, el); if (!box) return;
-    $(`.p-osd-seek.${other}`, el)?.classList.remove('on');
+    const box = side === 'left' ? (ui.osdSeekL || (ui.osdSeekL = $('.p-osd-seek.left', el))) : (ui.osdSeekR || (ui.osdSeekR = $('.p-osd-seek.right', el)));
+    if (!box) return;
+    const otherBox = other === 'left' ? (ui.osdSeekL || $('.p-osd-seek.left', el)) : (ui.osdSeekR || $('.p-osd-seek.right', el));
+    otherBox?.classList.remove('on');
     const abs = Math.round(Math.abs(accumSecs));
     const sub = o?.spoilerFree ? '' : customSub ? customSub : (targetSec != null && duration ? `${fmtTime(targetSec)} / ${fmtTime(duration)}` : '');
     box.innerHTML = `<div class="osd-sval">${dir < 0 ? `« −${abs}s` : `+${abs}s »`}</div>${sub ? `<div class="osd-ssub">${esc(sub)}</div>` : ''}`;
-    box.classList.remove('on'); void box.offsetWidth; box.classList.add('on');
+    if (!box.classList.contains('on')) box.classList.add('on');
     clearTimeout(box._t);
     box._t = setTimeout(() => box.classList.remove('on'), 850);
   }
@@ -3387,11 +3510,21 @@ const Player = (() => {
     const rawV = casting ? (casting.vol ?? 1) : video.volume;
     const isMuted = casting ? !!casting.muted : video.muted;
     const eff = isMuted ? 0 : rawV;
-    const mb = $('#pMute', el); if (mb) mb.innerHTML = volIcon(rawV, isMuted);
-    const sl = $('#pVol', el);
+    const muteKey = (isMuted || rawV <= 0.001) ? 0 : rawV < 0.5 ? 1 : 2;
+    const mb = ui.pMute || $('#pMute', el);
+    if (mb && muteKey !== ui.lastMuteKey) {
+      ui.lastMuteKey = muteKey;
+      mb.innerHTML = volIcon(rawV, isMuted);
+    }
+    const sl = ui.pVol || $('#pVol', el);
     if (sl) {
-      sl.value = String(Math.round(eff * 100) / 100);
-      sl.style.setProperty('--vol-pct', `${Math.round(eff * 100)}%`);
+      const valStr = String(Math.round(eff * 100) / 100);
+      if (sl.value !== valStr) sl.value = valStr;
+      const pctStr = `${Math.round(eff * 100)}%`;
+      if (ui.lastVolPct !== pctStr) {
+        ui.lastVolPct = pctStr;
+        sl.style.setProperty('--vol-pct', pctStr);
+      }
     }
   }
   function sendCastVol(v, immediate = false) {
@@ -3712,8 +3845,8 @@ const Player = (() => {
     return '';
   }
   function updateBufferedBar() {
-    const bufEl = $('#pSeek .buf', el);
-    const spEl = $('#pSeek .buf-spool', el);
+    const bufEl = ui.pBuf || $('#pSeek .buf', el);
+    const spEl = ui.pSpool || $('#pSeek .buf-spool', el);
     if (!video || !o || o.live || !duration) return;
     try {
       const curT = video.currentTime || 0;
@@ -3723,26 +3856,64 @@ const Player = (() => {
       }
       const absEnd = mseActive ? endT : (endT > 0 ? offset + endT : 0);
       if (bufEl) {
-        const pct = Math.max(0, Math.min(100, (absEnd / duration) * 100));
-        bufEl.style.width = pct + '%';
+        const frac = Math.max(0, Math.min(1, absEnd / duration));
+        const q = Math.round(frac * 2000);
+        if (q !== ui.lastBufQ) {
+          ui.lastBufQ = q;
+          bufEl.style.transform = `scaleX(${frac.toFixed(4)})`;
+        }
       }
       if (spEl) {
         const p = pos();
         const spEnd = spoolEof ? duration : (spoolAheadSecs > 0 ? Math.min(duration, Math.max(absEnd, p + spoolAheadSecs)) : absEnd);
-        const spPct = Math.max(0, Math.min(100, (spEnd / duration) * 100));
-        spEl.style.width = spPct + '%';
+        const spFrac = Math.max(0, Math.min(1, spEnd / duration));
+        const sq = Math.round(spFrac * 2000);
+        if (sq !== ui.lastSpoolQ) {
+          ui.lastSpoolQ = sq;
+          spEl.style.transform = `scaleX(${spFrac.toFixed(4)})`;
+        }
       }
     } catch {}
   }
   function renderTimeText(p) {
-    const tm = $('#pTime', el); if (!tm || !o || o.live) return;
+    const tm = ui.pTime || $('#pTime', el); if (!tm || !o || o.live) return;
+    const pSec = Math.max(0, Math.floor(p));
     if (duration) {
-      const rem = Math.max(0, duration - p);
+      const dSec = Math.max(0, Math.floor(duration));
+      const rem = Math.max(0, dSec - pSec);
       const endTs = Date.now() + (rem / (playRate || 1)) * 1000;
-      const main = showRem ? `${fmtTime(p)} / −${fmtTime(rem)}` : `${fmtTime(p)} / ${fmtTime(duration)}`;
-      tm.innerHTML = `${main}<span class="ends-at"> · Ends ${fmtClock(endTs)}</span>`;
+      const endMin = Math.floor(endTs / 60000);
+      if (!ui.pTimeMainNode || ui.pTimeMainNode.parentNode !== tm) {
+        tm.textContent = '';
+        ui.pTimeMainNode = document.createTextNode('');
+        ui.pTimeEndsSpan = document.createElement('span');
+        ui.pTimeEndsSpan.className = 'ends-at';
+        ui.pTimeEndsNode = document.createTextNode('');
+        ui.pTimeEndsSpan.appendChild(ui.pTimeEndsNode);
+        tm.appendChild(ui.pTimeMainNode);
+        tm.appendChild(ui.pTimeEndsSpan);
+        ui.lastTimeKey = null;
+        ui.lastEndMin = -1;
+      }
+      const tKey = `${pSec}|${dSec}|${showRem ? 1 : 0}`;
+      if (tKey !== ui.lastTimeKey) {
+        ui.lastTimeKey = tKey;
+        ui.pTimeMainNode.nodeValue = showRem ? `${fmtTime(pSec)} / −${fmtTime(rem)}` : `${fmtTime(pSec)} / ${fmtTime(dSec)}`;
+      }
+      if (endMin !== ui.lastEndMin) {
+        ui.lastEndMin = endMin;
+        ui.pTimeEndsNode.nodeValue = ` · Ends ${fmtClock(endTs)}`;
+      }
     } else {
-      tm.textContent = fmtTime(p);
+      if (pSec !== ui.lastTimeKey) {
+        ui.lastTimeKey = pSec;
+        if (ui.pTimeMainNode && ui.pTimeMainNode.parentNode === tm) {
+          ui.pTimeMainNode.nodeValue = fmtTime(pSec);
+          if (ui.pTimeEndsNode) ui.pTimeEndsNode.nodeValue = '';
+        } else {
+          tm.textContent = fmtTime(pSec);
+        }
+      }
     }
   }
 
@@ -3756,7 +3927,8 @@ const Player = (() => {
   function src(extra = {}) {
     const a = cur();
     const tVal = extra.t !== undefined ? extra.t : offset;
-    const q = new URLSearchParams({ t: Math.floor(tVal), a: audio });
+    const tParam = tVal > 0 && (tVal % 1) ? Number(tVal.toFixed(2)) : Math.floor(tVal);
+    const q = new URLSearchParams({ t: tParam, a: audio });
     const ext = a.id === o.id ? o.ext : a.ext; if (ext) q.set('ext', ext);
     if (o.kind === 'series' && o.sid && a.id === o.id) q.set('sid', o.sid);
     if (o.catchup) { const exactT = Math.max(0, Math.floor(tVal)); q.set('t', exactT); q.set('cs', o.catchup.cs); q.set('dur', o.catchup.dur); }
@@ -4001,6 +4173,8 @@ const Player = (() => {
       const fg = ++fetchGen;
       mseTarget = targetSec;
       const myCtrl = new AbortController(); ctrl = myCtrl;
+      const fetchPromise = fetch(src({ t: targetSec, mse: true }), { signal: myCtrl.signal });
+      fetchPromise.catch(() => {});
       let ftyp = null; let moov = null; let pendingMoof = null;
       let startSec = targetSec; let firstMoofDone = false; let initDone = false;
       // Frame-accurate seek landing: ffmpeg -noaccurate_seek starts at the keyframe BEFORE targetSec
@@ -4009,24 +4183,54 @@ const Player = (() => {
       let exactSeekGoal = (!splice && targetSec > 0.5) ? targetSec : null;
       let playbackStarted = false;
       let exactStartMs = 0;
-      let buf = new Uint8Array(0); let bufLen = 0;
+      let lastBufBarAt = 0;
+      let buf = new Uint8Array(256 * 1024); let bufHead = 0; let bufTail = 0;
 
       const appendBytes = (chunk) => {
-        if (bufLen + chunk.length > buf.length) {
-          const next = new Uint8Array(Math.max(buf.length * 2, bufLen + chunk.length, 256 * 1024));
-          next.set(buf.subarray(0, bufLen), 0);
-          buf = next;
+        const liveLen = bufTail - bufHead;
+        if (bufTail + chunk.length > buf.length) {
+          if (bufHead > 0 && (bufHead >= (buf.length >>> 1) || liveLen + chunk.length <= buf.length)) {
+            if (liveLen > 0) buf.copyWithin(0, bufHead, bufTail);
+            bufHead = 0;
+            bufTail = liveLen;
+          }
+          if (bufTail + chunk.length > buf.length) {
+            const next = new Uint8Array(Math.max(buf.length * 2, liveLen + chunk.length, 256 * 1024));
+            if (liveLen > 0) next.set(buf.subarray(bufHead, bufTail), 0);
+            buf = next;
+            bufHead = 0;
+            bufTail = liveLen;
+          }
         }
-        buf.set(chunk, bufLen); bufLen += chunk.length;
+        buf.set(chunk, bufTail);
+        bufTail += chunk.length;
       };
       const consume = (n) => {
-        if (n >= bufLen) { bufLen = 0; return; }
-        buf.copyWithin(0, n, bufLen); bufLen -= n;
+        bufHead += n;
+        if (bufHead >= bufTail) {
+          bufHead = 0;
+          bufTail = 0;
+        } else if (bufHead >= (buf.length >>> 1)) {
+          const liveLen = bufTail - bufHead;
+          buf.copyWithin(0, bufHead, bufTail);
+          bufHead = 0;
+          bufTail = liveLen;
+        }
+      };
+      const startPlayWhenSettled = () => {
+        if (keepPaused) { video?.pause(); return; }
+        if (dispSettlePromise) {
+          dispSettlePromise.then(() => {
+            if (fg === fetchGen && o === me && video && !keepPaused) video.play().catch(() => {});
+          });
+        } else {
+          video?.play().catch(() => {});
+        }
       };
 
       try {
         await ensureOpen();
-        if (fg !== fetchGen || o !== me) return;
+        if (fg !== fetchGen || o !== me || lg !== loadGen) return;
         if (sb && !splice) {
           await enqueue(async () => {
             if (fg !== fetchGen || !sb || !ms || ms.readyState !== 'open') return;
@@ -4042,7 +4246,8 @@ const Player = (() => {
             } catch {}
           });
         }
-        let res = await fetch(src({ t: targetSec, mse: true }), { signal: myCtrl.signal });
+        if (fg !== fetchGen || o !== me || lg !== loadGen) return;
+        let res = await fetchPromise;
         let transientTries = 0;
         while (!res.ok && (res.status === 409 || res.status === 502 || res.status === 503 || res.status === 429) && transientTries < 1) {
           if (myCtrl.signal.aborted || fg !== fetchGen || o !== me) return;
@@ -4078,7 +4283,7 @@ const Player = (() => {
                   video.currentTime = Math.max(bs, Math.min(be - 0.05, Math.max(startSec, targetSec)));
                 }
               } catch {}
-              if (!keepPaused) video.play().catch(() => {}); else video.pause();
+              startPlayWhenSettled();
             }
             // Stream ended: if well before film end, reconnect seamlessly from buffered end
             const end = video?.buffered?.length ? video.buffered.end(video.buffered.length - 1) : pos();
@@ -4094,51 +4299,70 @@ const Player = (() => {
           }
           appendBytes(value);
 
-          // Extract complete top-level MP4 boxes
-          let off = 0;
-          while (bufLen - off >= 8) {
+          // Extract complete top-level MP4 boxes, batching contiguous moof+mdat pairs into one slice
+          let off = bufHead;
+          let batchStart = -1;
+          let batchEnd = -1;
+          const chunkOps = [];
+          const flushBatch = () => {
+            if (batchStart >= 0 && batchEnd > batchStart) {
+              chunkOps.push({ kind: 'seg', bytes: buf.slice(batchStart, batchEnd), s0: startSec });
+              batchStart = -1;
+              batchEnd = -1;
+            }
+          };
+
+          while (bufTail - off >= 8) {
             let sz = u32(buf, off); let h = 8;
             if (sz === 1) {
-              if (bufLen - off < 16) break;
+              if (bufTail - off < 16) break;
               sz = u32(buf, off + 8) * 4294967296 + u32(buf, off + 12); h = 16;
             }
-            if (sz < h || bufLen - off < sz) break;
+            if (sz < h || bufTail - off < sz) break;
             const typ = str4(buf, off + 4);
-            const box = buf.slice(off, off + sz);
-            off += sz;
 
+            if (typ === 'moof' && !pendingMoof) {
+              const nOff = off + sz;
+              if (bufTail - nOff >= 8) {
+                let nsz = u32(buf, nOff); let nh = 8;
+                if (nsz === 1) {
+                  if (bufTail - nOff >= 16) { nsz = u32(buf, nOff + 8) * 4294967296 + u32(buf, nOff + 12); nh = 16; }
+                  else nsz = 0;
+                }
+                if (nsz >= nh && bufTail - nOff >= nsz && str4(buf, nOff + 4) === 'mdat') {
+                  if (batchStart < 0) batchStart = off;
+                  batchEnd = nOff + nsz;
+                  off = nOff + nsz;
+                  continue;
+                }
+              }
+              flushBatch();
+              pendingMoof = buf.slice(off, off + sz);
+              off += sz;
+              continue;
+            }
+
+            if (typ === 'mdat' && pendingMoof) {
+              flushBatch();
+              chunkOps.push({ kind: 'seg', bytes: concat(pendingMoof, buf.subarray(off, off + sz)), s0: startSec });
+              pendingMoof = null;
+              off += sz;
+              continue;
+            }
+
+            flushBatch();
             if (typ === 'ftyp') {
-              ftyp = box;
+              ftyp = buf.slice(off, off + sz);
             } else if (typ === 'moov') {
-              moov = box;
+              moov = buf.slice(off, off + sz);
               const nextMime = parseCodecs(moov);
               if (!nextMime || !MediaSource.isTypeSupported(nextMime)) {
                 throw Object.assign(new Error('unsupported-mse-codec'), { fallback: true });
               }
               const initSeg = ftyp ? concat(ftyp, moov) : moov;
-              await enqueue(async () => {
-                if (fg !== fetchGen || !ms || ms.readyState !== 'open') return;
-                if (!sb) {
-                  sb = ms.addSourceBuffer(nextMime);
-                  sb.mode = 'segments';
-                  mime = nextMime;
-                } else if (nextMime !== mime) {
-                  await waitUpdate(sb);
-                  if (typeof sb.changeType === 'function') {
-                    sb.changeType(nextMime);
-                    mime = nextMime;
-                  } else {
-                    throw Object.assign(new Error('no-changetype'), { fallback: true });
-                  }
-                }
-                await appendSeg(initSeg, fg, null, true, null);
-                if (duration > 0 && ms && ms.readyState === 'open') {
-                  try { await waitUpdate(sb); if (!Number.isFinite(ms.duration) || Math.abs(ms.duration - duration) > 2) ms.duration = duration; } catch {}
-                }
-                initDone = true;
-              });
-            } else if (typ === 'free' && sz >= 20 && str4(box, 8) === 'TVST') {
-              const dv = new DataView(box.buffer, box.byteOffset + 12, 8);
+              chunkOps.push({ kind: 'init', initSeg, nextMime });
+            } else if (typ === 'free' && sz >= 20 && str4(buf, off + 8) === 'TVST') {
+              const dv = new DataView(buf.buffer, buf.byteOffset + off + 12, 8);
               const val = dv.getFloat64(0, false);
               if (Number.isFinite(val)) {
                 const s0 = Math.max(0, val);
@@ -4149,79 +4373,111 @@ const Player = (() => {
                 rebuildCues();
               }
             } else if (typ === 'moof') {
-              pendingMoof = box;
-            } else if (typ === 'mdat' && pendingMoof) {
-              const seg = concat(pendingMoof, box);
-              pendingMoof = null;
-              const isFirst = !firstMoofDone;
-              firstMoofDone = true;
-              if (isFirst) exactStartMs = performance.now();
-              const tsOff = isFirst ? startSec : null;
-              const spAt = (isFirst && splice) ? Math.max(startSec, (video?.currentTime || 0) + 0.5) : null;
-              await enqueue(async () => {
-                if (fg !== fetchGen || !initDone) return;
-                await appendSeg(seg, fg, tsOff, false, spAt);
-                if (!playbackStarted && video && fg === fetchGen && o === me) {
-                  if (splice) {
-                    playbackStarted = true;
-                    if (!keepPaused) video.play().catch(() => {});
-                    else video.pause();
-                  } else {
-                    const seekGoal = exactSeekGoal ?? Math.max(startSec, targetSec);
-                    let bs = startSec; let be = startSec;
-                    try {
-                      if (video.buffered.length) {
-                        for (let bi = video.buffered.length - 1; bi >= 0; bi--) {
-                          if (video.buffered.start(bi) <= Math.max(startSec, seekGoal) + 2) {
-                            bs = video.buffered.start(bi); be = video.buffered.end(bi); break;
-                          }
-                        }
-                        if (be <= bs) {
-                          bs = video.buffered.start(video.buffered.length - 1);
-                          be = video.buffered.end(video.buffered.length - 1);
-                        }
-                      }
-                    } catch {}
-                    const hasBuf = video.buffered.length > 0 && be > bs + 0.05;
-                    const reachedExact = hasBuf && (exactSeekGoal === null || be >= exactSeekGoal + 0.1 || (performance.now() - exactStartMs > 1200));
-                    if (reachedExact) {
-                      playbackStarted = true;
-                      exactSeekGoal = null;
-                      try {
-                        video.currentTime = Math.max(bs + 0.01, Math.min(be - 0.05, seekGoal));
-                      } catch {}
-                      if (!keepPaused) video.play().catch(() => {});
-                      else video.pause();
+              pendingMoof = buf.slice(off, off + sz);
+            }
+            off += sz;
+          }
+          flushBatch();
+          if (off > bufHead) consume(off - bufHead);
+
+          if (chunkOps.length) {
+            await enqueue(async () => {
+              let appendedSeg = false;
+              for (const op of chunkOps) {
+                if (fg !== fetchGen || !ms || ms.readyState !== 'open') return;
+                if (op.kind === 'init') {
+                  if (!sb) {
+                    sb = ms.addSourceBuffer(op.nextMime);
+                    sb.mode = 'segments';
+                    mime = op.nextMime;
+                  } else if (op.nextMime !== mime) {
+                    await waitUpdate(sb);
+                    if (typeof sb.changeType === 'function') {
+                      sb.changeType(op.nextMime);
+                      mime = op.nextMime;
+                    } else {
+                      throw Object.assign(new Error('no-changetype'), { fallback: true });
                     }
                   }
+                  await appendSeg(op.initSeg, fg, null, true, null);
+                  if (duration > 0 && ms && ms.readyState === 'open') {
+                    try { await waitUpdate(sb); if (!Number.isFinite(ms.duration) || Math.abs(ms.duration - duration) > 2) ms.duration = duration; } catch {}
+                  }
+                  initDone = true;
+                } else if (op.kind === 'seg') {
+                  if (!initDone) continue;
+                  const isFirst = !firstMoofDone;
+                  firstMoofDone = true;
+                  if (isFirst) exactStartMs = performance.now();
+                  const tsOff = isFirst ? op.s0 : null;
+                  const spAt = (isFirst && splice) ? Math.max(op.s0, (video?.currentTime || 0) + 0.5) : null;
+                  await appendSeg(op.bytes, fg, tsOff, false, spAt);
+                  appendedSeg = true;
                 }
-                // Snap past any leading/inter-track A/V alignment gap (<2s) before playback reaches frame 1
-                if (playbackStarted && !started && video && !video.paused && video.readyState < 3 && video.buffered.length > 0 && fg === fetchGen && o === me) {
+              }
+              if (!appendedSeg || fg !== fetchGen || o !== me) return;
+
+              if (!playbackStarted && video) {
+                if (splice) {
+                  playbackStarted = true;
+                  startPlayWhenSettled();
+                } else {
+                  const seekGoal = exactSeekGoal ?? Math.max(startSec, targetSec);
+                  let bs = startSec; let be = startSec;
                   try {
-                    const ct0 = video.currentTime || 0;
-                    for (let bi = 0; bi < video.buffered.length; bi++) {
-                      const rs = video.buffered.start(bi);
-                      const re = video.buffered.end(bi);
-                      if (rs > ct0 && rs - ct0 < 2.0 && re > rs + 0.05) {
-                        video.currentTime = rs + 0.01;
-                        video.play().catch(() => {});
-                        break;
+                    if (video.buffered.length) {
+                      for (let bi = video.buffered.length - 1; bi >= 0; bi--) {
+                        if (video.buffered.start(bi) <= Math.max(startSec, seekGoal) + 2) {
+                          bs = video.buffered.start(bi); be = video.buffered.end(bi); break;
+                        }
+                      }
+                      if (be <= bs) {
+                        bs = video.buffered.start(video.buffered.length - 1);
+                        be = video.buffered.end(video.buffered.length - 1);
                       }
                     }
                   } catch {}
-                }
-                // Evict old behind-buffer early (keep 25s behind) so maximum Chromium quota goes FORWARD!
-                if (sb && !sb.updating && video && video.buffered.length) {
-                  const ct = video.currentTime || 0;
-                  if (ct - video.buffered.start(0) > 45) {
-                    try { sb.remove(0, ct - 25); await waitUpdate(sb); } catch {}
+                  const hasBuf = video.buffered.length > 0 && be > bs + 0.05;
+                  const reachedExact = hasBuf && (exactSeekGoal === null || be >= exactSeekGoal + 0.1 || (performance.now() - exactStartMs > 1200));
+                  if (reachedExact) {
+                    playbackStarted = true;
+                    exactSeekGoal = null;
+                    try {
+                      video.currentTime = Math.max(bs + 0.01, Math.min(be - 0.05, seekGoal));
+                    } catch {}
+                    startPlayWhenSettled();
                   }
                 }
+              }
+              // Snap past any leading/inter-track A/V alignment gap (<2s) before playback reaches frame 1
+              if (playbackStarted && !started && video && !video.paused && video.readyState < 3 && video.buffered.length > 0) {
+                try {
+                  const ct0 = video.currentTime || 0;
+                  for (let bi = 0; bi < video.buffered.length; bi++) {
+                    const rs = video.buffered.start(bi);
+                    const re = video.buffered.end(bi);
+                    if (rs > ct0 && rs - ct0 < 2.0 && re > rs + 0.05) {
+                      video.currentTime = rs + 0.01;
+                      video.play().catch(() => {});
+                      break;
+                    }
+                  }
+                } catch {}
+              }
+              // Evict old behind-buffer early (keep 25s behind) so maximum Chromium quota goes FORWARD!
+              if (sb && !sb.updating && video && video.buffered.length) {
+                const ct = video.currentTime || 0;
+                if (ct - video.buffered.start(0) > 45) {
+                  try { sb.remove(0, ct - 25); await waitUpdate(sb); } catch {}
+                }
+              }
+              const nowMs = performance.now();
+              if (!el.classList.contains('idle') && nowMs - lastBufBarAt >= 250) {
+                lastBufBarAt = nowMs;
                 updateBufferedBar();
-              });
-            }
+              }
+            });
           }
-          if (off > 0) consume(off);
         }
       } catch (e) {
         if (e?.name === 'AbortError' || fg !== fetchGen || o !== me || lg !== loadGen) return;
@@ -4249,7 +4505,15 @@ const Player = (() => {
     Mse.destroy();
     started = false; showMsg(null); spin(true, why || 'Loading…'); loadT = performance.now(); reportedStart = false; stallAt = 0; clearTimeout(stallTimer2); loadGen++;
     resetSubs(); base = 0; baseKnown = false; if (!o.live) restoreSync();
-    video.src = src(); video.play().catch(() => {});
+    video.src = src();
+    const me = o; const lg = loadGen;
+    if (dispSettlePromise) {
+      dispSettlePromise.then(() => {
+        if (o === me && loadGen === lg && video && !pro && !casting) video.play().catch(() => {});
+      });
+    } else {
+      video.play().catch(() => {});
+    }
     clearTimeout(stallTimer);
     stallTimer = setTimeout(() => { if (!started && !(video.paused && video.readyState >= 2)) fail('timeout'); }, o.live ? 20000 : 30000);
   }
@@ -4793,9 +5057,19 @@ const Player = (() => {
   }
 
   // ---- display: refresh rate matched to the frame rate (no judder), OLED True Black HDR/SDR switch
-  async function matchDisplay(fps, hdr) {
-    const r = await post('/api/display/match', { fps: fps || 0, hdr: !!hdr }).catch(() => null);
-    if (r?.changed?.length) { toast(`Screen: ${r.changed.join(' · ')} for this ${o?.live ? 'channel' : 'video'}`); await new Promise((ok) => setTimeout(ok, 1400)); }
+  function matchDisplay(fps, hdr) {
+    const me = o;
+    const p = (async () => {
+      const r = await post('/api/display/match', { fps: fps || 0, hdr: !!hdr }).catch(() => null);
+      if (o !== me) return;
+      if (r?.changed?.length) {
+        toast(`Screen: ${r.changed.join(' · ')} for this ${o?.live ? 'channel' : 'video'}`);
+        await new Promise((ok) => setTimeout(ok, 1400));
+      }
+    })();
+    dispSettlePromise = p;
+    p.finally(() => { if (dispSettlePromise === p) dispSettlePromise = null; });
+    return p;
   }
   // live TV has no probe: measure the frame rate from presented frames, then match (remembered per channel)
   // exact: presented-frame timestamps (Edge/Chrome); fallback: decoded frames over 12 s of playback
@@ -5009,7 +5283,7 @@ const Player = (() => {
   }
   function clearSeriesLang(sid) {
     if (!sid) return;
-    try { localStorage.removeItem('mq.slang.' + sid); } catch {}
+    localDel('slang.' + sid);
   }
   function rememberSeriesAudio(idx) {
     if (o?.kind === 'series' && o.sid && probe?.audio?.[idx]) {
@@ -5360,7 +5634,7 @@ const Player = (() => {
       if (withThumb[i].entry) dirty.add(withThumb[i].entry);
     }
     for (const entry of dirty) {
-      try { localStorage.setItem(entry.k, JSON.stringify(entry.arr)); } catch {}
+      try { localStorage.setItem(entry.k, JSON.stringify(entry.arr)); LOCAL_CACHE.delete(entry.k.slice(3)); } catch {}
     }
   }
   function bmEnforceGlobalCap(activeFullKey, activeList) {
@@ -5376,8 +5650,8 @@ const Player = (() => {
     for (const entry of all) {
       const kept = entry.arr.filter((b) => !dropSet.has(b));
       try {
-        if (kept.length) localStorage.setItem(entry.k, JSON.stringify(kept));
-        else localStorage.removeItem(entry.k);
+        if (kept.length) { localStorage.setItem(entry.k, JSON.stringify(kept)); LOCAL_CACHE.delete(entry.k.slice(3)); }
+        else { localStorage.removeItem(entry.k); LOCAL_CACHE.set(entry.k.slice(3), null); }
       } catch {}
     }
   }
@@ -5399,7 +5673,7 @@ const Player = (() => {
       dirty.add(withThumb[i].entry);
     }
     for (const entry of dirty) {
-      try { localStorage.setItem(entry.k, JSON.stringify(entry.arr)); } catch {}
+      try { localStorage.setItem(entry.k, JSON.stringify(entry.arr)); LOCAL_CACHE.delete(entry.k.slice(3)); } catch {}
     }
     return true;
   }
@@ -5410,12 +5684,13 @@ const Player = (() => {
   function saveBookmarks(list, { syncServer = true } = {}) {
     if (!o || o.live) return;
     const trimmed = (Array.isArray(list) ? list : []).slice(0, BM_MAX_PER_TITLE);
-    const fullKey = 'mq.' + bmKey();
+    const k = bmKey();
+    const fullKey = 'mq.' + k;
     bmEnforceGlobalCap(fullKey, trimmed);
     bmEnforceThumbCap(fullKey, trimmed);
     const write = (arr) => {
-      if (arr.length) localStorage.setItem(fullKey, JSON.stringify(arr));
-      else localStorage.removeItem(fullKey);
+      if (arr.length) { const s = JSON.stringify(arr); localStorage.setItem(fullKey, s); LOCAL_CACHE.set(k, s); }
+      else { localStorage.removeItem(fullKey); LOCAL_CACHE.set(k, null); }
     };
     try {
       write(trimmed);
@@ -5616,8 +5891,8 @@ const Player = (() => {
       const me = o;
       api('/api/continue').then((r) => { if (o === me && !dockCwItems) dockCwItems = r?.items || []; }).catch(() => {});
     }
-    renderDock();
     const stageH = $('#pStage', el)?.offsetHeight || el.clientHeight || window.innerHeight;
+    renderDock();
     el.scrollTo({ top: stageH, behavior: 'smooth' });
     wakeControls();
   }
@@ -5660,31 +5935,73 @@ const Player = (() => {
 
   function syncDockLiveBar() {
     if (!o) return;
-    const p = pos();
+    const dockOpen = canDock() && el.classList.contains('dock-open');
     const paused = video ? video.paused : (casting ? casting.state !== 'PLAYING' : false);
-    const muted = casting ? !!casting.muted : !!(video?.muted || (video?.volume ?? 1) <= 0.001);
-    const pmPlay = $('#pmPlay', el); if (pmPlay) pmPlay.innerHTML = paused ? I.play : I.pause;
-    const pmMute = $('#pmMute', el); if (pmMute) pmMute.innerHTML = volIcon(casting ? (casting.vol ?? 1) : (video?.volume ?? 1), muted);
-    const pctStr = !o.live && duration ? `${Math.min(100, Math.max(0, (p / duration) * 100))}%` : (o.live ? '100%' : '0%');
-    const pmFill = $('#pmProgFill', el);
-    if (pmFill) pmFill.style.width = pctStr;
-    el.classList.toggle('is-paused', paused);
-    if (!canDock() || !el.classList.contains('dock-open')) return;
-    const pdPlay = $('#pdPlay', el); if (pdPlay) pdPlay.innerHTML = paused ? I.play : I.pause;
-    const pdTime = $('#pdTime', el);
-    if (pdTime) pdTime.textContent = o.spoilerFree ? '' : (duration ? `${fmtTime(p)} / ${fmtTime(duration)}` : fmtTime(p));
-    const pdFill = $('#pdProgFill', el);
-    if (pdFill && duration) pdFill.style.width = pctStr;
-    const pdSleepLbl = $('#pdSleepLbl', el);
+    if (paused !== ui.lastPausedCls) {
+      ui.lastPausedCls = paused;
+      el.classList.toggle('is-paused', paused);
+    }
+    if (!miniFloat && !dockOpen) return;
+    const p = pos();
+    const rawV = casting ? (casting.vol ?? 1) : (video?.volume ?? 1);
+    const muted = casting ? !!casting.muted : !!(video?.muted || rawV <= 0.001);
+    const pmPlay = ui.pmPlay || (ui.pmPlay = $('#pmPlay', el));
+    if (pmPlay && paused !== ui.lastPmPaused) {
+      ui.lastPmPaused = paused;
+      pmPlay.innerHTML = paused ? I.play : I.pause;
+    }
+    const pmMute = ui.pmMute || (ui.pmMute = $('#pmMute', el));
+    const pmMuteKey = (muted || rawV <= 0.001) ? 0 : rawV < 0.5 ? 1 : 2;
+    if (pmMute && pmMuteKey !== ui.lastPmMuteKey) {
+      ui.lastPmMuteKey = pmMuteKey;
+      pmMute.innerHTML = volIcon(rawV, muted);
+    }
+    const frac = !o.live && duration ? Math.max(0, Math.min(1, p / duration)) : (o.live ? 1 : 0);
+    const fracQ = Math.round(frac * 2000);
+    const pmFill = ui.pmProgFill || (ui.pmProgFill = $('#pmProgFill', el));
+    if (pmFill && fracQ !== ui.lastPmFracQ) {
+      ui.lastPmFracQ = fracQ;
+      pmFill.style.transform = `scaleX(${frac.toFixed(4)})`;
+    }
+    if (!dockOpen) return;
+    const pdPlay = ui.pdPlay || (ui.pdPlay = $('#pdPlay', el));
+    if (pdPlay && paused !== ui.lastPdPaused) {
+      ui.lastPdPaused = paused;
+      pdPlay.innerHTML = paused ? I.play : I.pause;
+    }
+    const pSec = Math.max(0, Math.floor(p));
+    const pdTime = ui.pdTime || (ui.pdTime = $('#pdTime', el));
+    if (pdTime && pSec !== ui.lastPdTimeSec) {
+      ui.lastPdTimeSec = pSec;
+      pdTime.textContent = o.spoilerFree ? '' : (duration ? `${fmtTime(pSec)} / ${fmtTime(duration)}` : fmtTime(pSec));
+    }
+    const pdFill = ui.pdProgFill || (ui.pdProgFill = $('#pdProgFill', el));
+    if (pdFill && duration && fracQ !== ui.lastPdFracQ) {
+      ui.lastPdFracQ = fracQ;
+      pdFill.style.transform = `scaleX(${frac.toFixed(4)})`;
+    }
+    const pdSleepLbl = ui.pdSleepLbl || (ui.pdSleepLbl = $('#pdSleepLbl', el));
     if (pdSleepLbl) {
       const sl = sleepLabel();
-      pdSleepLbl.textContent = sl === 'Off' ? 'Sleep' : sl;
-      $('#pdSleep', el)?.classList.toggle('on', sl !== 'Off');
+      if (sl !== ui.lastPdSleepLbl) {
+        ui.lastPdSleepLbl = sl;
+        pdSleepLbl.textContent = sl === 'Off' ? 'Sleep' : sl;
+        (ui.pdSleep || (ui.pdSleep = $('#pdSleep', el)))?.classList.toggle('on', sl !== 'Off');
+      }
     }
-    const pdCurBar = $('.pd-ep.now .pd-ep-prog i', el);
-    if (pdCurBar && duration) pdCurBar.style.width = `${Math.min(100, Math.round((p / duration) * 100))}%`;
-    const pdBmBtn = $('#pdBmNowTime', el);
-    if (pdBmBtn) pdBmBtn.textContent = fmtTime(p);
+    const pdCurBar = ui.pdCurBar || $('.pd-ep.now .pd-ep-prog i', el);
+    if (pdCurBar && duration) {
+      const pct = Math.min(100, Math.round(frac * 100));
+      if (pct !== ui.lastPdEpPct) {
+        ui.lastPdEpPct = pct;
+        pdCurBar.style.width = `${pct}%`;
+      }
+    }
+    const pdBmBtn = ui.pdBmNowTime || $('#pdBmNowTime', el);
+    if (pdBmBtn && pSec !== ui.lastPdBmSec) {
+      ui.lastPdBmSec = pSec;
+      pdBmBtn.textContent = fmtTime(pSec);
+    }
   }
 
   function startDockStatsPoll() {
@@ -5763,7 +6080,7 @@ const Player = (() => {
         <div class="pd-now">
           <div class="pd-now-t"><span class="pd-now-title">${esc(o.title)}</span>${ql ? `<span class="qbadge">${esc(ql)}</span>` : ''}${is4kLocked() ? '<span class="pd-lock-pill" title="Auto-downgrade to 1080p is disabled">🔒 4K</span>' : ''}</div>
           <div class="pd-now-s"><span class="pd-now-sub">${esc(o.sub || '')}</span><span class="pd-time" id="pdTime">${o.spoilerFree ? '' : (duration ? `${fmtTime(p)} / ${fmtTime(duration)}` : fmtTime(p))}</span></div>
-          ${!o.spoilerFree ? `<div class="pd-prog" id="pdProg" title="Click to seek"><i id="pdProgFill" style="width:${pct}%"></i></div>` : ''}
+          ${!o.spoilerFree ? `<div class="pd-prog" id="pdProg" title="Click to seek"><i id="pdProgFill" style="transform:scaleX(${(pct / 100).toFixed(4)})"></i></div>` : ''}
         </div>
         <div class="pd-head-acts">
           <div class="pd-grp">
@@ -5788,6 +6105,20 @@ const Player = (() => {
       ).join('')}</div>
     </div>
     <div class="pd-body" id="pdBody"></div>`;
+
+    ui.pdPlay = $('#pdPlay', dock);
+    ui.pdTime = $('#pdTime', dock);
+    ui.pdProgFill = $('#pdProgFill', dock);
+    ui.pdSleepLbl = $('#pdSleepLbl', dock);
+    ui.pdSleep = $('#pdSleep', dock);
+    ui.pdCurBar = null;
+    ui.pdBmNowTime = null;
+    ui.lastPdPaused = null;
+    ui.lastPdTimeSec = -1;
+    ui.lastPdFracQ = -1;
+    ui.lastPdSleepLbl = null;
+    ui.lastPdEpPct = -1;
+    ui.lastPdBmSec = -1;
 
     $('#pdBackVid', dock).onclick = () => closeDock();
     $('#pdPlay', dock).onclick = () => { togglePlay(false); syncDockLiveBar(); };
@@ -5862,16 +6193,20 @@ const Player = (() => {
     }
     const flat = o.flatEps || d.seasons.flatMap((s) => s.episodes.map((e) => { e.season = s.n; return e; }));
     o.flatEps = flat;
+    const flatMap = new Map();
+    for (const fe of flat) flatMap.set(fe.id, fe);
     for (const s of d.seasons) {
       for (const e of s.episodes) {
         if (e.season == null) e.season = s.n;
-        const fe = flat.find((x) => x.id === e.id);
+        const fe = flatMap.get(e.id);
         if (fe && fe !== e) {
           // Keep canonical season episode and flat entry in sync
           const prog = Math.max(e.progress || 0, fe.progress || 0);
           e.progress = prog; fe.progress = prog;
           if ((fe.resume || 0) > (e.resume || 0)) e.resume = fe.resume;
           else if ((e.resume || 0) > (fe.resume || 0)) fe.resume = e.resume;
+        } else if (!fe) {
+          flatMap.set(e.id, e);
         }
       }
     }
@@ -5958,7 +6293,7 @@ const Player = (() => {
         return `<div class="pd-ep ${isNow ? 'now' : ''} ${isDone ? 'done' : ''} ${e.dub === 'no' ? 'subonly' : ''} ${e.filler === 'filler' ? 'is-filler' : ''}" data-pdep="${e.id}" tabindex="0" role="button">
           <div class="pd-ep-still">
             <span class="pd-still-ph">S${e.season} · E${e.n}</span>
-            ${still ? `<img src="${esc(still)}" alt="" loading="lazy" onerror="this.remove()">` : ''}
+            ${still ? `<img src="${esc(still)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}
             <span class="pd-ep-num">${q ? `S${e.season}:E${e.n}` : `E${e.n}`}</span>
             ${isNow ? '<span class="pd-ep-now-b"><i></i><i></i><i></i> NOW PLAYING</span>' : isNext ? `<span class="pd-ep-next-b">${prespoolSent ? '⚡ UP NEXT · READY' : 'UP NEXT'}</span>` : isDone ? '<span class="pd-ep-done-b">✓ WATCHED</span>' : ''}
             ${durMin ? `<span class="pd-ep-dur">${esc(durMin)}</span>` : ''}
@@ -5977,55 +6312,68 @@ const Player = (() => {
           </div>
         </div>`;
       }).join('');
+      ui.pdCurBar = $('.pd-ep.now .pd-ep-prog i', grid);
+      ui.lastPdEpPct = -1;
+    };
 
-      $$('[data-pdep]', grid).forEach((card) => {
-        card.onclick = (ev) => {
+    const gridEl = $('#pdEpGrid', body);
+    if (gridEl) {
+      gridEl.onclick = async (ev) => {
+        const doneBtn = ev.target.closest('[data-ep-done]');
+        if (doneBtn) {
+          ev.stopPropagation();
+          const epId = +doneBtn.dataset.epDone;
+          const ep = flatMap.get(epId);
+          if (!ep) return;
+          const markOn = !(ep.progress >= 0.94);
+          await post('/api/episodes-watched', {
+            ids: [ep.id], episodes: [ep.n], season: ep.season, tmdb: d.tmdb, on: markOn,
+            item: { k: 'e', sid: d.id, title: d.title, poster: d.poster, backdrop: d.backdrop },
+          }).catch(() => {});
+          const patch = { progress: markOn ? 1 : 0, resume: markOn ? (ep.duration || 0) : 0 };
+          syncEpisodeState(d, (x) => x.id === ep.id || (x.season === ep.season && x.n === ep.n), patch);
+          invalidateCache(`/api/series/${d.id}`, '/api/home', '/api/mylist');
+          refreshSeasonPill(ep.season);
+          toast(markOn ? `Marked S${ep.season}:E${ep.n} watched` : `Marked S${ep.season}:E${ep.n} unwatched`);
+          drawGrid();
+          return;
+        }
+        const rstBtn = ev.target.closest('[data-ep-restart]');
+        if (rstBtn) {
+          ev.stopPropagation();
+          const ep = flatMap.get(+rstBtn.dataset.epRestart);
+          if (!ep) return;
+          if (ep.id === o.id || (ep.season === o.season && ep.n === o.epn)) { seekTo(0, { byUser: true }); closeDock(); return; }
+          updateCurrentEpProgress();
+          el.scrollTop = 0;
+          playEpisode(d, flat, ep, 0, { allowSubOnly: ep.dub === 'no' });
+          return;
+        }
+        const card = ev.target.closest('[data-pdep]');
+        if (card) {
           if (ev.target.closest('button')) return;
-          const ep = flat.find((x) => x.id === +card.dataset.pdep) || d.seasons.flatMap((sn) => sn.episodes).find((x) => x.id === +card.dataset.pdep);
+          const ep = flatMap.get(+card.dataset.pdep);
           if (!ep) return;
           if (ep.id === o.id || (ep.season === o.season && ep.n === o.epn)) return closeDock();
           updateCurrentEpProgress();
           el.scrollTop = 0;
           playEpisode(d, flat, ep, ep.progress < 0.94 ? (ep.resume || 0) : 0, { allowSubOnly: ep.dub === 'no' });
-        };
-        card.onkeydown = (ev) => {
-          if (ev.target !== card) return;
-          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); card.click(); }
-        };
-      });
-      $$('[data-ep-restart]', grid).forEach((btn) => (btn.onclick = (ev) => {
-        ev.stopPropagation();
-        const ep = flat.find((x) => x.id === +btn.dataset.epRestart) || d.seasons.flatMap((sn) => sn.episodes).find((x) => x.id === +btn.dataset.epRestart);
-        if (!ep) return;
-        if (ep.id === o.id || (ep.season === o.season && ep.n === o.epn)) { seekTo(0, { byUser: true }); closeDock(); return; }
-        updateCurrentEpProgress();
-        el.scrollTop = 0;
-        playEpisode(d, flat, ep, 0, { allowSubOnly: ep.dub === 'no' });
-      }));
-      $$('[data-ep-done]', grid).forEach((btn) => (btn.onclick = async (ev) => {
-        ev.stopPropagation();
-        const epId = +btn.dataset.epDone;
-        const ep = d.seasons.flatMap((sn) => sn.episodes).find((x) => x.id === epId) || flat.find((x) => x.id === epId);
-        if (!ep) return;
-        const markOn = !(ep.progress >= 0.94);
-        await post('/api/episodes-watched', {
-          ids: [ep.id], episodes: [ep.n], season: ep.season, tmdb: d.tmdb, on: markOn,
-          item: { k: 'e', sid: d.id, title: d.title, poster: d.poster, backdrop: d.backdrop },
-        }).catch(() => {});
-        const patch = { progress: markOn ? 1 : 0, resume: markOn ? (ep.duration || 0) : 0 };
-        syncEpisodeState(d, (x) => x.id === ep.id || (x.season === ep.season && x.n === ep.n), patch);
-        refreshSeasonPill(ep.season);
-        toast(markOn ? `Marked S${ep.season}:E${ep.n} watched` : `Marked S${ep.season}:E${ep.n} unwatched`);
-        drawGrid();
-      }));
-    };
+        }
+      };
+      gridEl.onkeydown = (ev) => {
+        if (ev.target.matches('[data-pdep]') && (ev.key === 'Enter' || ev.key === ' ')) {
+          ev.preventDefault();
+          ev.target.click();
+        }
+      };
+    }
 
     $$('[data-pds]', body).forEach((b) => (b.onclick = () => {
       dockSeason = +b.dataset.pds; dockEpQuery = '';
       renderDockEpisodes(body);
     }));
     const inp = $('#pdEpSearch', body);
-    if (inp) inp.oninput = () => { dockEpQuery = inp.value; drawGrid(); };
+    if (inp) inp.oninput = debounce(() => { dockEpQuery = inp.value; drawGrid(); }, 120);
     $$('[data-epf]', body).forEach((b) => (b.onclick = () => {
       dockEpFilter = b.dataset.epf;
       if (d.isAnime && b.dataset.epf === 'canon') { d.skipFiller = true; post('/api/prefs', { skipFiller: true }).catch(() => {}); }
@@ -6165,7 +6513,7 @@ const Player = (() => {
           </div>
           <div class="pd-bm-grid">${bms.length ? bms.map((b) => `
             <div class="pd-bm" data-bm-jump="${b.t}" tabindex="0" role="button">
-              <div class="pd-bm-th">${b.thumb ? `<img src="${b.thumb}" alt="">` : ''}<span class="pd-bm-t">${fmtTime(b.t)}</span></div>
+              <div class="pd-bm-th">${b.thumb ? `<img src="${b.thumb}" alt="" loading="lazy" decoding="async">` : ''}<span class="pd-bm-t">${fmtTime(b.t)}</span></div>
               <div class="pd-bm-info"><b>${esc(b.label)}</b><button type="button" class="pd-bm-del" data-bm-del="${esc(b.id)}" title="Delete bookmark">×</button></div>
             </div>`).join('') : '<div class="muted" style="padding:10px 2px">No bookmarks yet. Capture favorite scenes, fight sequences, or quotes with one click.</div>'}</div>
         </div>
@@ -6430,7 +6778,7 @@ const Player = (() => {
         ${curEp ? `<div class="pd-card pd-ep-spot">
           <div class="pd-card-hd"><h4>Now Watching · S${curEp.season ?? o.season}:E${curEp.n ?? o.epn}</h4><small class="muted">${[curEp.aired ? curEp.aired.slice(0, 10) : '', curEp.duration ? runtime(Math.round(curEp.duration / 60)) : ''].filter(Boolean).join(' · ')}</small></div>
           <div class="pd-spot-in">
-            ${curEp.still || d.backdrop ? `<div class="pd-spot-th"><img src="${esc(curEp.still || d.backdrop)}" alt="" onerror="this.remove()"></div>` : ''}
+            ${curEp.still || d.backdrop ? `<div class="pd-spot-th"><img src="${esc(curEp.still || d.backdrop)}" alt="" loading="lazy" decoding="async" onerror="this.remove()"></div>` : ''}
             <div>
               <div class="pd-spot-t">${esc(curEp.title || o.sub)}</div>
               <p class="pd-spot-p">${esc(curEp.plot || 'No synopsis available for this episode.')}</p>
@@ -6473,7 +6821,7 @@ const Player = (() => {
         <div class="pd-card-hd"><h4>Cast X-Ray</h4><span class="muted">Click any actor to explore their library</span></div>
         ${d.castIds?.length ? `<div class="pd-cast-pills">${d.castIds.slice(0, 14).map((c) => {
           const ini = (c.name || '?').split(/\s+/).slice(0, 2).map((w) => w[0] || '').join('').toUpperCase();
-          return `<button type="button" class="pd-cast-pill ${dockCastActor?.id === c.id ? 'on' : ''}" data-pdcast="${c.id}" data-pdcast-name="${esc(c.name)}"><div class="pd-cast-av"><span class="pd-cast-init">${esc(ini)}</span>${c.photo ? `<img class="pd-fade" src="${esc(c.photo)}" alt="" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}</div><span><b>${esc(c.name)}</b>${c.role ? `<small>${esc(c.role)}</small>` : ''}</span></button>`;
+          return `<button type="button" class="pd-cast-pill ${dockCastActor?.id === c.id ? 'on' : ''}" data-pdcast="${c.id}" data-pdcast-name="${esc(c.name)}"><div class="pd-cast-av"><span class="pd-cast-init">${esc(ini)}</span>${c.photo ? `<img class="pd-fade" src="${esc(c.photo)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}</div><span><b>${esc(c.name)}</b>${c.role ? `<small>${esc(c.role)}</small>` : ''}</span></button>`;
         }).join('')}</div>`
         : d.cast?.length ? `<div class="muted">${esc(d.cast.join(', '))}</div>`
         : '<div class="muted">No cast metadata available.</div>'}
@@ -6500,7 +6848,7 @@ const Player = (() => {
 
     if (canLibrary && $('#pdList', body)) $('#pdList', body).onclick = async (ev) => {
       d.inList = !d.inList; await post('/api/list', { key: listKey, on: d.inList, item: cardObj }).catch(() => {});
-      invalidateCache('/api/mylist', '/api/home');
+      invalidateCache('/api/mylist', '/api/home', `/api/${isSeries ? 'series' : 'movie'}/${d.id || o.sid || o.id}`);
       ev.currentTarget.classList.toggle('on', d.inList); ev.currentTarget.innerHTML = d.inList ? I.check : I.plus;
       toast(d.inList ? 'Added to My List' : 'Removed from My List');
     };
@@ -6512,10 +6860,12 @@ const Player = (() => {
     if (canLibrary && $('#pdUp', body)) { $('#pdUp', body).onclick = rateInDock(1); $('#pdDown', body).onclick = rateInDock(-1); }
     if (canLibrary && $('#pdWatched', body)) $('#pdWatched', body).onclick = async (ev) => {
       d.watched = !d.watched; await post('/api/watched', { mt: isSeries ? 'tv' : 'movie', tmdb: d.tmdb, on: d.watched, title: d.title }).catch(() => {});
+      invalidateCache('/api/home', '/api/movies', '/api/series', '/api/anime', '/api/docs', '/api/showcase', '/api/marathons', `/api/${isSeries ? 'series' : 'movie'}/${d.id || o.sid || o.id}`);
       ev.currentTarget.classList.toggle('on', d.watched); toast(d.watched ? 'Marked as watched' : 'Marked as unwatched');
     };
     if (canLibrary && $('#pdFollow', body)) $('#pdFollow', body).onclick = async (ev) => {
       d.following = !d.following; await post('/api/follow', { sid: d.id || o.sid, on: d.following, item: cardObj }).catch(() => {});
+      invalidateCache(`/api/series/${d.id || o.sid}`, '/api/radar');
       ev.currentTarget.classList.toggle('on', d.following); ev.currentTarget.innerHTML = d.following ? I.bellOn : I.bell;
       toast(d.following ? `Following ${d.title}` : 'Stopped following');
     };
@@ -6545,13 +6895,13 @@ const Player = (() => {
       const actIni = (pdata.name || name || '?').split(/\s+/).slice(0, 2).map((w) => w[0] || '').join('').toUpperCase();
       panel.innerHTML = `<div class="pd-actor-box">
         <div class="pd-actor-hd">
-          <div class="pd-cast-av pd-actor-av"><span class="pd-cast-init">${esc(actIni)}</span>${pdata.photo ? `<img class="pd-fade" src="${esc(pdata.photo)}" alt="" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}</div>
+          <div class="pd-cast-av pd-actor-av"><span class="pd-cast-init">${esc(actIni)}</span>${pdata.photo ? `<img class="pd-fade" src="${esc(pdata.photo)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}</div>
           <div><b>${esc(pdata.name || name)}</b>${pdata.bio ? `<p>${esc(pdata.bio.slice(0, 260))}${pdata.bio.length > 260 ? '…' : ''}</p>` : ''}</div>
           <button type="button" class="pbtn" id="pdActClose" title="Close">${I.close}</button>
         </div>
         ${titles.length ? `<div class="pd-actor-lbl">In Your Library (${titles.length})</div>
           <div class="pd-mini-grid">${titles.map((t) => `<button type="button" class="pd-mini-card" data-pdjump-k="${t.k || (t.kind === 'series' ? 's' : 'm')}" data-pdjump-id="${t.id}">
-            ${t.poster ? `<img src="${esc(t.poster)}" alt="" onerror="this.remove()">` : '<div class="pd-ph"></div>'}
+            ${t.poster ? `<img src="${esc(t.poster)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : '<div class="pd-ph"></div>'}
             <span><b>${esc(t.title)}</b><small>${[t.year, t.uhd ? '4K' : ''].filter(Boolean).join(' · ')}</small></span>
           </button>`).join('')}</div>` : '<div class="muted" style="margin-top:8px">No other titles in your library.</div>'}
       </div>`;
@@ -6594,7 +6944,7 @@ const Player = (() => {
     const nu = d.nextUp;
     const playTxt = isS && nu ? `Play S${nu.season}:E${nu.n} (Stay Fullscreen)` : (d.resume > 30 ? `Resume ${fmtTime(d.resume)} (Stay Fullscreen)` : 'Play Now (Stay Fullscreen)');
     host.innerHTML = `<div class="pd-preview">
-      ${d.backdrop || d.poster ? `<div class="pd-prev-th ${!d.backdrop && d.poster ? 'is-poster' : ''}"><img src="${esc(d.backdrop || d.poster)}" alt="" onerror="this.remove()"></div>` : ''}
+      ${d.backdrop || d.poster ? `<div class="pd-prev-th ${!d.backdrop && d.poster ? 'is-poster' : ''}"><img src="${esc(d.backdrop || d.poster)}" alt="" loading="lazy" decoding="async" onerror="this.remove()"></div>` : ''}
       <div class="pd-prev-info">
         <div class="pd-prev-top"><b>${esc(d.title)}</b>${d.year ? `<span>${d.year}</span>` : ''}${d.rating ? `<span class="star">★ ${(+d.rating).toFixed(1)}</span>` : ''}${d.uhd ? '<span class="pill uhd">4K</span>' : ''}</div>
         <p>${esc((d.overview || '').slice(0, 220))}${(d.overview || '').length > 220 ? '…' : ''}</p>
@@ -6635,7 +6985,7 @@ const Player = (() => {
         ${sim.length ? `<section class="pd-sec">
           <div class="pd-sec-hd"><h4>More Like ${esc(o.title)}</h4><span class="muted">Click any title to preview &amp; play without leaving fullscreen</span></div>
           <div class="pd-more-grid">${sim.map((it) => `<button type="button" class="pd-poster" data-pdsim-k="${esc(it.k)}" data-pdsim-id="${it.id}">
-            <div class="pd-poster-img"><span class="pd-still-ph">${esc((it.title || '').slice(0, 18))}</span>${it.poster ? `<img class="pd-fade" src="${esc(it.poster)}" alt="" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}${it.uhd ? '<span class="badge4k">4K</span>' : ''}${it.rating ? `<span class="pd-pr">★ ${(+it.rating).toFixed(1)}</span>` : ''}</div>
+            <div class="pd-poster-img"><span class="pd-still-ph">${esc((it.title || '').slice(0, 18))}</span>${it.poster ? `<img class="pd-fade" src="${esc(it.poster)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}${it.uhd ? '<span class="badge4k">4K</span>' : ''}${it.rating ? `<span class="pd-pr">★ ${(+it.rating).toFixed(1)}</span>` : ''}</div>
             <b>${esc(it.title)}</b><small>${esc(it.year || '')}</small>
           </button>`).join('')}</div>
         </section>` : ''}
@@ -6647,7 +6997,7 @@ const Player = (() => {
             return `<button type="button" class="pd-cw-card" data-pdcw="${idx}">
               <div class="pd-cw-th ${isPortrait ? 'is-poster' : ''}">
                 <span class="pd-still-ph">${esc((it.title || '').slice(0, 22))}</span>
-                ${img ? `<img class="pd-fade" src="${esc(img)}" alt="" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}
+                ${img ? `<img class="pd-fade" src="${esc(img)}" alt="" loading="lazy" decoding="async" onload="this.classList.add('ok')" onerror="this.remove()">` : ''}
                 <span class="pd-cw-play">${I.play}</span>
                 ${it.progress ? `<div class="pd-ep-prog"><i style="width:${Math.round(it.progress * 100)}%"></i></div>` : ''}
               </div>
@@ -6657,22 +7007,6 @@ const Player = (() => {
         </section>` : (cwPending ? '' : (!sim.length ? '<div class="pd-empty">No recommendations available yet.</div>' : ''))}</div>`;
 
       wireFadeImgs(body);
-    if (canLibrary) {
-      const lHost = $('#pdLensCompact', body);
-      const lk = isSeries ? 's' : 'm';
-      const lid = d.id || o.sid || o.id;
-      if (lHost && lid) {
-        const cachedL = LENS_CACHE.get(`${lk}:${lid}`);
-        if (cachedL) {
-          lHost.innerHTML = renderMindLensCompactHtml(cachedL);
-        } else {
-          fetchLens(lk, lid, false).then((lens) => {
-            if (o !== me || dockTab !== 'info' || !lHost.isConnected || !lens || lens.error) return;
-            lHost.innerHTML = renderMindLensCompactHtml(lens);
-          }).catch(() => {});
-        }
-      }
-    }
       renderDockPreviewBox();
       $$('[data-pdsim-id]', body).forEach((b) => (b.onclick = () => openDockPreview({ k: b.dataset.pdsimK, id: +b.dataset.pdsimId })));
       $$('[data-pdcw]', body).forEach((b) => (b.onclick = () => {
@@ -6777,7 +7111,10 @@ const Player = (() => {
     document.body.classList.remove('mini-playing');
     document.body.classList.add('playing');
     miniFloat = false;
-    if (o) await close(true);
+    const closeDone = o ? close(true) : Promise.resolve();
+    const needAlts = !opts.live && !opts.catchup && opts.kind === 'series' && opts.sid && opts.season != null && opts.epn != null && !Array.isArray(opts._alts) && !Array.isArray(opts.alts);
+    const epAltsPromise = needAlts ? api(`/api/ep-alts/${opts.sid}/${opts.season}/${opts.rawN ?? opts.epn}`).catch(() => null) : Promise.resolve(opts._alts || opts.alts || null);
+    await closeDone;
     if (my !== openGen) return;
     o = opts; credits = null; creditsEnd = null; creditsMixed = false; hasPostCredits = false; skipped = new Set(); userDismissed = new Set(); creditsDismissed = false; clearUndoSkip(); stalls = []; watchedSecs = 0; watchedAt = 0; offset = opts.resume > 5 ? opts.resume : 0; duration = opts.duration || 0; audio = 0; probe = null; historySent = false; nextShown = false; prespoolSent = false; nextSubPrewarmed = false; clearScenePolls();
     subSel = -1; subTrack = null; clearInterval(subTimer); clearAiSubJob(); clearDvrTimer(); dvrRec = null;
@@ -6873,6 +7210,23 @@ const Player = (() => {
       if (history.state?.modal) history.replaceState({ player: true }, '', location.href); else history.pushState({ player: true }, '', location.href);
       PLAYER_STATE.open = true;
     }
+    ui = {
+      pStage: $('#pStage', el),
+      pBrStack: $('#pBrStack', el),
+      pPlay: $('#pPlay', el),
+      pMute: $('#pMute', el),
+      pVol: $('#pVol', el),
+      pFill: $('#pSeek .fill', el),
+      pKnob: $('#pSeek .knob', el),
+      pBuf: $('#pSeek .buf', el),
+      pSpool: $('#pSeek .buf-spool', el),
+      pTrack: $('#pSeek .track', el),
+      pTime: $('#pTime', el),
+      pLiveEdge: $('#pLiveEdge', el),
+      pmPlay: $('#pmPlay', el),
+      pmMute: $('#pmMute', el),
+      pmProgFill: $('#pmProgFill', el),
+    };
     video = $('video', el);
     video.volume = savedVol;
     video.muted = savedMuted;
@@ -6897,7 +7251,7 @@ const Player = (() => {
     if (!o.live && !o.catchup) {
       // Series: resolve ranked/picked version BEFORE probing so we open directly on the best copy
       if (o.kind === 'series' && o.sid && o.season != null && o.epn != null) {
-        const list = await api(`/api/ep-alts/${o.sid}/${o.season}/${o.rawN ?? o.epn}`).catch(() => null);
+        const list = await epAltsPromise;
         if (!o || o !== opts) return;
         if (Array.isArray(list) && list.length) {
           const best = list[0];
@@ -6917,11 +7271,9 @@ const Player = (() => {
         if (o.isAnime) pq.set('anime', '1');
       }
       const itemKey = o.key || o.progressKey || `${o.kind}:${o.id}`;
-      const [p0, cachedSub] = await Promise.all([
-        api(`/api/probe/${o.kind}/${o.id}?${pq}`).catch(() => null),
-        api(`/api/extsubs/cached/${encodeURIComponent(itemKey)}`).catch(() => null),
-      ]);
+      const p0 = await api(`/api/probe/${o.kind}/${o.id}?${pq}`).catch(() => null);
       if (!o || o !== opts) return;
+      const cachedSub = p0?.cachedSub || null;
       probe = p0;
       if (probe?.slotBusy) {
         spin(true, 'Provider slot releasing (1/1)…');
@@ -7023,7 +7375,7 @@ const Player = (() => {
       if (proRule(probe?.pic) && (await proInfo()).available) { renderSources(); setMediaSession(); if (await toPro()) return; }
       if (probe?.pic?.hdr === 'DV' && !(await proInfo()).available) toast('Dolby Vision: colours may look off in this player. The pro player shows it properly (Settings › Picture & display)');
       if (!o || o !== opts) return;
-      await matchDisplay(probe?.pic?.fps, !!probe?.pic?.hdr);
+      matchDisplay(probe?.pic?.fps, !!probe?.pic?.hdr);
       if (!o || o !== opts) return;
     } else if (o.live) {
       // Discover backup feeds & channel metadata in background without delaying start
@@ -7043,9 +7395,9 @@ const Player = (() => {
       }).catch(() => {});
       updateLiveBanner(true);
       livePollTimer = setInterval(pollLiveBuf, 4000);
-      const f = +localGet('fps.' + o.id, 0); o.fps = f || 0; await matchDisplay(f, false); if (!o || o !== opts) return;
+      const f = +localGet('fps.' + o.id, 0); o.fps = f || 0; matchDisplay(f, false);
     } else {
-      const f = +localGet('fps.' + o.id, 0); o.fps = f || 0; await matchDisplay(f, false); if (!o || o !== opts) return;
+      const f = +localGet('fps.' + o.id, 0); o.fps = f || 0; matchDisplay(f, false);
     }
     renderSources(); setMediaSession();
     if (isDockOpen()) {
@@ -7068,7 +7420,8 @@ const Player = (() => {
           if (!o || !st?.spool) return;
           spoolEof = !!st.spool.eof;
           spoolAheadSecs = st.spool.aheadSecs >= 0 ? st.spool.aheadSecs : 0;
-          updateBufferedBar();
+          if (!el.classList.contains('idle') || miniFloat || isDockOpen()) updateBufferedBar();
+          maybeTriggerPrespool();
         }).catch(() => {});
       };
       setTimeout(pollVodSpool, 1500);
@@ -7102,22 +7455,37 @@ const Player = (() => {
     updateLiveEdgeUi();
   }
   function updateLiveEdgeUi() {
-    const b = $('#pLiveEdge'); if (!b || !o?.live) return;
+    const b = ui.pLiveEdge || $('#pLiveEdge', el); if (!b || !o?.live) return;
     const behind = Math.round(liveBehind);
-    if (behind > 4) {
-      b.classList.add('behind');
-      b.innerHTML = `−${fmtTime(behind)} · Go Live`;
-    } else {
-      b.classList.remove('behind');
-      b.innerHTML = '<span class="live-dot"></span>LIVE';
+    const liveKey = behind > 4 ? `b:${behind}` : 'live';
+    if (liveKey !== ui.lastLiveKey) {
+      ui.lastLiveKey = liveKey;
+      if (behind > 4) {
+        b.classList.add('behind');
+        b.textContent = `−${fmtTime(behind)} · Go Live`;
+      } else {
+        b.classList.remove('behind');
+        b.innerHTML = '<span class="live-dot"></span>LIVE';
+      }
     }
-    const f = $('#pSeek .fill'); const k = $('#pSeek .knob');
+    const f = ui.pFill || $('#pSeek .fill', el); const k = ui.pKnob || $('#pSeek .knob', el);
     if (f && k) {
-      const pct = liveBufSecs > 5 ? Math.max(0, Math.min(100, ((liveBufSecs - liveBehind) / liveBufSecs) * 100)) : 100;
-      f.style.width = pct + '%'; k.style.left = pct + '%';
+      const frac = liveBufSecs > 5 ? Math.max(0, Math.min(1, (liveBufSecs - liveBehind) / liveBufSecs)) : 1;
+      const fq = Math.round(frac * 2000);
+      if (fq !== ui.lastLiveFillQ) {
+        ui.lastLiveFillQ = fq;
+        f.style.transform = `scaleX(${frac.toFixed(4)})`;
+        k.style.left = (frac * 100).toFixed(2) + '%';
+      }
     }
-    const tm = $('#pTime');
-    if (tm) tm.textContent = liveBufSecs > 5 ? (behind > 4 ? `−${fmtTime(behind)} / ${fmtTime(liveBufSecs)} buf` : `Live · ${fmtTime(liveBufSecs)} buf`) : '';
+    const tm = ui.pTime || $('#pTime', el);
+    if (tm) {
+      const txt = liveBufSecs > 5 ? (behind > 4 ? `−${fmtTime(behind)} / ${fmtTime(liveBufSecs)} buf` : `Live · ${fmtTime(liveBufSecs)} buf`) : '';
+      if (txt !== ui.lastLiveTimeTxt) {
+        ui.lastLiveTimeTxt = txt;
+        tm.textContent = txt;
+      }
+    }
   }
   function seekLiveToBack(backSecs) {
     if (!o?.live) return;
@@ -7143,7 +7511,7 @@ const Player = (() => {
       const banner = $('#pLiveBanner');
       if (banner) {
         const pct = Math.min(100, Math.max(0, ((now - curP.s) / (curP.e - curP.s)) * 100));
-        banner.innerHTML = `<div class="lb-head">${o.logo ? `<img src="${esc(o.logo)}" alt="" onerror="this.remove()">` : ''}<b>${esc(o.title)}</b><span class="lb-time">${fmtClock(curP.s)} – ${fmtClock(curP.e)}</span></div>
+        banner.innerHTML = `<div class="lb-head">${o.logo ? `<img src="${esc(o.logo)}" alt="" decoding="async" onerror="this.remove()">` : ''}<b>${esc(o.title)}</b><span class="lb-time">${fmtClock(curP.s)} – ${fmtClock(curP.e)}</span></div>
           <div class="lb-now">${esc(curP.title)}</div>
           <div class="lb-prog"><i style="width:${pct.toFixed(1)}%"></i></div>
           ${nextP ? `<div class="lb-next">Up next at ${fmtClock(nextP.s)}: <b>${esc(nextP.title)}</b></div>` : ''}`;
@@ -7172,10 +7540,12 @@ const Player = (() => {
 
   function paintSeekPreview(targetSec) {
     if (!o || o.live || !duration) return;
-    const pct = Math.max(0, Math.min(100, (targetSec / duration) * 100));
-    const f = $('#pSeek .fill', el); const k = $('#pSeek .knob', el);
-    if (f) f.style.width = pct + '%';
-    if (k) k.style.left = pct + '%';
+    const frac = Math.max(0, Math.min(1, targetSec / duration));
+    const pct = frac * 100;
+    const f = ui.pFill || $('#pSeek .fill', el); const k = ui.pKnob || $('#pSeek .knob', el);
+    if (f) f.style.transform = `scaleX(${frac.toFixed(4)})`;
+    if (k) k.style.left = pct.toFixed(2) + '%';
+    ui.lastSeekQ = Math.round(frac * 2000);
     renderTimeText(targetSec);
   }
   function clearUndoSkip() {
@@ -7319,13 +7689,13 @@ const Player = (() => {
       return;
     }
 
-    // Out-of-buffer seek: batch rapid taps over 120ms into one clean server seek
+    // Out-of-buffer seek: batch rapid taps over 80ms into one clean server seek
     pendingSeekTarget = target;
     clearTimeout(pendingSeekTimer);
     pendingSeekTimer = setTimeout(() => {
       const t = pendingSeekTarget; pendingSeekTarget = null; pendingSeekTimer = null;
       if (o && t !== null) seekTo(t, { byUser: true });
-    }, 120);
+    }, 80);
   }
 
   function skipLabelFor(s) {
@@ -7345,17 +7715,40 @@ const Player = (() => {
     return false;
   }
 
+  function maybeTriggerPrespool(p = pos()) {
+    if (!o || o.live || o.catchup || prespoolSent || !o.next?.id) return;
+    const readyEarly = spoolEof && p > 15;
+    const readyLate = duration > 60 && ((p / duration >= 0.80) || ((duration - p) <= 240) || (credits && credits > duration * 0.55 && p >= credits - 15));
+    if (!readyEarly && !readyLate) return;
+    prespoolSent = true;
+    const curOpts = o;
+    const nxt = o.next;
+    post('/api/prespool', { kind: 'series', id: nxt.id, ext: nxt.ext || '', sid: o.sid, season: nxt.season, epn: nxt.epNum ?? nxt.epn, rawN: nxt.rawN }).then((r) => {
+      if (r && Array.isArray(r.alts) && r.alts.length && curOpts?.next === nxt) {
+        nxt._alts = r.alts;
+        if (Array.isArray(curOpts.flatEps)) {
+          const match = curOpts.flatEps.find((x) => x.id === nxt.id && x.season === nxt.season);
+          if (match) match._alts = r.alts;
+        }
+      }
+    }).catch(() => {});
+  }
+
   function tick() {
     if (!o) return;
-    if (o.live) { updateLiveEdgeUi(); return; }
+    if (o.live) {
+      if (!el.classList.contains('idle') || miniFloat || isDockOpen()) updateLiveEdgeUi();
+      return;
+    }
     const p = pos();
     // A-B scene loop (instant 0ms repeat inside MSE buffer)
     if (!pro && !casting && abLoop.a !== null && abLoop.b !== null && abLoop.b > abLoop.a + 0.5 && started && p >= abLoop.b) {
       seekTo(abLoop.a);
       return;
     }
-    updateBufferedBar();
-    syncDockLiveBar();
+    const controlsVisible = !el.classList.contains('idle') || miniFloat || isDockOpen();
+    if (controlsVisible) updateBufferedBar();
+    if (miniFloat || isDockOpen()) syncDockLiveBar();
     if (!pro && !casting) {
       const sk = SKIPS.find((c) => p >= c.s && p < c.e - 2);
       let btn = $('#pSkip', el);
@@ -7379,10 +7772,17 @@ const Player = (() => {
     } else {
       $('#pSkip', el)?.remove();
     }
-    if (!draggingSeek && pendingSeekTarget === null) {
+    if (controlsVisible && !draggingSeek && pendingSeekTarget === null) {
       if (duration) {
-        const pct = Math.min(100, (p / duration) * 100);
-        const f = $('#pSeek .fill', el); if (f) { f.style.width = pct + '%'; $('#pSeek .knob', el).style.left = pct + '%'; }
+        const frac = Math.min(1, Math.max(0, p / duration));
+        const q = Math.round(frac * 2000);
+        if (q !== ui.lastSeekQ) {
+          ui.lastSeekQ = q;
+          const f = ui.pFill || $('#pSeek .fill', el);
+          const k = ui.pKnob || $('#pSeek .knob', el);
+          if (f) f.style.transform = `scaleX(${frac.toFixed(4)})`;
+          if (k) k.style.left = (frac * 100).toFixed(2) + '%';
+        }
       }
       renderTimeText(p);
     }
@@ -7400,10 +7800,7 @@ const Player = (() => {
         }
         if (o.next && !nextShown && !creditsDismissed && p >= nextAt && p > 60) showNextUp();
       }
-      if (!o.catchup && !prespoolSent && o.next?.id && duration > 60 && ((p / duration >= 0.80) || ((duration - p) <= 240) || (credits && credits > duration * 0.55 && p >= credits - 15))) {
-        prespoolSent = true;
-        post('/api/prespool', { kind: 'series', id: o.next.id, ext: o.next.ext || '', sid: o.sid, season: o.next.season, epn: o.next.epNum ?? o.next.epn, rawN: o.next.rawN }).catch(() => {});
-      }
+      maybeTriggerPrespool(p);
       if (!o.catchup && !nextSubPrewarmed && o.next?.id && duration > 60 && (p / duration >= 0.80)) {
         const slang = (o.kind === 'series' && o.sid) ? getSeriesLang(o.sid) : null;
         const subMode = slang?.subMode || (slang?.sub === 'off' ? 'off' : slang?.sub === 'ext' ? 'ext' : null);
@@ -7441,7 +7838,7 @@ const Player = (() => {
     const canSkipEd = !!(hasPostCredits && creditsEnd && duration && creditsEnd < duration - 12 && pos() < creditsEnd - 4);
     const credNoun = o.isAnime ? (SKIPS.some((c) => c.kind === 'ending') ? 'credits' : 'ending') : 'credits';
     const n = document.createElement('div'); n.className = 'next-up';
-    n.innerHTML = `${o.next.still ? `<img src="${esc(o.next.still)}" alt="">` : ''}<div><small>${ask ? 'Still watching?' : fastCredits ? `Skipping ${credNoun} · Up next` : 'Up next'}</small><b>${esc(o.next.label)}</b></div>
+    n.innerHTML = `${o.next.still ? `<img src="${esc(o.next.still)}" alt="" decoding="async">` : ''}<div><small>${ask ? 'Still watching?' : fastCredits ? `Skipping ${credNoun} · Up next` : 'Up next'}</small><b>${esc(o.next.label)}</b></div>
       <div class="nu-btns"><button class="btn btn-primary btn-sm" id="nuPlay">${I.play}<span>${ask ? 'Keep watching' : 'Play now'}</span></button>${canSkipEd ? '<button class="btn btn-ghost btn-sm" id="nuPost">Post-credits →</button>' : ''}<button class="btn btn-ghost btn-sm" id="nuStay">${credits ? `Watch ${credNoun}` : 'Dismiss'}</button></div>`;
     brStackHost().appendChild(n);
     let left = fastCredits ? 3 : 10; let t = null;
@@ -7540,8 +7937,8 @@ const Player = (() => {
       }
       if (o.next && localGet('autoplay', '1') === '1' && AUTOPLAY.chain < 10) { AUTOPLAY.chain++; o.next.go(); } else close();
     });
-    video.addEventListener('pause', () => { $('#pPlay').innerHTML = I.play; pausedSaver(); wake(); syncDockLiveBar(); });
-    video.addEventListener('play', () => { $('#pPlay').innerHTML = I.pause; clearTimeout(saverTimer); wake(); syncDockLiveBar(); });
+    video.addEventListener('pause', () => { const pb = ui.pPlay || $('#pPlay', el); if (pb) pb.innerHTML = I.play; pausedSaver(); wake(); syncDockLiveBar(); });
+    video.addEventListener('play', () => { const pb = ui.pPlay || $('#pPlay', el); if (pb) pb.innerHTML = I.pause; clearTimeout(saverTimer); wake(); syncDockLiveBar(); });
     video.addEventListener('volumechange', () => { syncVolUi(); syncDockLiveBar(); });
     $('#pBack').onclick = () => close();
     $('#pPlay').onclick = () => togglePlay(false);
@@ -7629,10 +8026,22 @@ const Player = (() => {
     });
     const sk = $('#pSeek');
     if (sk) {
-      const at = (e) => { const r = $('.track', sk).getBoundingClientRect(); return r.width ? Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) : 0; };
+      let trackRect = null;
+      let scrubRaf = 0;
+      let pendingEv = null;
+      const measureTrack = () => {
+        const tr = ui.pTrack || $('.track', sk);
+        if (tr) trackRect = tr.getBoundingClientRect();
+      };
+      const at = (e) => {
+        if (!trackRect || !trackRect.width) measureTrack();
+        return trackRect && trackRect.width ? Math.max(0, Math.min(1, (e.clientX - trackRect.left) / trackRect.width)) : 0;
+      };
+      const onResize = () => { trackRect = null; };
+      window.addEventListener('resize', onResize, { passive: true });
       const paintHover = (f) => {
-        const ht = $('.hover-t', sk); if (!ht) return;
-        ht.style.left = Math.max(4, Math.min(96, f * 100)) + '%';
+        const ht = ui.pHoverT || (ui.pHoverT = $('.hover-t', sk)); if (!ht) return;
+        ht.style.left = Math.max(4, Math.min(96, f * 100)).toFixed(2) + '%';
         if (o.live) {
           const b = Math.round((1 - f) * liveBufSecs);
           ht.textContent = liveBufSecs > 5 ? (b > 2 ? `−${fmtTime(b)}` : 'Live') : 'Live';
@@ -7646,15 +8055,30 @@ const Player = (() => {
         const f = at(e);
         paintHover(f);
         if (o.live) {
-          const fl = $('.fill', sk); const kb = $('.knob', sk);
-          if (fl) fl.style.width = f * 100 + '%';
-          if (kb) kb.style.left = f * 100 + '%';
+          const fl = ui.pFill || $('.fill', sk); const kb = ui.pKnob || $('.knob', sk);
+          if (fl) fl.style.transform = `scaleX(${f.toFixed(4)})`;
+          if (kb) kb.style.left = (f * 100).toFixed(2) + '%';
+          ui.lastLiveFillQ = Math.round(f * 2000);
         } else if (duration) {
           paintSeekPreview(f * duration);
         }
       };
+      const scheduleScrub = (ev) => {
+        pendingEv = ev;
+        if (scrubRaf) return;
+        scrubRaf = requestAnimationFrame(() => {
+          scrubRaf = 0;
+          const curEv = pendingEv; pendingEv = null;
+          if (!curEv || !o) return;
+          if (draggingSeek) paintDrag(curEv);
+          else paintHover(at(curEv));
+        });
+      };
       let dragMove = null; let dragUp = null; let dragCancel = null;
       const cleanupDrag = () => {
+        window.removeEventListener('resize', onResize);
+        if (scrubRaf) { cancelAnimationFrame(scrubRaf); scrubRaf = 0; }
+        pendingEv = null;
         if (dragMove) { window.removeEventListener('pointermove', dragMove); dragMove = null; }
         if (dragUp) { window.removeEventListener('pointerup', dragUp); dragUp = null; }
         if (dragCancel) { window.removeEventListener('pointercancel', dragCancel); dragCancel = null; }
@@ -7663,7 +8087,11 @@ const Player = (() => {
       const endDrag = (e, commit) => {
         if (!draggingSeek) return;
         draggingSeek = false;
-        cleanupDrag();
+        if (scrubRaf) { cancelAnimationFrame(scrubRaf); scrubRaf = 0; }
+        pendingEv = null;
+        if (dragMove) { window.removeEventListener('pointermove', dragMove); dragMove = null; }
+        if (dragUp) { window.removeEventListener('pointerup', dragUp); dragUp = null; }
+        if (dragCancel) { window.removeEventListener('pointercancel', dragCancel); dragCancel = null; }
         sk.classList.remove('dragging');
         try { sk.releasePointerCapture(e.pointerId); } catch {}
         if (commit) {
@@ -7673,36 +8101,67 @@ const Player = (() => {
         }
         sk.blur(); focusPlayer(); wake();
       };
+      sk.addEventListener('pointerenter', measureTrack, { passive: true });
       sk.addEventListener('pointerdown', (e) => {
         if (e.button !== 0) return;
         e.preventDefault();
+        measureTrack();
         draggingSeek = true;
         sk.classList.add('dragging');
         try { sk.setPointerCapture(e.pointerId); } catch {}
-        cleanupDrag();
-        dragMove = (ev) => paintDrag(ev);
+        if (dragMove) window.removeEventListener('pointermove', dragMove);
+        if (dragUp) window.removeEventListener('pointerup', dragUp);
+        if (dragCancel) window.removeEventListener('pointercancel', dragCancel);
+        dragMove = scheduleScrub;
         dragUp = (ev) => endDrag(ev, true);
         dragCancel = (ev) => endDrag(ev, false);
-        window.addEventListener('pointermove', dragMove);
+        window.addEventListener('pointermove', dragMove, { passive: true });
         window.addEventListener('pointerup', dragUp);
         window.addEventListener('pointercancel', dragCancel);
         paintDrag(e);
         wake();
       });
       sk.addEventListener('pointermove', (e) => {
-        if (!draggingSeek) paintHover(at(e));
-      });
+        if (!draggingSeek) scheduleScrub(e);
+      }, { passive: true });
     }
     const wake = () => {
-      el.classList.remove('idle');
-      clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        if (video && !video.paused && !hoveringCtrl && !draggingSeek && !hasOpenPopover() && !isDockOpen()) el.classList.add('idle');
-      }, oled() ? 2500 : 3000);
+      const wasIdle = el.classList.contains('idle');
+      if (wasIdle) {
+        el.classList.remove('idle');
+        if (o && !o.live) {
+          updateBufferedBar();
+          if (!draggingSeek && pendingSeekTarget === null) {
+            const pNow = pos();
+            if (duration) {
+              const frac = Math.min(1, Math.max(0, pNow / duration));
+              const q = Math.round(frac * 2000);
+              if (q !== ui.lastSeekQ) {
+                ui.lastSeekQ = q;
+                const f = ui.pFill || $('#pSeek .fill', el);
+                const k = ui.pKnob || $('#pSeek .knob', el);
+                if (f) f.style.transform = `scaleX(${frac.toFixed(4)})`;
+                if (k) k.style.left = (frac * 100).toFixed(2) + '%';
+              }
+            }
+            renderTimeText(pNow);
+          }
+        } else if (o?.live) {
+          updateLiveEdgeUi();
+        }
+      }
+      const now = performance.now();
+      if (wasIdle || !idleTimer || (now - lastWakeArmAt) >= 250) {
+        lastWakeArmAt = now;
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          if (video && !video.paused && !hoveringCtrl && !draggingSeek && !hasOpenPopover() && !isDockOpen()) el.classList.add('idle');
+        }, oled() ? 2500 : 3000);
+      }
       if (video?.paused) pausedSaver();
     };
     wakeControls = wake;
-    el.onmousemove = wake; wake();
+    el.addEventListener('mousemove', wake, { passive: true }); wake();
     $$('.pc-top, .pc-bottom', pc).forEach((bar) => {
       bar.addEventListener('mouseenter', () => { hoveringCtrl = true; wake(); });
       bar.addEventListener('mouseleave', () => { hoveringCtrl = false; wake(); });
@@ -7907,6 +8366,7 @@ const Player = (() => {
 
   async function close(switching = false) {
     if (!o) return;
+    const closingDetailKey = (o.kind === 'series' && o.sid) ? `/api/series/${o.sid}` : (o.kind === 'movie' && o.id) ? `/api/movie/${o.id}` : null;
     Mse.destroy();
     clearScenePolls();
     clearAiSubJob(); clearDvrTimer(); dvrRec = null; clearTimeout(castVolTimer);
@@ -7928,10 +8388,11 @@ const Player = (() => {
     save(); flushWatched(); clearInterval(saveTimer); clearInterval(subTimer); clearInterval(syncTimer); clearTimeout(stallTimer); clearTimeout(stallTimer2); clearTimeout(idleTimer);
     stallAt = 0; started = false; clearTimeout(stallTimer2);
     if (video) { video.removeAttribute('src'); video.load(); }
-    o = null; clearTimeout(stallTimer2); stallAt = 0;
+    o = null; ui = {}; dispSettlePromise = null; lastWakeArmAt = 0; clearTimeout(stallTimer2); stallAt = 0;
     await post('/api/stop', { pg: PAGE_ID, keepPre: !!switching }).catch(() => {});
     if (!switching) {
-      invalidateCache('/api/home', '/api/anime', '/api/docs', '/api/mylist');
+      if (closingDetailKey) invalidateCache('/api/home', '/api/anime', '/api/docs', '/api/mylist', closingDetailKey);
+      else invalidateCache('/api/home', '/api/anime', '/api/docs', '/api/mylist');
       post('/api/display/restore', {}).catch(() => {});
       if (PLAYER_STATE.open) { PLAYER_STATE.open = false; if (history.state?.player) { PLAYER_STATE.ignorePop = true; history.back(); } }
       try { navigator.keyboard?.unlock?.(); } catch {}
@@ -7963,7 +8424,7 @@ const Player = (() => {
   // - On VOD with default wheelMode='dock': scroll down glides smoothly into the Fullscreen Theater Panel
   //   (Episodes, Chapters, Bookmarks, Stream, Cast X-Ray, More); scroll up from top of panel returns to full video!
   // - On Live TV or wheelMode='vol': wheel adjusts volume over video while still allowing native scrolling inside open panels.
-  window.addEventListener('wheel', (e) => {
+  el.addEventListener('wheel', (e) => {
     if (el.hidden || !o || miniFloat || ($('#cmdk') && !$('#cmdk').hidden) || document.querySelector('.saver')) return;
     if (e.ctrlKey || e.metaKey) return;
     const tgt = e.target;
@@ -8372,17 +8833,46 @@ const Saver = (() => {
   }
   function hide() { if (!elx) return false; elx.remove(); elx = null; clearInterval(t); clearInterval(drift); return true; }
   // menus idle for 5 minutes (not while a video plays)
-  const arm = () => { clearTimeout(idleT); idleT = setTimeout(() => { const v = $('#player video'); if (!v || v.paused) show(); }, 300000); };
-  ['mousemove', 'keydown', 'pointerdown', 'wheel', 'touchstart'].forEach((ev) => document.addEventListener(ev, (e) => {
-    if (hide() && ev === 'keydown') { e.preventDefault(); e.stopImmediatePropagation(); }
-    arm();
-  }, true));
-  arm();
-  return { show, hide, touch: arm };
+  let lastArm = 0;
+  const arm = (force = false) => {
+    const now = performance.now();
+    if (!force && idleT && (now - lastArm) < 2000) return;
+    lastArm = now;
+    clearTimeout(idleT);
+    idleT = setTimeout(() => { const v = $('#player video'); if (!v || v.paused) show(); }, 300000);
+  };
+  document.addEventListener('keydown', (e) => {
+    if (hide()) { e.preventDefault(); e.stopImmediatePropagation(); }
+    arm(true);
+  }, true);
+  ['mousemove', 'pointerdown', 'wheel', 'touchstart'].forEach((ev) => document.addEventListener(ev, () => {
+    hide();
+    arm(false);
+  }, { capture: true, passive: true }));
+  arm(true);
+  return { show, hide, touch: () => arm(true) };
 })();
 window.__saver = Saver;
-function localGet(k, d) { try { return localStorage.getItem('mq.' + k) ?? d; } catch { return d; } }
-function localSet(k, v) { try { localStorage.setItem('mq.' + k, v); } catch {} }
+function localGet(k, d) {
+  if (LOCAL_CACHE.has(k)) {
+    const v = LOCAL_CACHE.get(k);
+    return v === null ? d : v;
+  }
+  try {
+    const v = localStorage.getItem('mq.' + k);
+    LOCAL_CACHE.set(k, v);
+    return v ?? d;
+  } catch { return d; }
+}
+function localSet(k, v) {
+  const s = String(v);
+  LOCAL_CACHE.set(k, s);
+  try { localStorage.setItem('mq.' + k, s); } catch {}
+}
+function localDel(k) {
+  LOCAL_CACHE.set(k, null);
+  try { localStorage.removeItem('mq.' + k); } catch {}
+}
 const LANGS = { en: 'English', eng: 'English', fr: 'French', fre: 'French', fra: 'French', es: 'Spanish', spa: 'Spanish', de: 'German', ger: 'German', deu: 'German', it: 'Italian', ita: 'Italian', pt: 'Portuguese', por: 'Portuguese', ja: 'Japanese', jpn: 'Japanese', ko: 'Korean', kor: 'Korean', hi: 'Hindi', hin: 'Hindi', ar: 'Arabic', ara: 'Arabic', ru: 'Russian', rus: 'Russian', zh: 'Chinese', chi: 'Chinese', zho: 'Chinese', tr: 'Turkish', tur: 'Turkish', nl: 'Dutch', dut: 'Dutch', nld: 'Dutch', pl: 'Polish', pol: 'Polish', ta: 'Tamil', tam: 'Tamil' };
 const langName = (l) => LANGS[(l || '').toLowerCase()] || (l && l !== 'und' ? l.toUpperCase() : '');
 
@@ -8579,18 +9069,18 @@ async function pageGuide() {
   $('#gNext').onclick = () => { guideState.from += 3 * 3600e3; pageGuide(); };
   $('#gNow').onclick = () => { guideState.from = null; pageGuide(); };
   $('#gRange').textContent = `${dayLabel(from)} ${fmtClock(from)} – ${fmtClock(to)}`;
-  const d = await api(`/api/guide?cat=${encodeURIComponent(guideState.group)}&from=${from}&hours=${hours}`, { signal: sig }).catch((e) => { if (isAbort(e)) return null; throw e; });
+  const guideUrl = `/api/guide?cat=${encodeURIComponent(guideState.group)}&from=${from}&hours=${hours}`;
+  const d = await apiCached(guideUrl, 60000).catch((e) => { if (isAbort(e)) return null; throw e; });
   if (!d || my !== routeGen || myGuide !== guideReqGen) return;
   const W = hours * 60 * GUIDE_PX_PER_MIN; const x = (t) => ((Math.max(from, Math.min(to, t)) - from) / 60e3) * GUIDE_PX_PER_MIN;
   let ruler = ''; for (let t = from; t < to; t += half) ruler += `<span style="left:${x(t)}px">${fmtClock(t)}</span>`;
   // channels with listings first; the rest behind a toggle
   const withData = d.rows.filter((r) => r.progs.length); const without = d.rows.length - withData.length;
-  const shown = guideState.all || !withData.length ? d.rows : withData;
-  d.rows = shown;
-  const anyCatch = shown.some((r) => r.archive);
+  const rowsData = guideState.all || !withData.length ? d.rows : withData;
+  const anyCatch = rowsData.some((r) => r.archive);
   $('#gLegend').textContent = anyCatch ? '⟲ = watch from the start / catch-up' : 'Catch-up isn’t offered on these channels (your provider has it on UK & Irish channels)';
   if (without && withData.length) { const b = $('#gAll'); b.hidden = false; b.textContent = guideState.all ? 'Hide channels without listings' : `+ ${without} without listings`; b.onclick = () => { guideState.all = !guideState.all; pageGuide(); }; }
-  const rows = d.rows.map((r, ri) => {
+  const rows = rowsData.map((r, ri) => {
     const blocks = r.progs.map((p, pi) => {
       const past = p.e <= d.now; const live = p.s <= d.now && p.e > d.now; const canCatch = r.archive && p.s >= d.now - r.archive * 86400e3 && p.s < d.now;
       const w = Math.max(4, x(p.e) - x(p.s) - 2);
@@ -8598,11 +9088,11 @@ async function pageGuide() {
       return `<button class="gp ${past ? 'past' : ''} ${live ? 'now' : ''} ${canCatch ? 'cu' : ''} ${p.reminded ? 'reminded' : ''}" style="left:${x(p.s)}px;width:${w}px" data-gr="${ri}" data-gp="${pi}" title="${esc(p.title)} · ${fmtClock(p.s)}–${fmtClock(p.e)}">
         <b>${p.reminded ? '🔔 ' : ''}${canCatch && !live ? '⟲ ' : ''}${esc(p.title)}</b><small>${fmtClock(p.s)}</small>${bar}</button>`;
     }).join('');
-    return `<div class="g-row"><button class="g-ch" data-gch="${ri}" title="${esc(r.title)}">${r.logo ? `<img src="${esc(r.logo)}" alt="" loading="lazy">` : ''}<span>${esc(r.title)}</span>${r.feeds.length > 1 ? `<small>${r.feeds.length} feeds</small>` : ''}</button>
+    return `<div class="g-row"><button class="g-ch" data-gch="${ri}" title="${esc(r.title)}">${r.logo ? `<img src="${esc(r.logo)}" alt="" loading="lazy" decoding="async">` : ''}<span>${esc(r.title)}</span>${r.feeds.length > 1 ? `<small>${r.feeds.length} feeds</small>` : ''}</button>
       <div class="g-line" style="width:${W}px">${blocks || '<span class="g-none">No guide data for this channel</span>'}</div></div>`;
   }).join('');
   const nowX = d.now > from && d.now < to ? x(d.now) : -1;
-  $('#guide').innerHTML = d.rows.length ? `<div class="g-scroll"><div class="g-ruler" style="width:${W}px">${ruler}</div>${nowX >= 0 ? `<div class="g-nowline" style="left:calc(var(--gch) + ${nowX}px)"></div>` : ''}${rows}</div>`
+  $('#guide').innerHTML = rowsData.length ? `<div class="g-scroll"><div class="g-ruler" style="width:${W}px">${ruler}</div>${nowX >= 0 ? `<div class="g-nowline" style="left:calc(var(--gch) + ${nowX}px)"></div>` : ''}${rows}</div>`
     : `<div class="empty">${guideState.group === 'favs' ? 'Star channels in Live TV (or pick a group above) to build your guide.' : 'No channels in this group.'}</div>`;
   const sc = $('.g-scroll'); if (sc && nowX > 200) sc.scrollLeft = nowX - 200;
   const feedsOf = (r) => r.feeds.map((f) => ({ id: f.id, channel: `${r.title} · ${f.label}`, label: f.label }));
@@ -8612,16 +9102,17 @@ async function pageGuide() {
     guideEl.onclick = (ev) => {
       const gch = ev.target.closest('[data-gch]');
       if (gch) {
-        const r = d.rows[+gch.dataset.gch];
+        const r = rowsData[+gch.dataset.gch];
         if (r) live(r);
         return;
       }
       const gp = ev.target.closest('[data-gp]');
       if (gp) {
-        const r = d.rows[+gp.dataset.gr];
+        const r = rowsData[+gp.dataset.gr];
         const p = r?.progs?.[+gp.dataset.gp];
         if (!r || !p) return;
         openProgSheet(r, p, (fid) => live(r, fid), () => {
+          invalidateCache('/api/guide');
           gp.classList.toggle('reminded', !!p.reminded);
           const bEl = $('b', gp);
           if (bEl) bEl.textContent = `${p.reminded ? '🔔 ' : ''}${r.archive && p.s < Date.now() && p.e <= Date.now() ? '⟲ ' : ''}${p.title}`;
@@ -8657,7 +9148,7 @@ function openProgSheet(r, p, goLive, onRemindChange) {
     : '';
   openModal(`<div class="sheet settings prog-sheet"><button class="close" aria-label="Close">${I.close}</button>
     <h2>${esc(p.title)}</h2>
-    <div class="ps-meta">${r.logo ? `<img src="${esc(r.logo)}" alt="" onerror="this.remove()">` : ''}<b>${esc(r.title)}</b><span>· ${esc(dayLabel(p.s))} ${fmtClock(p.s)}–${fmtClock(p.e)} (${runtime(durMin)})</span>${badge}</div>
+    <div class="ps-meta">${r.logo ? `<img src="${esc(r.logo)}" alt="" decoding="async" onerror="this.remove()">` : ''}<b>${esc(r.title)}</b><span>· ${esc(dayLabel(p.s))} ${fmtClock(p.s)}–${fmtClock(p.e)} (${runtime(durMin)})</span>${badge}</div>
     <p class="ps-desc">${esc(p.desc || 'No programme description available.')}</p>
     ${feedPicker}
     <div class="btns">${btns}</div></div>`);
@@ -8692,7 +9183,7 @@ function playCatchup(r, p, resumeSec) {
 async function pageTonight() {
   const my = routeGen;
   const sig = routeAbort?.signal;
-  const [t, sp] = await Promise.all([api('/api/tonight', { signal: sig }), api('/api/sports', { signal: sig }).catch(() => ({ fixtures: [], events: [], teams: [] }))]);
+  const [t, sp] = await Promise.all([apiCached('/api/tonight', 60000), apiCached('/api/sports', 45000).catch(() => ({ fixtures: [], events: [], teams: [] }))]);
   if (my !== routeGen) return;
   const now = t.now; const until = t.until;
   const games = sp.fixtures.filter((f) => !f.completed && f.start < until && f.start > now - 4 * 3600e3).sort((a, b) => (b.fav - a.fav) || a.start - b.start);
@@ -8704,7 +9195,7 @@ async function pageTonight() {
   if (liveEv.length) html += row({ id: 'tn-live', title: 'Live now', sub: `${liveEv.length}` }, liveEv.slice(0, 40).map(eventCard).join(''));
   if (soonEv.length) html += row({ id: 'tn-soon', title: 'Starting later', sub: `${soonEv.length}` }, soonEv.slice(0, 40).map(eventCard).join(''));
   html += `<div class="section-label">${t.mine ? 'On your channels' : `On TV tonight · ${esc(t.city)}`}</div>`;
-  html += t.favs.length ? `<div class="tn-chs">${t.favs.map((c, ci) => `<div class="tn-ch"><button class="tn-logo" data-tch="${ci}" title="Watch ${esc(c.title)} live">${c.logo ? `<img src="${esc(c.logo)}" alt="" loading="lazy">` : ''}<b>${esc(c.title)}</b></button>
+  html += t.favs.length ? `<div class="tn-chs">${t.favs.map((c, ci) => `<div class="tn-ch"><button class="tn-logo" data-tch="${ci}" title="Watch ${esc(c.title)} live">${c.logo ? `<img src="${esc(c.logo)}" alt="" loading="lazy" decoding="async">` : ''}<b>${esc(c.title)}</b></button>
       <div class="tn-progs">${c.progs.map((p) => `<div class="tn-p ${p.s <= now ? 'now' : ''}"><time>${p.s <= now ? 'Now' : fmtClock(p.s)}</time><span>${esc(p.title)}</span></div>`).join('')}</div></div>`).join('')}</div>`
     : `<div class="empty">No TV listings available right now.</div>`;
   if (!t.mine && t.favs.length) html += `<p class="muted" style="padding:6px var(--gutter,4%)">Star channels in Live TV to choose which ones show here.</p>`;
@@ -8782,7 +9273,7 @@ function setTvMode(on, quiet) {
 }
 if (localGet('tvmode', '0') === '1') setTvMode(true, true);
 document.body.classList.toggle('oled', localGet('oled', '1') === '1');
-{ let ct; document.addEventListener('mousemove', () => { document.body.classList.remove('nocursor'); clearTimeout(ct); ct = setTimeout(() => document.body.classList.contains('tv') && document.body.classList.add('nocursor'), 3000); }); }
+{ let ct; let lastMove = 0; document.addEventListener('mousemove', () => { if (!document.body.classList.contains('tv')) return; const now = performance.now(); if (ct && (now - lastMove) < 250 && !document.body.classList.contains('nocursor')) return; lastMove = now; document.body.classList.remove('nocursor'); clearTimeout(ct); ct = setTimeout(() => document.body.classList.contains('tv') && document.body.classList.add('nocursor'), 3000); }, { passive: true }); }
 
 // Gamepad: d-pad / left stick = arrows, A = select, B = back, Start = play/pause, X = subtitles, Y = search.
 (() => {

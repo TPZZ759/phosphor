@@ -169,7 +169,48 @@ async fn localhost_guard(req: Request, next: Next) -> Response {
 }
 
 fn j(v: Value) -> Response { ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response() }
-fn ja(v: Arc<Value>) -> Response { ([(header::CACHE_CONTROL, "no-store"), (header::CONTENT_TYPE, "application/json; charset=utf-8")], serde_json::to_vec(&*v).unwrap()).into_response() }
+fn ja_bytes(b: bytes::Bytes) -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+        ],
+        b,
+    )
+        .into_response()
+}
+
+#[derive(Clone, Copy)]
+struct Compressible;
+
+impl tower_http::compression::predicate::Predicate for Compressible {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool {
+        if matches!(response.status(), StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
+            return false;
+        }
+        if response.headers().contains_key(header::CONTENT_ENCODING) {
+            return false;
+        }
+        let Some(ct) = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        matches!(
+            mime.as_str(),
+            "application/json"
+                | "text/html"
+                | "text/css"
+                | "application/javascript"
+                | "text/javascript"
+                | "text/vtt"
+                | "image/svg+xml"
+        )
+    }
+}
 fn err(code: u16, msg: &str) -> Response { (StatusCode::from_u16(code).unwrap(), Json(json!({ "ok": false, "error": msg }))).into_response() }
 fn not_ready(app: &App) -> Option<Response> {
     if app.ready() { return None; }
@@ -263,7 +304,10 @@ async fn main() {
         .with_state(app.clone());
     let static_files = tower_http::services::ServeDir::new(&app.public).fallback(tower_http::services::ServeFile::new(app.public.join("index.html")));
     // no-cache: the browser revalidates (cheap 304s), so front-end updates always load.
-    let router = api.fallback_service(static_files).layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache")));
+    let router = api
+        .fallback_service(static_files)
+        .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache")))
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true).compress_when(Compressible));
     let addr = app.port();
     spool::set_port(addr);
     livebuf::set_port(addr);
@@ -333,6 +377,7 @@ async fn backup_route(State(app): A) -> Response {
 
 // ---------------------------------------------------------------- background
 async fn startup(app: Arc<App>) {
+    std::thread::spawn(crate::stream::Streamer::prewarm_nvenc);
     {
         let data = app.data.clone();
         let _ = tokio::task::spawn_blocking(move || extsubs::cleanup_temp_files(&data)).await;
@@ -415,18 +460,30 @@ impl Drop for AtomicFlagGuard<'_> {
 
 async fn prewarm_once(app: Arc<App>) {
     let t0 = std::time::Instant::now();
+    // Wave 1: above-the-fold home & hero
     let _ = tokio::join!(
         app.memo("hero", 30 * 60_000, rec::hero),
         app.memo("home-shared", 30 * 60_000, rec::home_shared),
+        app.memo("foryou", 20 * 60_000, rec::for_you),
+    );
+    // Wave 2: main browse catalogs
+    let _ = tokio::join!(
         app.memo("movies", 30 * 60_000, |a| async move { page_rows(a, false).await }),
         app.memo("series", 30 * 60_000, |a| async move { page_rows(a, true).await }),
-        app.memo("sports", 45_000, sports_compute),
-        app.memo("foryou", 20 * 60_000, rec::for_you),
+    );
+    // Wave 3: specialty hubs + sports (skip sports if still fresh)
+    let sports_fut = async {
+        if app.memo.get_fresh("sports", 40_000).is_none() {
+            let _ = app.memo("sports", 45_000, sports_compute).await;
+        }
+    };
+    let _ = tokio::join!(
         app.memo("anime", 30 * 60_000, anime::page),
         app.memo("docs", 30 * 60_000, docs::page),
         app.memo("showcase", 20 * 60_000, |a| async move {
             tokio::task::spawn_blocking(move || showcase::hub(&a)).await.unwrap_or_default()
-        })
+        }),
+        sports_fut,
     );
     println!("[prewarm] pages ready in {}ms", t0.elapsed().as_millis());
 }
@@ -459,7 +516,7 @@ async fn prewarm(app: Arc<App>) {
 }
 fn spawn_loops(app: Arc<App>) {
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(1)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || b.state.flush()).await; } });
-    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(10)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || { b.tmdb.flush(); b.skipdb.save_if_dirty(false); b.stream.flush_probes(); }).await; } });
+    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(10)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || { b.tmdb.flush(); b.skipdb.save_if_dirty(false); b.stream.flush_probes(); b.omdb.flush_if_dirty(); }).await; } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(600)).await; if !a.stream.is_active() && !mpv::running(&a) && !livebuf::is_active() && !spool::is_connected() { prewarm(a.clone()).await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(60)).await; if a.ready() { fixtures::alerts(&a).await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(30)).await; reminders_tick(&a); } });
@@ -631,7 +688,7 @@ async fn settings_post(State(app): A, Json(b): Json<Value>) -> Response {
 async fn sync_now(State(app): A) -> Response { tokio::spawn(sync(app.clone())); j(json!({ "ok": true })) }
 
 // ---------------------------------------------------------------- pages
-async fn hero(State(app): A) -> Response { if let Some(r) = not_ready(&app) { return r; } ja(app.memo("hero", 30 * 60_000, rec::hero).await) }
+async fn hero(State(app): A) -> Response { if let Some(r) = not_ready(&app) { return r; } ja_bytes(app.memo_bytes("hero", 30 * 60_000, rec::hero).await) }
 async fn home(State(app): A) -> Response { if let Some(r) = not_ready(&app) { return r; } j(rec::home(&app).await) }
 async fn for_you_page(State(app): A, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -645,14 +702,16 @@ async fn for_you_page(State(app): A, Query(q): Q) -> Response {
             .unwrap_or_default();
         return j(Value::Array(items));
     }
-    let v = app.memo("foryou", 20 * 60_000, rec::for_you).await;
-    if v.as_array().is_some_and(|a| a.len() >= limit || limit == 40) {
-        if limit == 40 {
-            return ja(v);
-        }
-        return j(Value::Array(v.as_array().unwrap().iter().take(limit).cloned().collect()));
+    if limit == 40 {
+        return ja_bytes(app.memo_bytes("foryou", 20 * 60_000, rec::for_you).await);
     }
-    ja(v)
+    let entry = app.memo_entry("foryou", 20 * 60_000, rec::for_you).await;
+    if let Some(arr) = entry.val.as_array() {
+        if arr.len() >= limit {
+            return j(Value::Array(arr.iter().take(limit).cloned().collect()));
+        }
+    }
+    ja_bytes(entry.bytes.clone())
 }
 async fn page_rows(app: Arc<App>, tv: bool) -> Value {
     let mt = if tv { "tv" } else { "movie" };
@@ -689,6 +748,13 @@ async fn page_rows(app: Arc<App>, tv: bool) -> Value {
     match out.iter().position(|r| crate::re!(r"^(m|s)-g").is_match(r["id"].as_str().unwrap_or(""))) { Some(at) => { out.splice(at..at, rest); } None => out.extend(rest) }
     Value::Array(out.into_iter().filter(|r| r["items"].as_array().is_some_and(|a| !a.is_empty())).collect())
 }
+fn has_saved_rows_for(app: &App, mt: &str) -> bool {
+    app.state.read(|st| {
+        st["savedRows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["kind"] == mt))
+    })
+}
 fn saved_rows_for(app: &App, mt: &str) -> Vec<Value> {
     let rows: Vec<Value> = app.state.read(|st| st["savedRows"].as_array().cloned().unwrap_or_default());
     rows.into_iter().filter(|r| r["kind"] == mt).map(|r| {
@@ -699,22 +765,45 @@ fn saved_rows_for(app: &App, mt: &str) -> Vec<Value> {
 }
 async fn movies_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let rows = app.memo("movies", 30 * 60_000, |a| async move { page_rows(a, false).await }).await;
-    let mut out = saved_rows_for(&app, "movie"); out.extend(rows.as_array().cloned().unwrap_or_default()); j(Value::Array(out))
+    if !has_saved_rows_for(&app, "movie") {
+        return ja_bytes(app.memo_bytes("movies", 30 * 60_000, |a| async move { page_rows(a, false).await }).await);
+    }
+    let a = app.clone();
+    let (entry, saved) = tokio::join!(
+        app.memo_entry("movies", 30 * 60_000, |a| async move { page_rows(a, false).await }),
+        async move { tokio::task::spawn_blocking(move || saved_rows_for(&a, "movie")).await.unwrap_or_default() }
+    );
+    if saved.is_empty() {
+        return ja_bytes(entry.bytes.clone());
+    }
+    let mut out = saved;
+    out.extend(entry.val.as_array().cloned().unwrap_or_default());
+    j(Value::Array(out))
 }
 async fn series_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let rows = app.memo("series", 30 * 60_000, |a| async move { page_rows(a, true).await }).await;
-    let mut out = saved_rows_for(&app, "tv"); out.extend(rows.as_array().cloned().unwrap_or_default()); j(Value::Array(out))
+    if !has_saved_rows_for(&app, "tv") {
+        return ja_bytes(app.memo_bytes("series", 30 * 60_000, |a| async move { page_rows(a, true).await }).await);
+    }
+    let a = app.clone();
+    let (entry, saved) = tokio::join!(
+        app.memo_entry("series", 30 * 60_000, |a| async move { page_rows(a, true).await }),
+        async move { tokio::task::spawn_blocking(move || saved_rows_for(&a, "tv")).await.unwrap_or_default() }
+    );
+    if saved.is_empty() {
+        return ja_bytes(entry.bytes.clone());
+    }
+    let mut out = saved;
+    out.extend(entry.val.as_array().cloned().unwrap_or_default());
+    j(Value::Array(out))
 }
 async fn anime_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
     let (base, cw_all, fy_all) = tokio::join!(
-        app.memo("anime", 30 * 60_000, anime::page),
+        app.memo_entry("anime", 30 * 60_000, anime::page),
         rec::continue_watching(&app),
         app.memo("foryou", 20 * 60_000, rec::for_you)
     );
-    let mut v = (*base).clone();
     let cat = app.catalog();
     let cw: Vec<Value> = cw_all.into_iter().filter(|it| {
         if it["k"] == "e" { it["sid"].as_i64().and_then(|sid| cat.series_item(sid)).is_some_and(|s| anime::is_anime_item(&app, s)) }
@@ -730,6 +819,10 @@ async fn anime_page(State(app): A) -> Response {
         else if it["k"] == "m" { cat.movie(id).is_some_and(|m| anime::is_anime_item(&app, m)) }
         else { false }
     }).cloned().collect();
+    if cw.is_empty() && new_eps.is_empty() && fy_anime.len() < 4 {
+        return ja_bytes(base.bytes.clone());
+    }
+    let mut v = (*base.val).clone();
     if let Some(rows) = v["rows"].as_array_mut() {
         let mut insert_at = 0usize;
         if !cw.is_empty() {
@@ -749,28 +842,36 @@ async fn anime_page(State(app): A) -> Response {
 }
 async fn anime_browse(State(app): A, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    j(anime::browse(&app, &q))
+    let a = app.clone();
+    let v = tokio::task::spawn_blocking(move || anime::browse(&a, &q)).await.unwrap_or_default();
+    j(v)
 }
 async fn docs_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let base = app.memo("docs", 30 * 60_000, docs::page).await;
-    let mut v = (*base).clone();
+    let (base, cw_all) = tokio::join!(
+        app.memo_entry("docs", 30 * 60_000, docs::page),
+        rec::continue_watching(&app)
+    );
     let cat = app.catalog();
-    let cw: Vec<Value> = rec::continue_watching(&app).await.into_iter().filter(|it| {
+    let cw: Vec<Value> = cw_all.into_iter().filter(|it| {
         if it["k"] == "e" { it["sid"].as_i64().and_then(|sid| cat.series_item(sid)).is_some_and(|s| docs::is_doc_item(&app, s)) }
         else if it["k"] == "m" { it["id"].as_i64().and_then(|id| cat.movie(id)).is_some_and(|m| docs::is_doc_item(&app, m)) }
         else { false }
     }).collect();
-    if !cw.is_empty() {
-        if let Some(rows) = v["rows"].as_array_mut() {
-            rows.insert(0, json!({ "id": "doc-continue", "title": "Continue Watching Documentaries", "items": cw, "style": "continue" }));
-        }
+    if cw.is_empty() {
+        return ja_bytes(base.bytes.clone());
+    }
+    let mut v = (*base.val).clone();
+    if let Some(rows) = v["rows"].as_array_mut() {
+        rows.insert(0, json!({ "id": "doc-continue", "title": "Continue Watching Documentaries", "items": cw, "style": "continue" }));
     }
     j(v)
 }
 async fn docs_browse(State(app): A, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    j(docs::browse(&app, &q))
+    let a = app.clone();
+    let v = tokio::task::spawn_blocking(move || docs::browse(&a, &q)).await.unwrap_or_default();
+    j(v)
 }
 async fn fights_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -790,10 +891,10 @@ async fn fights_card(State(app): A, Path(id): Path<i64>) -> Response {
 }
 async fn showcase_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let v = app.memo("showcase", 20 * 60_000, |a| async move {
+    let b = app.memo_bytes("showcase", 20 * 60_000, |a| async move {
         tokio::task::spawn_blocking(move || showcase::hub(&a)).await.unwrap_or_default()
     }).await;
-    ja(v)
+    ja_bytes(b)
 }
 async fn showcase_browse(State(app): A, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -809,20 +910,20 @@ async fn showcase_upgrades(State(app): A) -> Response {
 }
 async fn radar_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let v = app.memo("radar", 15 * 60_000, radar::radar).await;
-    ja(v)
+    let b = app.memo_bytes("radar", 15 * 60_000, radar::radar).await;
+    ja_bytes(b)
 }
 async fn dna_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let v = app.memo("dna", 10 * 60_000, dna::profile).await;
-    ja(v)
+    let b = app.memo_bytes("dna", 10 * 60_000, dna::profile).await;
+    ja_bytes(b)
 }
 async fn specials_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let v = app.memo("specials", 20 * 60_000, |a| async move {
+    let b = app.memo_bytes("specials", 20 * 60_000, |a| async move {
         tokio::task::spawn_blocking(move || dna::specials_hub(&a)).await.unwrap_or_default()
     }).await;
-    ja(v)
+    ja_bytes(b)
 }
 async fn specials_browse(State(app): A, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -832,10 +933,10 @@ async fn specials_browse(State(app): A, Query(q): Q) -> Response {
 }
 async fn marathons_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let v = app.memo("marathons", 10 * 60_000, |a| async move {
+    let b = app.memo_bytes("marathons", 10 * 60_000, |a| async move {
         tokio::task::spawn_blocking(move || marathons::list(&a)).await.unwrap_or_default()
     }).await;
-    ja(v)
+    ja_bytes(b)
 }
 async fn marathons_detail(State(app): A, Path(slug): Path<String>, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
@@ -1056,8 +1157,52 @@ async fn extsubs_auto_route(State(app): A, Json(b): Json<Value>) -> Response {
     j(extsubs::auto_fetch_best(app, key, mt, tmdb, imdb, season, ep, title, fps).await)
 }
 async fn skips_live_route(State(app): A, Path(ep): Path<i64>, Query(q): Q) -> Response {
-    let is_anime = q.get("anime").is_some_and(|v| v == "1" || v == "true");
+    let e = if ep > 0 { app.skips.entry(ep) } else { Value::Null };
+    let sid = q.get("sid").and_then(|x| x.parse::<i64>().ok()).filter(|&x| x > 0)
+        .or_else(|| e["sid"].as_i64())
+        .unwrap_or(0);
+    let sn = q.get("s").and_then(|x| x.parse::<i64>().ok())
+        .or_else(|| e["season"].as_i64())
+        .unwrap_or(-1);
+    let en = q.get("n").and_then(|x| x.parse::<i64>().ok()).filter(|&x| x > 0)
+        .or_else(|| e["n"].as_i64())
+        .unwrap_or(0);
+    let dur = q.get("dur").and_then(|x| x.parse::<f64>().ok()).filter(|&x| x > 0.0)
+        .or_else(|| e["dur"].as_f64())
+        .unwrap_or(0.0);
+    let q_anime = q.get("anime").is_some_and(|v| v == "1" || v == "true");
+    let (tmdb, imdb, is_anime) = resolve_series_ids(&app, sid, q.get("tmdb").map(|s| s.as_str()), q.get("imdb").map(|s| s.as_str()), q_anime);
     let mut v = scene::live_status_json(&app, ep, is_anime);
+    let cached_remote = if sn >= 0 && en > 0 {
+        skipdb::SkipDb::cache_key(&tmdb, &imdb, sn, en)
+            .and_then(|k| app.skipdb.get_cached_for(&k, is_anime))
+            .filter(|r| r.has_any())
+    } else {
+        None
+    };
+    let a_intro = e["intro"].as_array().and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)));
+    let a_credits = e["credits"].as_f64();
+    let a_credits_end = e["creditsEnd"].as_f64();
+    if cached_remote.is_some() || a_intro.is_some() || a_credits.is_some() {
+        let scene_ep = if ep > 0 { app.scene.get(ep) } else { None };
+        let scene_dur = scene_ep.as_ref().map(|sc| sc.dur).unwrap_or(0.0);
+        let eff_dur = if dur > 0.0 { dur } else { scene_dur };
+        let scene_skips = scene_ep.as_ref().map(scene::to_episode_skips);
+        let combined = combine_remote_and_scene(cached_remote, scene_skips);
+        let merged = skipdb::merge_all(&[], None, None, a_intro, a_credits, a_credits_end, combined.as_ref(), eff_dur, is_anime);
+        let has_skips = !merged.skips.is_empty()
+            || merged.intro.is_some()
+            || merged.recap.is_some()
+            || merged.ending.is_some()
+            || merged.credits.is_some();
+        if has_skips {
+            apply_resolved_skips(&mut v, &merged);
+            v["ready"] = json!(true);
+            if v.get("source").and_then(|x| x.as_str()).is_none_or(|s| s.is_empty()) && !merged.source.is_empty() {
+                v["source"] = json!(merged.source);
+            }
+        }
+    }
     let ready = v["ready"].as_bool() == Some(true);
     let analyzing = v["analyzing"].as_bool() == Some(true);
     v["stage"] = json!(if ready && !analyzing { "done" } else if analyzing { "analyzing" } else { "pending" });
@@ -1136,12 +1281,13 @@ async fn prespool_route(State(app): A, Json(b): Json<Value>) -> Response {
     let mut id = s(&b["id"]);
     if id.is_empty() || id == "0" { return err(400, "missing id"); }
     let mut ext = b["ext"].as_str().map(String::from);
+    let mut alts: Vec<Value> = Vec::new();
     if kind == "series" {
         let sid = b["sid"].as_i64().unwrap_or(0);
         let season = b["season"].as_i64().unwrap_or(-1);
         let target_n = b["rawN"].as_i64().filter(|&x| x > 0).or_else(|| b["epn"].as_i64()).unwrap_or(0);
         if sid > 0 && season >= 0 && target_n > 0 {
-            let alts = resolve_ep_alts_vec(&app, sid, season, target_n).await;
+            alts = resolve_ep_alts_vec(&app, sid, season, target_n).await;
             if let Some(best) = alts.iter().find(|a| a["cam"].as_bool() != Some(true) && a["id"].as_i64().unwrap_or(0) > 0) {
                 if let Some(bid) = best["id"].as_i64() {
                     id = bid.to_string();
@@ -1173,13 +1319,18 @@ async fn prespool_route(State(app): A, Json(b): Json<Value>) -> Response {
             }
         });
     }
-    j(json!({ "ok": ok, "id": id }))
+    j(json!({ "ok": ok, "id": id, "alts": alts }))
 }
 async fn concierge_route(State(app): A, Json(b): Json<Value>) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
     j(discover::concierge(app, b).await)
 }
-async fn browse(State(app): A, Query(q): Q) -> Response { if let Some(r) = not_ready(&app) { return r; } j(discover::browse(&app, &q)) }
+async fn browse(State(app): A, Query(q): Q) -> Response {
+    if let Some(r) = not_ready(&app) { return r; }
+    let a = app.clone();
+    let v = tokio::task::spawn_blocking(move || discover::browse(&a, &q)).await.unwrap_or_default();
+    j(v)
+}
 async fn genres() -> Response {
     let m = |g: &[(i64, &str)]| Value::Object(g.iter().map(|(k, v)| (k.to_string(), json!(v))).collect());
     let mut all_map = serde_json::Map::new();
@@ -1239,7 +1390,7 @@ async fn watched(State(app): A, Json(b): Json<Value>) -> Response {
     let k = format!("{}:{}", s(&b["mt"]), s(&b["tmdb"]));
     app.state.with(|st| if b["on"].as_bool().unwrap_or(false) { st["watched"][&k] = json!({ "t": now_ms(), "title": b["title"] }); } else if let Some(m) = st["watched"].as_object_mut() { m.remove(&k); });
     sync::push(&app, if b["on"].as_bool().unwrap_or(false) { "history" } else { "unhistory" }, sync::ids_body(&s(&b["mt"]), &s(&b["tmdb"])));
-    app.state.save(); app.memo.remove_prefix("curated"); app.memo.remove_prefix("foryou"); app.memo.remove_prefix("dna"); app.memo.remove_prefix("showcase"); app.memo.remove_prefix("specials"); app.memo.remove_prefix("marathons"); j(json!({ "ok": true }))
+    app.state.save(); app.memo.expire_prefix("curated"); app.memo.expire_prefix("foryou"); app.memo.expire_prefix("dna"); app.memo.expire_prefix("showcase"); app.memo.expire_prefix("specials"); app.memo.expire_prefix("marathons"); j(json!({ "ok": true }))
 }
 async fn episodes_watched(State(app): A, Json(b): Json<Value>) -> Response {
     let on = b["on"].as_bool().unwrap_or(false);
@@ -1264,7 +1415,7 @@ async fn episodes_watched(State(app): A, Json(b): Json<Value>) -> Response {
             sync::push(&app, if on { "history" } else { "unhistory" }, body);
         }
     }
-    app.state.save(); app.memo.remove_prefix("dna"); app.memo.remove_prefix("radar"); app.memo.remove_prefix("foryou"); app.memo.remove_prefix("marathons"); j(json!({ "ok": true }))
+    app.state.save(); app.memo.expire_prefix("dna"); app.memo.expire_prefix("radar"); app.memo.expire_prefix("foryou"); app.memo.expire_prefix("marathons"); j(json!({ "ok": true }))
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1558,7 +1709,11 @@ async fn rate(State(app): A, Json(b): Json<Value>) -> Response {
     let k = format!("{}:{}", s(&b["mt"]), s(&b["tmdb"])); let v = b["v"].as_i64().unwrap_or(0);
     app.state.with(|st| if v == 0 { if let Some(m) = st["ratings"].as_object_mut() { m.remove(&k); } } else { st["ratings"][&k] = json!({ "v": if v > 0 { 1 } else { -1 }, "title": b["title"], "t": now_ms() }); });
     { let mut body = sync::ids_body(&s(&b["mt"]), &s(&b["tmdb"])); if v != 0 { for k in ["movies", "shows"] { if let Some(x) = body[k].get_mut(0) { x["rating"] = json!(if v > 0 { 8 } else { 3 }); } } } sync::push(&app, if v == 0 { "unrate" } else { "rate" }, body); }
-    app.state.save(); app.memo.clear(); tokio::spawn(prewarm(app.clone())); j(json!({ "ok": true }))
+    app.state.save();
+    for p in ["foryou", "curated", "dna", "marathons", "home-shared"] {
+        app.memo.expire_prefix(p);
+    }
+    j(json!({ "ok": true }))
 }
 async fn follow(State(app): A, Json(b): Json<Value>) -> Response { extras::follow(&app, &s(&b["sid"]), b["on"].as_bool().unwrap_or(false), &b["item"]); app.memo.remove_prefix("radar"); j(json!({ "ok": true })) }
 fn trailer_of(d: Option<&Value>, fallback: &str) -> String {
@@ -1741,16 +1896,15 @@ fn resolve_ep_progress<'a>(
     best.map(|(_, _, v)| v).unwrap_or(&Value::Null)
 }
 
-fn compute_next_up(
-    playable: &[Value],
+fn compute_next_up_refs(
+    playable: &[(i64, &Value)],
     progress: &Value,
     ep_var_ids: &HashMap<(i64, i64), Vec<i64>>,
 ) -> Value {
-    let mut next_up = Value::Null;
+    let mut picked: Option<(i64, &Value)> = None;
     let mut last_t = 0i64;
-    for (ix, e) in playable.iter().enumerate() {
+    for (ix, &(sn, e)) in playable.iter().enumerate() {
         let eid = e["id"].as_i64().unwrap_or(0);
-        let sn = e["season"].as_i64().unwrap_or(0);
         let raw_n = e["rawN"].as_i64().unwrap_or_else(|| e["n"].as_i64().unwrap_or(0));
         let p = resolve_ep_progress(progress, eid, ep_var_ids.get(&(sn, raw_n)).map(|v| v.as_slice()));
         if let Some(t) = p["t"].as_i64() {
@@ -1759,30 +1913,55 @@ fn compute_next_up(
                 let dur = p["dur"].as_f64().unwrap_or(0.0);
                 let pos = p["pos"].as_f64().unwrap_or(0.0);
                 let completed = dur > 0.0 && (pos / dur) >= util::COMPLETE_RATIO;
-                next_up = if completed {
-                    playable.get(ix + 1).cloned().unwrap_or(Value::Null)
+                picked = if completed {
+                    playable.get(ix + 1).copied()
                 } else {
-                    e.clone()
+                    Some((sn, e))
                 };
             }
         }
     }
-    if next_up.is_null() {
-        next_up = playable.first().cloned().unwrap_or(Value::Null);
+    let Some((sn, e)) = picked.or_else(|| playable.first().copied()) else {
+        return Value::Null;
+    };
+    let mut out = e.clone();
+    if out.get("season").is_none_or(|v| v.is_null()) {
+        out["season"] = json!(sn);
     }
-    next_up
+    out
+}
+
+#[cfg(test)]
+fn compute_next_up(
+    playable: &[Value],
+    progress: &Value,
+    ep_var_ids: &HashMap<(i64, i64), Vec<i64>>,
+) -> Value {
+    let refs: Vec<(i64, &Value)> = playable
+        .iter()
+        .map(|e| (e["season"].as_i64().unwrap_or(0), e))
+        .collect();
+    compute_next_up_refs(&refs, progress, ep_var_ids)
 }
 
 async fn movie_detail(State(app): A, Path(id): Path<i64>) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
     let cat = app.catalog(); let Some(it) = cat.movie(id).cloned() else { return err(404, "not found") };
     let tm = it.tmdb.clone().filter(|_| app.tmdb.enabled());
-    let (info, d) = tokio::join!(async { Ok::<Value, String>(app.xc_info("get_vod_info", "vod_id", it.id, 24 * 3_600_000).await) },
-        async { match &tm { Some(t) => app.tmdb.get(format!("/movie/{t}"), [sp("append_to_response", "credits,videos,release_dates,content_ratings")], TTL_D).await, None => None } });
+    let meta_imdb = tm.as_deref().and_then(|t| app.meta_get("movie", t)).map(|m| m.im).filter(|x| !x.is_empty()).unwrap_or_default();
+    let (info, d, rec_res, pre_scores) = tokio::join!(
+        async { Ok::<Value, String>(app.xc_info("get_vod_info", "vod_id", it.id, 24 * 3_600_000).await) },
+        async { match &tm { Some(t) => app.tmdb.get(format!("/movie/{t}"), [sp("append_to_response", "credits,videos,release_dates,content_ratings")], TTL_D).await, None => None } },
+        async { match &tm { Some(t) => app.tmdb.get(format!("/movie/{t}/recommendations"), crate::tmdb::NO, TTL_D).await, None => None } },
+        async { if !meta_imdb.is_empty() { extras::Omdb::ratings(&app, &meta_imdb).await } else { Value::Null } }
+    );
     let info = info.unwrap_or(Value::Null); let i = &info["info"]; let d = d.as_deref().cloned();
     let card = app.card(&it, d.as_ref());
-    let imdb = d.as_ref().map(|d| s(&d["imdb_id"])).filter(|x| !x.is_empty()).or_else(|| tm.as_ref().and_then(|t| app.meta_get("movie", t)).map(|m| m.im)).unwrap_or_default();
-    let similar = match &tm { Some(t) => { let r = app.tmdb.get(format!("/movie/{t}/recommendations"), crate::tmdb::NO, TTL_D).await; rec::match_results(&app, r.as_ref().and_then(|r| r["results"].as_array()).map(|a| a.as_slice()).unwrap_or(&[]), Some("movie"), 18) } None => vec![] };
+    let imdb = d.as_ref().map(|d| s(&d["imdb_id"])).filter(|x| !x.is_empty()).unwrap_or_else(|| meta_imdb.clone());
+    let similar = rec_res
+        .as_ref()
+        .map(|r| rec::match_results(&app, r["results"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), Some("movie"), 18))
+        .unwrap_or_default();
     let mut variants = vec![(it.id, it.uhd, it.hdr, it.cam, it.dv, it.bluray, it.dolby_audio, false, it.ext.clone(), it.cat.clone(), cat.cat_name("movie", &it.cat))];
     for v in &it.variants {
         let raw_v = cat.movie_raw.get(&v.id);
@@ -1831,7 +2010,8 @@ async fn movie_detail(State(app): A, Path(id): Path<i64>) -> Response {
     out["cert"] = json!(if d.is_some() { cert_of(&dd, true) } else { String::new() });
     out["trailer"] = json!(trailer_of(d.as_ref(), &{ let t = it.trailer.clone(); if t.is_empty() { s(&i["youtube_trailer"]) } else { t } }));
     out["tagline"] = json!(s(&dd["tagline"])); out["best"] = variants.first().map(|v| v["id"].clone()).unwrap_or(json!(it.id)); out["variants"] = json!(variants);
-    out["castIds"] = cast_ids(&dd); out["scores"] = extras::Omdb::ratings(&app, &imdb).await;
+    out["castIds"] = cast_ids(&dd);
+    out["scores"] = if !imdb.is_empty() && imdb != meta_imdb { extras::Omdb::ratings(&app, &imdb).await } else { pre_scores };
     let (watched, in_list, resume, my, ufc_spoiler_free) = app.state.read(|st| (
         st["watched"].get(format!("movie:{}", tm.clone().unwrap_or_default())).is_some(),
         st["list"].get(format!("m:{}", it.id)).is_some(),
@@ -1875,6 +2055,7 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
     let cat = app.catalog(); let Some(it) = cat.series_item(id).cloned() else { return err(404, "not found") };
     let tm = it.tmdb.clone().filter(|_| app.tmdb.enabled());
     let is_anime = anime::is_anime_item(&app, &it);
+    let meta_imdb = tm.as_deref().and_then(|t| app.meta_get("tv", t)).map(|m| m.im).filter(|x| !x.is_empty()).unwrap_or_default();
     // Fetch primary + all non-CAM variants in parallel (2h cached in xinfo — also pre-warms ep_alts!)
     // so newer seasons/episodes from any EN variant are merged in and per-episode 4K/DV badges are exact.
     let mut var_specs: Vec<(i64, bool, bool, bool, bool, String)> = vec![(it.id, it.uhd, it.dv, it.dolby_audio, false, it.cat.clone())];
@@ -1887,10 +2068,16 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
     extra_vars.truncate(5);
     var_specs.extend(extra_vars);
 
-    let (var_infos, d, show_filler) = tokio::join!(
+    let (var_infos, d, rec_res, pre_scores, show_filler, cached_subs) = tokio::join!(
         futures_util::future::join_all(var_specs.iter().map(|(vsid, _, _, _, _, _)| app.xc_info("get_series_info", "series_id", *vsid, 2 * 3_600_000))),
         async { match &tm { Some(t) => app.tmdb.get(format!("/tv/{t}"), [sp("append_to_response", "credits,videos,content_ratings")], TTL_D).await, None => None } },
-        async { if is_anime { filler::lookup_show(&app, &it.title).await } else { None } }
+        async { match &tm { Some(t) => app.tmdb.get(format!("/tv/{t}/recommendations"), crate::tmdb::NO, TTL_D).await, None => None } },
+        async { if !meta_imdb.is_empty() { extras::Omdb::ratings(&app, &meta_imdb).await } else { Value::Null } },
+        async { if is_anime { filler::lookup_show(&app, &it.title).await } else { None } },
+        async {
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || extsubs::cached_keys_set(&a)).await.unwrap_or_default()
+        }
     );
     let info = var_infos.first().cloned().unwrap_or(Value::Null); let i = &info["info"]; let dd = d.as_deref().cloned().unwrap_or(Value::Null);
     let sid = it.id.to_string();
@@ -2079,11 +2266,14 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
                 show_filler.as_ref().map(|sf| filler::episode_tag(sf, abs_ep)).unwrap_or("")
             } else { "" };
             let (ep_uhd, ep_dv, ep_da) = ep_qual.get(&(sn, raw_ep_num)).copied().unwrap_or((false, false, false));
+            let safe_key = extsubs::sanitize_key(&ekey);
+            let ext_sub = (!safe_key.is_empty() && cached_subs.contains(&safe_key))
+                .then(|| format!("/api/extsubs/file/{safe_key}.vtt"));
             json!({ "id": eid, "n": display_n, "rawN": raw_ep_num, "abs": abs_ep, "title": title,
                 "plot": plot, "still": still, "duration": ep_dur, "ext": ext,
                 "aired": aired, "dub": dub, "filler": ftag, "dubWatching": dub_watches.contains(&ekey),
                 "uhd": ep_uhd, "dv": ep_dv, "dolbyAudio": ep_da,
-                "extSub": extsubs::cached_vtt(&app, &ekey),
+                "extSub": ext_sub,
                 "progress": if dur > 0.0 { p["pos"].as_f64().unwrap_or(0.0) / dur } else { 0.0 }, "resume": p["pos"].as_f64().unwrap_or(0.0), "isNew": new_ids.contains(&eid) })
         }).collect();
         max_abs = season_max;
@@ -2130,19 +2320,34 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
         }
     };
     // next up: first unfinished episode after the most recently watched one (skipping sub-only and optional filler on anime)
-    let flat: Vec<Value> = seasons.iter().flat_map(|s0| s0["episodes"].as_array().cloned().unwrap_or_default().into_iter().map(move |mut e| { e["season"] = s0["n"].clone(); e })).collect();
-    let playable: Vec<Value> = if is_anime {
-        flat.iter().filter(|e| e["dub"] != "no" && (!skip_filler || e["filler"] != "filler")).cloned().collect()
-    } else { flat.clone() };
-    let next_up = compute_next_up(&playable, &progress, &ep_var_ids);
+    let playable_refs: Vec<(i64, &Value)> = seasons
+        .iter()
+        .flat_map(|s0| {
+            let sn = s0["n"].as_i64().unwrap_or(0);
+            s0["episodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(move |e| !is_anime || (e["dub"] != "no" && (!skip_filler || e["filler"] != "filler")))
+                .map(move |e| (sn, e))
+        })
+        .collect();
+    let next_up = compute_next_up_refs(&playable_refs, &progress, &ep_var_ids);
     let cleared_new = app.state.with(|st| {
         st["newEps"].as_object_mut().and_then(|m| m.remove(&sid)).is_some()
     });
     if cleared_new {
         app.state.save();
     }
-    let similar = match &tm { Some(t) => { let r = app.tmdb.get(format!("/tv/{t}/recommendations"), crate::tmdb::NO, TTL_D).await; rec::match_results(&app, r.as_ref().and_then(|r| r["results"].as_array()).map(|a| a.as_slice()).unwrap_or(&[]), Some("tv"), 18) } None => vec![] };
-    let imdb = tm.as_ref().and_then(|t| app.meta_get("tv", t)).map(|m| m.im).unwrap_or_default();
+    let similar = rec_res
+        .as_ref()
+        .map(|r| rec::match_results(&app, r["results"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), Some("tv"), 18))
+        .unwrap_or_default();
+    let imdb = if !meta_imdb.is_empty() {
+        meta_imdb.clone()
+    } else {
+        tm.as_deref().and_then(|t| app.meta_get("tv", t)).map(|m| m.im).unwrap_or_default()
+    };
     let mut out = app.card(&it, d.as_deref());
     out["kind"] = json!("series");
     let ov = s(&dd["overview"]); let ip = s(&i["plot"]);
@@ -2153,7 +2358,8 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
     out["cert"] = json!(if d.is_some() { cert_of(&dd, false) } else { String::new() });
     out["trailer"] = json!(trailer_of(d.as_deref(), &s(&i["youtube_trailer"])));
     out["status"] = json!(s(&dd["status"])); out["network"] = json!(s(&dd["networks"][0]["name"]));
-    out["seasons"] = json!(seasons); out["nextUp"] = next_up; out["castIds"] = cast_ids(&dd); out["scores"] = extras::Omdb::ratings(&app, &imdb).await;
+    out["seasons"] = json!(seasons); out["nextUp"] = next_up; out["castIds"] = cast_ids(&dd);
+    out["scores"] = if !imdb.is_empty() && imdb != meta_imdb { extras::Omdb::ratings(&app, &imdb).await } else { pre_scores };
     let (watched, in_list, my, following) = app.state.read(|st| (st["watched"].get(format!("tv:{}", tm.clone().unwrap_or_default())).is_some(), st["list"].get(format!("s:{}", it.id)).is_some(), tm.as_ref().and_then(|t| st["ratings"][format!("tv:{t}")]["v"].as_i64()).unwrap_or(0), st["follows"].get(&sid).is_some()));
     out["watched"] = json!(watched); out["inList"] = json!(in_list); out["tmdb"] = json!(it.tmdb); out["imdb"] = json!(imdb); out["myRating"] = json!(my); out["following"] = json!(following); out["newCount"] = json!(new_ids.len()); out["similar"] = json!(similar);
     let m_meta = app.meta_of(&it);
@@ -2263,12 +2469,12 @@ async fn continue_done(State(app): A, Json(b): Json<Value>) -> Response {
     });
     sync::finished(&app, &key, &item, &tmdb);
     app.state.save();
-    app.memo.remove_prefix("curated");
-    app.memo.remove_prefix("foryou");
-    app.memo.remove_prefix("dna");
-    app.memo.remove_prefix("radar");
-    app.memo.remove_prefix("showcase");
-    app.memo.remove_prefix("marathons");
+    app.memo.expire_prefix("curated");
+    app.memo.expire_prefix("foryou");
+    app.memo.expire_prefix("dna");
+    app.memo.expire_prefix("radar");
+    app.memo.expire_prefix("showcase");
+    app.memo.expire_prefix("marathons");
     j(json!({ "ok": true, "items": rec::continue_watching(&app).await }))
 }
 pub(crate) async fn progress(State(app): A, Json(b): Json<Value>) -> Response {
@@ -2284,8 +2490,8 @@ pub(crate) async fn progress(State(app): A, Json(b): Json<Value>) -> Response {
             st["history"] = json!(h);
         }
     });
-    if b["historyKind"].is_string() { app.memo.remove_prefix("foryou"); app.memo.remove_prefix("dna"); app.memo.remove_prefix("marathons"); }
-    if d > 0.0 && p / d >= util::COMPLETE_RATIO { sync::finished(&app, &key, &b["item"], &b["tmdb"]); app.memo.remove_prefix("dna"); app.memo.remove_prefix("radar"); app.memo.remove_prefix("marathons"); }
+    if b["historyKind"].is_string() { app.memo.expire_prefix("foryou"); app.memo.expire_prefix("dna"); app.memo.expire_prefix("marathons"); }
+    if d > 0.0 && p / d >= util::COMPLETE_RATIO { sync::finished(&app, &key, &b["item"], &b["tmdb"]); app.memo.expire_prefix("dna"); app.memo.expire_prefix("radar"); app.memo.expire_prefix("marathons"); }
     app.state.save(); j(json!({ "ok": true }))
 }
 async fn list(State(app): A, Json(b): Json<Value>) -> Response {
@@ -2622,6 +2828,36 @@ async fn skips_resolve(State(app): A, Query(q): Q) -> Response {
     }))
 }
 
+fn combine_remote_and_scene(
+    remote: Option<skipdb::EpisodeSkips>,
+    scene_skips: Option<skipdb::EpisodeSkips>,
+) -> Option<skipdb::EpisodeSkips> {
+    match (remote, scene_skips) {
+        (Some(mut r), Some(sc)) => {
+            if sc.intro.is_some() { r.intro = sc.intro; r.intro_uncertain = sc.intro_uncertain; }
+            if sc.credits.is_some() { r.credits = sc.credits; r.credits_end = sc.credits_end; r.post_credits = sc.post_credits; r.credits_mixed = sc.credits_mixed; }
+            if !sc.source.is_empty() { r.source = sc.source; }
+            Some(r)
+        }
+        (Some(r), None) => Some(r),
+        (None, Some(sc)) => Some(sc),
+        (None, None) => None,
+    }
+}
+
+fn apply_resolved_skips(obj: &mut Value, merged: &skipdb::ResolvedSkips) {
+    obj["skips"] = Value::Array(merged.skips.clone());
+    obj["intro"] = merged.intro.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
+    obj["recap"] = merged.recap.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
+    obj["ending"] = merged.ending.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
+    obj["credits"] = merged.credits.map(|c| json!(c)).unwrap_or(Value::Null);
+    obj["creditsEnd"] = merged.credits_end.map(|c| json!(c)).unwrap_or(Value::Null);
+    obj["creditsMixed"] = json!(merged.credits_mixed);
+    obj["postCredits"] = merged.post_credits.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
+    obj["hasPostCredits"] = json!(merged.has_post_credits);
+    if !merged.source.is_empty() { obj["skipSource"] = json!(merged.source); }
+}
+
 async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q): Q) -> Response {
     let mut url = upstream(&app, &kind, &id, q.get("ext"), false);
     yield_background(&app).await;
@@ -2634,12 +2870,47 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
         (String::new(), String::new(), false)
     };
     let cached_dur = if kind == "series" { app.stream.cached_duration(&url) } else { 0.0 };
+    let skip_key = if kind == "series" && sn >= 0 && en > 0 {
+        skipdb::SkipDb::cache_key(&tmdb, &imdb, sn, en)
+    } else {
+        None
+    };
+    let cached_skips: Option<Option<skipdb::EpisodeSkips>> = skip_key
+        .as_deref()
+        .and_then(|k| app.skipdb.get_cached_for(k, is_anime))
+        .map(|e| if e.has_any() { Some(e) } else { None });
+    let mut skip_handle = if cached_skips.is_none() && skip_key.is_some() {
+        let a = app.clone();
+        let tm2 = tmdb.clone();
+        let im2 = imdb.clone();
+        Some(tokio::spawn(async move {
+            skipdb::resolve_episode(&a, &tm2, &im2, sn, en, abs_ep, cached_dur, is_anime).await
+        }))
+    } else {
+        None
+    };
 
-    // Run public skipdb lookup (IntroDB + TheIntroDB v2 + AniSkip) IN PARALLEL with stream probe
-    // so resolving crowd-sourced intro/recap/credits adds 0ms to playback startup!
+    let ua = app.cfg.str("userAgent");
+    let is_vod = kind == "movie" || kind == "series";
+    let cached_probe = if is_vod && !was_recently_failed(&url) {
+        app.stream.probe_cached(&url)
+    } else {
+        None
+    };
+
     let probe_fut = async {
-        let ua = app.cfg.str("userAgent");
-        if (kind == "movie" || kind == "series") && (!app.stream.is_active() || spool::attached(&url)) {
+        if let Some(mut cp) = cached_probe {
+            if !app.stream.is_active() || spool::attached(&url) {
+                let u_bg = url.clone();
+                let ua_bg = ua.clone();
+                tokio::spawn(async move {
+                    let _ = spool::attach(&u_bg, &ua_bg).await;
+                });
+            }
+            cp["subs"] = stream::pick_subs(&cp["subs"]);
+            return cp;
+        }
+        if is_vod && (!app.stream.is_active() || spool::attached(&url)) {
             if !was_recently_failed(&url) {
                 let attached = spool::attach(&url, &ua).await;
                 if attached.is_none() && was_recently_failed(&url) {
@@ -2669,14 +2940,31 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
         }
         match app.stream.probe(&url, &ua).await { Some(mut p) => { p["subs"] = stream::pick_subs(&p["subs"]); p } None => json!({}) }
     };
-    let skip_fut = async {
-        if kind == "series" && sn >= 0 && en > 0 {
-            skipdb::resolve_episode(&app, &tmdb, &imdb, sn, en, abs_ep, cached_dur, is_anime).await
-        } else {
-            None
-        }
+
+    let mut p = probe_fut.await;
+    let dur = p["duration"].as_f64().unwrap_or(0.0);
+    let mut remote_skips = match cached_skips {
+        Some(hit) => hit,
+        None => match skip_handle.take() {
+            Some(mut h) => match tokio::time::timeout(std::time::Duration::from_millis(150), &mut h).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    let a = app.clone();
+                    let tm2 = tmdb.clone();
+                    let im2 = imdb.clone();
+                    tokio::spawn(async move {
+                        let res = h.await.ok().flatten();
+                        if is_anime && cached_dur <= 120.0 && dur > 120.0 && sn >= 0 && en > 0 {
+                            let _ = skipdb::refine_with_duration(&a, &tm2, &im2, sn, en, abs_ep, dur, true, res).await;
+                        }
+                    });
+                    None
+                }
+            },
+            None => None,
+        },
     };
-    let (mut p, mut remote_skips) = tokio::join!(probe_fut, skip_fut);
 
     if let (Ok(nid), Some(aud)) = (id.parse::<i64>(), p["audio"].as_array()) {
         let has_en = anime::record_probe_for(&app, &kind, nid, (sid > 0).then_some(sid), aud);
@@ -2685,26 +2973,27 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
     let sub_key = format!("{}:{id}", if kind == "series" { "e" } else { "m" });
     p["cachedSub"] = extsubs::cached_info(&app, &sub_key);
     if kind == "series" {
-        let dur = p["duration"].as_f64().unwrap_or(0.0);
         if is_anime && cached_dur <= 120.0 && dur > 120.0 && sn >= 0 && en > 0 {
-            remote_skips = skipdb::refine_with_duration(&app, &tmdb, &imdb, sn, en, abs_ep, dur, true, remote_skips).await;
+            let needs_refine = remote_skips.as_ref().is_some_and(|c| c.ep_len.is_some_and(|el| (el - dur).abs() > 14.0));
+            if needs_refine {
+                let a = app.clone();
+                let tm2 = tmdb.clone();
+                let im2 = imdb.clone();
+                let cur = remote_skips.clone();
+                let mut rh = tokio::spawn(async move {
+                    skipdb::refine_with_duration(&a, &tm2, &im2, sn, en, abs_ep, dur, true, cur).await
+                });
+                if let Ok(Ok(refined)) = tokio::time::timeout(std::time::Duration::from_millis(150), &mut rh).await {
+                    remote_skips = refined;
+                }
+            }
         }
         let ep_id = id.parse::<i64>().unwrap_or(0);
         if ep_id > 0 && sid > 0 { app.skips.register(ep_id, sid, sn, en, dur); }
         let e = if ep_id > 0 { app.skips.entry(ep_id) } else { Value::Null };
         let scene_ep = if ep_id > 0 { app.scene.get(ep_id) } else { None };
         let scene_skips = scene_ep.as_ref().map(scene::to_episode_skips);
-        let combined_remote = match (remote_skips, scene_skips) {
-            (Some(mut r), Some(sc)) => {
-                if sc.intro.is_some() { r.intro = sc.intro; r.intro_uncertain = sc.intro_uncertain; }
-                if sc.credits.is_some() { r.credits = sc.credits; r.credits_end = sc.credits_end; r.post_credits = sc.post_credits; r.credits_mixed = sc.credits_mixed; }
-                if !sc.source.is_empty() { r.source = sc.source; }
-                Some(r)
-            }
-            (Some(r), None) => Some(r),
-            (None, Some(sc)) => Some(sc),
-            (None, None) => None,
-        };
+        let combined_remote = combine_remote_and_scene(remote_skips, scene_skips);
         let ch_skips = p["skips"].as_array().cloned().unwrap_or_default();
         let ch_credits = p["chapterCredits"].as_f64();
         let ch_credits_end = p["chapterCreditsEnd"].as_f64();
@@ -2712,17 +3001,8 @@ async fn probe(State(app): A, Path((kind, id)): Path<(String, String)>, Query(q)
         let a_credits = e["credits"].as_f64();
         let a_credits_end = e["creditsEnd"].as_f64();
         let merged = skipdb::merge_all(&ch_skips, ch_credits, ch_credits_end, a_intro, a_credits, a_credits_end, combined_remote.as_ref(), dur, is_anime);
-        p["skips"] = Value::Array(merged.skips);
-        p["intro"] = merged.intro.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
-        p["recap"] = merged.recap.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
-        p["ending"] = merged.ending.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
-        p["credits"] = merged.credits.map(|c| json!(c)).unwrap_or(Value::Null);
-        p["creditsEnd"] = merged.credits_end.map(|c| json!(c)).unwrap_or(Value::Null);
-        p["creditsMixed"] = json!(merged.credits_mixed);
-        p["postCredits"] = merged.post_credits.map(|(s, e)| json!([s, e])).unwrap_or(Value::Null);
-        p["hasPostCredits"] = json!(merged.has_post_credits);
+        apply_resolved_skips(&mut p, &merged);
         if scene_ep.is_some() { p["sceneReady"] = json!(true); }
-        if !merged.source.is_empty() { p["skipSource"] = json!(merged.source); }
         if sn >= 0 && en > 0 {
             skipdb::spawn_prefetch_ahead(app.clone(), tmdb, imdb, sn, en, abs_ep, is_anime);
         }
@@ -2901,7 +3181,7 @@ pub(crate) async fn yield_background(app: &App) {
     use std::sync::atomic::Ordering::SeqCst;
     if app.skips.busy.load(SeqCst) {
         app.skips.cancel.store(true, SeqCst);
-        for _ in 0..40 { if !app.skips.busy.load(SeqCst) { break; } tokio::time::sleep(std::time::Duration::from_millis(100)).await; }
+        for _ in 0..400 { if !app.skips.busy.load(SeqCst) { break; } tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
         app.stream.mark_stop();
     }
 }
@@ -3355,11 +3635,19 @@ fn apply_pick(app: &App, key: &str, v: &mut Vec<Value>) {
 /// The same episode in the show's other versions (other categories / 4K DV / Dolby Audio / clean sub-market 4K), best first.
 async fn resolve_ep_alts_vec(app: &App, sid: i64, season: i64, n: i64) -> Vec<Value> {
     let cat = app.catalog(); let Some(it) = cat.series_item(sid).cloned() else { return vec![] };
+    let has_clean = !it.cam || it.variants.iter().any(|v| !v.cam);
     let mut specs = vec![(it.id, it.uhd, it.dv, it.bluray, it.dolby_audio, it.cam, false, it.cat.clone())];
-    for v in &it.variants {
-        let cid = cat.series_raw.get(&v.id).map(|x| x.cat.clone()).unwrap_or_default();
-        specs.push((v.id, v.uhd, v.dv, v.bluray, v.dolby_audio, v.cam, v.sub_market, cid));
-    }
+    let mut extra_vars: Vec<_> = it.variants.iter()
+        .filter(|v| !has_clean || !v.cam)
+        .map(|v| {
+            let cid = cat.series_raw.get(&v.id).map(|x| x.cat.clone()).unwrap_or_default();
+            (v.id, v.uhd, v.dv, v.bluray, v.dolby_audio, v.cam, v.sub_market, cid)
+        })
+        .collect();
+    // Native EN variants first (4K/DV prioritized), then subtitle-only 4K upgrades (same top-5 cap as series_detail)
+    extra_vars.sort_by_key(|x| (x.6, !x.2, !x.1, !x.4));
+    extra_vars.truncate(5);
+    specs.extend(extra_vars);
     let infos = futures_util::future::join_all(specs.iter().map(|(id, ..)| app.xc_info("get_series_info", "series_id", *id, 2 * 3_600_000))).await;
     let mut cnt: HashMap<String, usize> = HashMap::new(); let mut out = vec![];
     for ((_, uhd, dv, bluray, da, cam, sub_mkt, cid), info) in specs.iter().zip(infos) {
@@ -3406,7 +3694,7 @@ async fn extra_guide(app: Arc<App>) {
             Err(e) => { eprintln!("[epgx] catalog reload task failed: {e}"); }
         }
     }
-    if changed || fresh { let a = app.clone(); let _ = tokio::task::spawn_blocking(move || sports::load_epg(&a)).await; app.memo.clear(); }
+    if changed || fresh { let a = app.clone(); let _ = tokio::task::spawn_blocking(move || sports::load_epg(&a)).await; app.memo.expire_prefix("sports"); }
 }
 
 #[cfg(test)]
@@ -3970,5 +4258,37 @@ mod quality_tests {
         assert_eq!(c5, PrefsChange { catalog_filter: true, skip_filler: false, ufc_spoiler: false });
         let c6 = apply_prefs_update(&mut prefs, &json!({ "hideCams": false }));
         assert_eq!(c6, PrefsChange { catalog_filter: true, skip_filler: false, ufc_spoiler: false });
+    }
+
+    #[test]
+    fn compressible_predicate_filters_json_and_assets_excluding_media_and_sse() {
+        use axum::http::Response;
+        use tower_http::compression::predicate::Predicate;
+
+        let make_resp = |status: StatusCode, ct: Option<&str>, ce: Option<&str>| {
+            let mut b = Response::builder().status(status);
+            if let Some(v) = ct {
+                b = b.header(header::CONTENT_TYPE, v);
+            }
+            if let Some(v) = ce {
+                b = b.header(header::CONTENT_ENCODING, v);
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+
+        assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("application/json; charset=utf-8"), None)));
+        assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("application/javascript"), None)));
+        assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("text/html; charset=utf-8"), None)));
+        assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("text/css"), None)));
+        assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("text/vtt; charset=utf-8"), None)));
+        assert!(Compressible.should_compress(&make_resp(StatusCode::OK, Some("image/svg+xml"), None)));
+
+        assert!(!Compressible.should_compress(&make_resp(StatusCode::OK, Some("video/mp4"), None)));
+        assert!(!Compressible.should_compress(&make_resp(StatusCode::OK, Some("video/mp2t"), None)));
+        assert!(!Compressible.should_compress(&make_resp(StatusCode::OK, Some("text/event-stream"), None)));
+        assert!(!Compressible.should_compress(&make_resp(StatusCode::OK, Some("application/octet-stream"), None)));
+        assert!(!Compressible.should_compress(&make_resp(StatusCode::NO_CONTENT, Some("application/json"), None)));
+        assert!(!Compressible.should_compress(&make_resp(StatusCode::NOT_MODIFIED, Some("application/json"), None)));
+        assert!(!Compressible.should_compress(&make_resp(StatusCode::OK, Some("application/json"), Some("gzip"))));
     }
 }

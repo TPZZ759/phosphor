@@ -185,12 +185,52 @@ pub async fn build(app: Arc<App>) {
         v.sort_by_key(|x| !x.2); v
     };
     *app.meta_progress.lock().unwrap() = (0, todo.len());
-    if !todo.is_empty() { println!("[meta] indexing {} titles", todo.len()); }
-    let todo = Arc::new(todo); let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if todo.is_empty() {
+        app.meta_running.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    println!("[meta] indexing {} titles", todo.len());
+    enum FetchedMeta {
+        Ok(String, Meta),
+        NotFound(String),
+    }
+    let todo = Arc::new(todo);
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let updated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = vec![];
     for _ in 0..8 {
-        let (app, todo, next) = (app.clone(), todo.clone(), next.clone());
+        let (app, todo, next, updated) = (app.clone(), todo.clone(), next.clone(), updated.clone());
         handles.push(tokio::spawn(async move {
+            let mut batch: Vec<FetchedMeta> = Vec::with_capacity(32);
+            let flush = |app: &App, batch: &mut Vec<FetchedMeta>, updated: &std::sync::atomic::AtomicUsize| {
+                if batch.is_empty() { return; }
+                let mut db = app.meta.write().unwrap();
+                let mut n = 0usize;
+                for item in batch.drain(..) {
+                    match item {
+                        FetchedMeta::Ok(k, m) => {
+                            db.insert(k, m);
+                            n += 1;
+                        }
+                        FetchedMeta::NotFound(k) => {
+                            match db.get_mut(&k) {
+                                Some(existing) if existing.missing => {
+                                    existing.t = now_ms();
+                                    n += 1;
+                                }
+                                Some(_) => {} // keep prior valid metadata if TMDB temporarily removed it
+                                None => {
+                                    db.insert(k, Meta { t: now_ms(), missing: true, ..Default::default() });
+                                    n += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if n > 0 {
+                    updated.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
             loop {
                 // Yield politely during active streaming / playback to keep bandwidth & CPU silky smooth.
                 while app.stream.is_active() || crate::mpv::running(&app) || crate::livebuf::is_active() {
@@ -200,38 +240,39 @@ pub async fn build(app: Arc<App>) {
                 let Some((mt, id, _)) = todo.get(i) else { break };
                 let append = if mt == "movie" { "keywords,release_dates,credits" } else { "keywords,external_ids,credits" };
                 let res = app.tmdb.raw_status(format!("/{mt}/{id}"), &[("append_to_response", append.to_string())]).await;
-                {
-                    let mut db = app.meta.write().unwrap();
-                    let k = format!("{mt}:{id}");
-                    match res {
-                        FetchRes::Ok(d) if d["id"].is_number() => {
-                            db.insert(k, compact(mt, &d));
-                        }
-                        FetchRes::NotFound => {
-                            match db.get_mut(&k) {
-                                Some(existing) if existing.missing => { existing.t = now_ms(); }
-                                Some(_) => {} // keep prior valid metadata if TMDB temporarily removed it
-                                None => { db.insert(k, Meta { t: now_ms(), missing: true, ..Default::default() }); }
-                            }
-                        }
-                        FetchRes::Transient | FetchRes::Ok(_) => {
-                            // Never poison meta.json as `missing: true` on transient 5xx/429/network errors!
-                        }
+                let k = format!("{mt}:{id}");
+                match res {
+                    FetchRes::Ok(d) if d["id"].is_number() => {
+                        batch.push(FetchedMeta::Ok(k, compact(mt, &d)));
+                    }
+                    FetchRes::NotFound => {
+                        batch.push(FetchedMeta::NotFound(k));
+                    }
+                    FetchRes::Transient | FetchRes::Ok(_) => {
+                        // Never poison meta.json as `missing: true` on transient 5xx/429/network errors!
                     }
                 }
                 let done = { let mut p = app.meta_progress.lock().unwrap(); p.0 += 1; p.0 };
+                if batch.len() >= 32 || done % 400 == 0 {
+                    flush(&app, &mut batch, &updated);
+                }
                 if done % 400 == 0 {
-                    save_meta_async(&app).await;
+                    if updated.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                        save_meta_async(&app).await;
+                    }
                     println!("[meta] {done}/{}", todo.len());
                 }
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
+            flush(&app, &mut batch, &updated);
         }));
     }
     for h in handles { let _ = h.await; }
-    save_meta_async(&app).await;
+    if updated.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        save_meta_async(&app).await;
+        app.memo.expire();
+    }
     app.meta_running.store(false, std::sync::atomic::Ordering::SeqCst);
-    app.memo.clear();
     println!("[meta] done");
 }
 

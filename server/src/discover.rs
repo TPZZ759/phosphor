@@ -166,7 +166,7 @@ fn genre_matches(m_genres: &[i64], g: i64) -> bool {
     }
 }
 
-fn contains_ci(hay: &str, needle_lc: &str, whole_word: bool) -> bool {
+pub(crate) fn contains_ci(hay: &str, needle_lc: &str, whole_word: bool) -> bool {
     if needle_lc.is_empty() || hay.is_empty() { return false; }
     if !needle_lc.is_ascii() {
         return hay.to_lowercase().contains(needle_lc);
@@ -204,7 +204,6 @@ fn matches_folded(hay: &str, term_norm: &str) -> bool {
 
 fn item_matches_text(cat: &Catalog, it: &Item, m: Option<&Meta>, terms: &[String], word_short: bool) -> bool {
     let is_tv = it.k == "s";
-    let mut plats_opt: Option<Vec<&'static str>> = None;
     for w in terms {
         let ws = word_short && w.len() <= 3;
         let ws_lbl = word_short && w.len() <= 2;
@@ -220,8 +219,18 @@ fn item_matches_text(cat: &Catalog, it: &Item, m: Option<&Meta>, terms: &[String
         if contains_ci(&it.plot, w, ws) { continue; }
         if contains_ci(&it.genre, w, ws_lbl) { continue; }
         if !word_short && !it.origin.is_empty() && it.origin.eq_ignore_ascii_case(w) { continue; }
-        let plats = plats_opt.get_or_insert_with(|| cat.item_platforms(it));
-        if plats.iter().any(|p| contains_ci(p, w, ws_lbl)) { continue; }
+        if it.platform_mask != 0 {
+            let mut plat_hit = false;
+            for (idx, &p) in crate::catalog::PLATFORM_LIST.iter().enumerate() {
+                if (it.platform_mask & (1u16 << idx)) != 0 && contains_ci(p, w, ws_lbl) {
+                    plat_hit = true;
+                    break;
+                }
+            }
+            if plat_hit { continue; }
+        } else if cat.loaded_at == 0 && cat.item_platforms(it).iter().any(|p| contains_ci(p, w, ws_lbl)) {
+            continue;
+        }
         return false;
     }
     true
@@ -267,6 +276,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
     let su = standup_kw(app);
 
     let cat = app.catalog();
+    let plat_bit = if platform.is_empty() { 0 } else { crate::catalog::platform_bit(&platform) };
     let db = app.meta.read().unwrap();
     let mut list: Vec<(&Item, &Meta)> = vec![];
     let iter: Box<dyn Iterator<Item = &Item> + '_> = match kind {
@@ -310,7 +320,13 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
             _ => if !langs.contains(&m.l.as_str()) { continue },
         }
         if !country.is_empty() && !m.oc.iter().any(|c| c.eq_ignore_ascii_case(&country)) { continue; }
-        if !platform.is_empty() && !cat.item_has_platform(it, &platform) { continue; }
+        if !platform.is_empty() {
+            if plat_bit != 0 && (it.platform_mask != 0 || cat.loaded_at > 0) {
+                if (it.platform_mask & plat_bit) == 0 { continue; }
+            } else if !cat.item_has_platform(it, &platform) {
+                continue;
+            }
+        }
         match status.as_str() {
             "ended" if !is_tv || !m.st.eq_ignore_ascii_case("Ended") => continue,
             "returning" if !is_tv || !m.st.eq_ignore_ascii_case("Returning Series") => continue,
@@ -330,14 +346,27 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
     // Dynamic facets across all matched items (before pagination)
     let mut g_counts: HashMap<i64, usize> = HashMap::new();
     let mut p_counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut p_mask_counts = [0usize; crate::catalog::PLATFORM_LIST.len()];
     let mut c_counts: HashMap<&str, usize> = HashMap::new();
     let (mut mv_count, mut tv_count, mut uhd_count) = (0usize, 0usize, 0usize);
     for (it, m) in &list {
         if it.k == "s" { tv_count += 1; } else { mv_count += 1; }
         if (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd) { uhd_count += 1; }
         for &g in &m.g { *g_counts.entry(g).or_default() += 1; }
-        for p in cat.item_platforms(it) { *p_counts.entry(p).or_default() += 1; }
+        if it.platform_mask != 0 {
+            let mut pm = it.platform_mask;
+            while pm != 0 {
+                let bit = pm.trailing_zeros() as usize;
+                if bit < p_mask_counts.len() { p_mask_counts[bit] += 1; }
+                pm &= pm - 1;
+            }
+        } else if cat.loaded_at == 0 {
+            for p in cat.item_platforms(it) { *p_counts.entry(p).or_default() += 1; }
+        }
         for co in &m.oc { if !co.is_empty() { *c_counts.entry(co.as_str()).or_default() += 1; } }
+    }
+    for (bit, &cnt) in p_mask_counts.iter().enumerate() {
+        if cnt > 0 { *p_counts.entry(crate::catalog::PLATFORM_LIST[bit]).or_default() += cnt; }
     }
     let mut plat_vec: Vec<(&str, usize)> = p_counts.into_iter().collect();
     plat_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -377,11 +406,12 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
     let per = get("per").parse::<usize>().unwrap_or(60).max(1);
     let page = get("page").parse::<usize>().unwrap_or(0);
     let total = list.len();
-    let items: Vec<&Item> = list.into_iter().skip(page * per).take(per).map(|x| x.0).collect();
+    let db_len = db.len();
+    let items: Vec<Value> = list.into_iter().skip(page * per).take(per).map(|(it, m)| app.card_meta_with(&cat, Some(m), it)).collect();
     drop(db);
     let running = app.meta_running.load(std::sync::atomic::Ordering::Relaxed);
-    let indexing = if running { json!({ "done": app.meta.read().unwrap().len(), "total": cat.movie_by_tmdb.len() + cat.series_by_tmdb.len() }) } else { Value::Null };
-    json!({ "total": total, "page": page, "per": per, "facets": facets, "items": items.into_iter().map(|it| app.card_meta(it)).collect::<Vec<_>>(), "indexing": indexing })
+    let indexing = if running { json!({ "done": db_len, "total": cat.movie_by_tmdb.len() + cat.series_by_tmdb.len() }) } else { Value::Null };
+    json!({ "total": total, "page": page, "per": per, "facets": facets, "items": items, "indexing": indexing })
 }
 
 // ---------- 3. Curated & moods
@@ -629,12 +659,21 @@ fn trigrams(s: &str) -> HashSet<[u8; 3]> {
     for w in t.windows(3) { out.insert([w[0], w[1], w[2]]); }
     out
 }
+#[inline]
+fn item_title_norm<'a>(cat: &Catalog, it: &'a Item) -> std::borrow::Cow<'a, str> {
+    if cat.loaded_at > 0 || !it.title_norm.is_empty() || it.title.is_empty() {
+        std::borrow::Cow::Borrowed(it.title_norm.as_str())
+    } else {
+        std::borrow::Cow::Owned(norm(&it.title))
+    }
+}
+
 fn fuzzy_items<'a>(app: &App, cat: &'a Catalog, q: &str, limit: usize) -> Vec<&'a Item> {
     let idx = { app.tri.read().unwrap().clone() };
     let idx = match idx { Some(i) => i, None => {
         let mut v = vec![];
-        for (ix, it) in cat.en_movie_entries() { if it.tmdb.is_some() { v.push((false, ix, trigrams(&norm(&it.title)))); } }
-        for (ix, it) in cat.en_series_entries() { if it.tmdb.is_some() { v.push((true, ix, trigrams(&norm(&it.title)))); } }
+        for (ix, it) in cat.en_movie_entries() { if it.tmdb.is_some() { v.push((false, ix, trigrams(&item_title_norm(cat, it)))); } }
+        for (ix, it) in cat.en_series_entries() { if it.tmdb.is_some() { v.push((true, ix, trigrams(&item_title_norm(cat, it)))); } }
         let a = Arc::new(v); *app.tri.write().unwrap() = Some(a.clone()); a
     } };
     let qg = trigrams(&norm(q)); if qg.len() < 3 { return vec![]; }
@@ -748,19 +787,20 @@ fn has_leftover_title_words(q: &str) -> bool {
 fn exact_title_cards(app: &App, cat: &Catalog, q0: &str) -> Vec<Value> {
     let qn = norm(q0);
     if qn.is_empty() { return vec![]; }
-    let mut hits: Vec<(&Item, f64)> = vec![];
+    let qn_space = qn.contains(' ').then(|| format!("{qn} "));
+    let mut hits: Vec<(&Item, Option<&Meta>, f64)> = vec![];
     let db = app.meta.read().unwrap();
     for it in cat.en_movie_items().chain(cat.en_series_items()) {
-        let tn = norm(&it.title);
-        let exact = tn == qn || (qn.contains(' ') && tn.starts_with(&format!("{qn} ")));
+        let tn = item_title_norm(cat, it);
+        let exact = tn.as_ref() == qn || qn_space.as_deref().is_some_and(|qs| tn.starts_with(qs));
         if !exact { continue; }
-        let pop = db_meta(&db, it).map(|m| m.p).unwrap_or(it.rating);
-        let sc = (if tn == qn { 100.0 } else { 40.0 }) + pop;
-        hits.push((it, sc));
+        let m = db_meta(&db, it);
+        let pop = m.map(|m| m.p).unwrap_or(it.rating);
+        let sc = (if tn.as_ref() == qn { 100.0 } else { 40.0 }) + pop;
+        hits.push((it, m, sc));
     }
-    drop(db);
-    hits.sort_by(|a, b| b.1.total_cmp(&a.1));
-    hits.into_iter().take(6).map(|(it, _)| app.card_meta(it)).collect()
+    hits.sort_by(|a, b| b.2.total_cmp(&a.2));
+    hits.into_iter().take(6).map(|(it, m, _)| app.card_meta_with(cat, m, it)).collect()
 }
 
 fn smart_genre_chip_id(kind: Option<&str>, movie_genres: &[i64], tv_genres: &[i64]) -> i64 {
@@ -1094,10 +1134,18 @@ pub async fn smart(app: &Arc<App>, q0: &str) -> Option<Value> {
 }
 
 fn db_meta<'a>(db: &'a HashMap<String, Meta>, it: &Item) -> Option<&'a Meta> {
-    it.tmdb
-        .as_ref()
-        .and_then(|t| db.get(&format!("{}:{t}", if it.k == "s" { "tv" } else { "movie" })))
-        .filter(|m| !m.missing)
+    let t = it.tmdb.as_ref()?;
+    let prefix: &[u8] = if it.k == "s" { b"tv:" } else { b"movie:" };
+    let total = prefix.len() + t.len();
+    let m = if total <= 40 {
+        let mut buf = [0u8; 40];
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..total].copy_from_slice(t.as_bytes());
+        std::str::from_utf8(&buf[..total]).ok().and_then(|k| db.get(k))
+    } else {
+        db.get(&format!("{}:{t}", if it.k == "s" { "tv" } else { "movie" }))
+    };
+    m.filter(|m| !m.missing)
 }
 
 fn sort_search_by<T>(app: &App, list: &mut [T], sort: &str, item_of: impl Fn(&T) -> &Item) {
@@ -1146,13 +1194,15 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
     let platform = get("platform").trim().to_string();
     let sort = get("sort").trim().to_lowercase();
 
-    let (movies, series, docs, anime, topic_hits, live, fuzzy, unique_cat) = {
-        let cat = app.catalog();
-        let q_norm = norm(&qs);
+    let app_local = app.clone();
+    let qs_local = qs.clone();
+    let local_fut = tokio::task::spawn_blocking(move || {
+        let cat = app_local.catalog();
+        let q_norm = norm(&qs_local);
         let terms: Vec<String> = if !q_norm.is_empty() {
             q_norm.split_whitespace().map(String::from).collect()
         } else {
-            qs.to_lowercase().split_whitespace().map(String::from).collect()
+            qs_local.to_lowercase().split_whitespace().map(String::from).collect()
         };
         let qq = terms.join(" ");
 
@@ -1173,8 +1223,8 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
 
         // Unified rich search: diacritics, punctuation folding, acronyms, short-word OSA typos, and meta.ot (romaji/orig_title)!
         let (mut mv_items, mut sr_items, lv_raw, mut title_keys) = {
-            let db = app.meta.read().unwrap();
-            let (mv_raw, sr_raw, lv_raw) = cat.search_rich(&qs, all, 100, |it| {
+            let db = app_local.meta.read().unwrap();
+            let (mv_raw, sr_raw, lv_raw) = cat.search_rich(&qs_local, all, 100, |it| {
                 db_meta(&db, it).map(|m| m.ot.as_str()).filter(|s| !s.is_empty())
             });
             let mut tk: HashSet<(&'static str, i64)> = HashSet::with_capacity(mv_raw.len() + sr_raw.len());
@@ -1188,14 +1238,14 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
         if fuzzy && !terms.is_empty() {
             // Only mark `fuzzy = true` if the top hit wasn't a plain folded substring match
             let top_exact = mv_items.first().or(sr_items.first()).is_some_and(|it| {
-                let tn = norm(&it.title);
+                let tn = item_title_norm(&cat, it);
                 terms.iter().all(|w| tn.contains(w.as_str()))
             });
             if top_exact { fuzzy = false; }
         }
-        if mv_items.len() + sr_items.len() < 4 && qs.len() >= 4 {
-            let fz = fuzzy_items(&app, &cat, &qs, 24);
-            let db = app.meta.read().unwrap();
+        if mv_items.len() + sr_items.len() < 4 && qs_local.len() >= 4 {
+            let fz = fuzzy_items(&app_local, &cat, &qs_local, 24);
+            let db = app_local.meta.read().unwrap();
             for it in fz {
                 if !title_keys.contains(&(it.k, it.id)) && check_filters(it, db_meta(&db, it)) {
                     title_keys.insert((it.k, it.id));
@@ -1207,18 +1257,26 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
 
         // Synopsis / Director / Cast / Keyword / Subject matches from meta.json (+ docTopics)
         let mut topic_cands: Vec<(&Item, f64)> = vec![];
-        if !terms.is_empty() && qs.len() >= 2 {
-            let doc_hint_cats: HashSet<(&str, &str)> = cat.cats.values().filter(|c| {
-                let n = &c.name;
-                contains_ci(n, "doc", false) || contains_ci(n, "discovery", false)
-                    || contains_ci(n, "nat geo", false) || contains_ci(n, "history", false)
-                    || contains_ci(n, "science", false) || contains_ci(n, "crime", false)
-                    || contains_ci(n, "bbc", false) || contains_ci(n, "animal", false)
-            }).map(|c| (if c.kind == "series" { "s" } else { "m" }, c.id.as_str())).collect();
+        if !terms.is_empty() && qs_local.len() >= 2 {
+            let any_doc_topic_term = terms.iter().any(|w| {
+                let ws_lbl = w.len() <= 2;
+                crate::docs::DOC_TOPICS.iter().any(|(sl, lbl)| contains_ci(sl, w, ws_lbl) || contains_ci(lbl, w, ws_lbl))
+            });
+            let doc_hint_cats: HashSet<(&str, &str)> = if any_doc_topic_term {
+                cat.cats.values().filter(|c| {
+                    let n = &c.name;
+                    contains_ci(n, "doc", false) || contains_ci(n, "discovery", false)
+                        || contains_ci(n, "nat geo", false) || contains_ci(n, "history", false)
+                        || contains_ci(n, "science", false) || contains_ci(n, "crime", false)
+                        || contains_ci(n, "bbc", false) || contains_ci(n, "animal", false)
+                }).map(|c| (if c.kind == "series" { "s" } else { "m" }, c.id.as_str())).collect()
+            } else {
+                HashSet::new()
+            };
 
             let mut doc_extra: Vec<&Item> = vec![];
             {
-                let db = app.meta.read().unwrap();
+                let db = app_local.meta.read().unwrap();
                 let iter: Box<dyn Iterator<Item = &Item> + '_> = if all {
                     Box::new(cat.movies.iter().chain(cat.series.iter()))
                 } else {
@@ -1226,8 +1284,7 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
                 };
                 for it in iter {
                     if title_keys.contains(&(it.k, it.id)) { continue; }
-                    let mt = if it.k == "s" { "tv" } else { "movie" };
-                    let m = it.tmdb.as_ref().and_then(|t| db.get(&format!("{mt}:{t}"))).filter(|m| !m.missing);
+                    let m = db_meta(&db, it);
                     if !check_filters(it, m) { continue; }
                     if item_matches_text(&cat, it, m, &terms, true) {
                         let ov_txt = m.map(|m| m.ov.as_str()).filter(|s| !s.is_empty()).unwrap_or(it.plot.as_str());
@@ -1240,17 +1297,17 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
                         }).unwrap_or(0.0);
                         let sc = m.map(|m| m.bayes() * 1.3 + (m.p.max(0.0) + 1.0).log10() * 0.9).unwrap_or(it.rating) + phrase_bonus + credit_bonus;
                         topic_cands.push((it, sc));
-                    } else if m.is_some_and(|m| m.g.contains(&99)) || doc_hint_cats.contains(&(it.k, it.cat.as_str())) {
+                    } else if any_doc_topic_term && (m.is_some_and(|m| m.g.contains(&99)) || doc_hint_cats.contains(&(it.k, it.cat.as_str()))) {
                         doc_extra.push(it);
                     }
                 }
             }
             for it in doc_extra {
-                if crate::docs::is_doc_item(&app, it) {
-                    let d_slugs = crate::docs::doc_topics(&app, it);
-                    let d_labels = crate::docs::doc_topic_labels(&app, it);
-                    if !d_slugs.is_empty() || !d_labels.is_empty() {
-                        let m = app.meta_of(it);
+                if crate::docs::is_doc_item(&app_local, it) {
+                    let d_slugs = crate::docs::doc_topics(&app_local, it);
+                    if !d_slugs.is_empty() {
+                        let d_labels: Vec<&'static str> = d_slugs.iter().filter_map(|sl| crate::docs::topic_label(sl)).collect();
+                        let m = app_local.meta_of(it);
                         let all_ok = terms.iter().all(|w| {
                             let ws_lbl = w.len() <= 2;
                             d_slugs.iter().any(|t| contains_ci(t, w, ws_lbl))
@@ -1273,15 +1330,15 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
         let mut seen_docs: HashSet<(&'static str, i64)> = HashSet::new();
         let mut seen_anime: HashSet<(&'static str, i64)> = HashSet::new();
         for it in mv_items.iter().copied().chain(sr_items.iter().copied()).chain(topic_cands.iter().take(80).map(|(it, _)| *it)) {
-            if seen_docs.insert((it.k, it.id)) && crate::docs::is_doc_item(&app, it) {
+            if seen_docs.insert((it.k, it.id)) && crate::docs::is_doc_item(&app_local, it) {
                 docs_items.push(it);
             }
-            if seen_anime.insert((it.k, it.id)) && crate::anime::is_anime_item(&app, it) {
+            if seen_anime.insert((it.k, it.id)) && crate::anime::is_anime_item(&app_local, it) {
                 let (dub, dc) = if it.k == "s" {
-                    let (st, y, _) = crate::anime::series_dub_summary(&app, it.id);
+                    let (st, y, _) = crate::anime::series_dub_summary(&app_local, it.id);
                     (st, y)
                 } else {
-                    (crate::anime::movie_dub_status(&app, it), 0)
+                    (crate::anime::movie_dub_status(&app_local, it), 0)
                 };
                 if dub != "no" {
                     anime_items.push((it, dub, dc));
@@ -1291,11 +1348,11 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
 
         let mut topic_items: Vec<&Item> = topic_cands.into_iter().take(36).map(|(it, _)| it).collect();
 
-        sort_search_by(&app, &mut mv_items, &sort, |x| *x);
-        sort_search_by(&app, &mut sr_items, &sort, |x| *x);
-        sort_search_by(&app, &mut docs_items, &sort, |x| *x);
-        sort_search_by(&app, &mut anime_items, &sort, |x| x.0);
-        sort_search_by(&app, &mut topic_items, &sort, |x| *x);
+        sort_search_by(&app_local, &mut mv_items, &sort, |x| *x);
+        sort_search_by(&app_local, &mut sr_items, &sort, |x| *x);
+        sort_search_by(&app_local, &mut docs_items, &sort, |x| *x);
+        sort_search_by(&app_local, &mut anime_items, &sort, |x| x.0);
+        sort_search_by(&app_local, &mut topic_items, &sort, |x| *x);
 
         mv_items.truncate(60);
         sr_items.truncate(60);
@@ -1309,28 +1366,36 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
         for (it, _, _) in &anime_items { uniq.insert((it.k, it.id)); }
         let unique_cat = uniq.len();
 
-        let movies: Vec<Value> = mv_items.into_iter().map(|x| app.card_meta(x)).collect();
-        let series: Vec<Value> = sr_items.into_iter().map(|x| app.card_meta(x)).collect();
-        let docs: Vec<Value> = docs_items.into_iter().map(|it| crate::docs::doc_card(&app, it, None)).collect();
-        let anime: Vec<Value> = anime_items.into_iter().map(|(it, dub, dc)| {
-            let mut c = app.card_meta(it);
-            c["isAnime"] = json!(true);
-            c["dubStatus"] = json!(dub);
-            if dc > 0 { c["dubbedCount"] = json!(dc); }
-            c
-        }).collect();
-        let topic_hits: Vec<Value> = topic_items.into_iter().map(|x| app.card_meta(x)).collect();
+        let (movies, series, docs, anime, topic_hits): (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>) = {
+            let db = app_local.meta.read().unwrap();
+            let movies = mv_items.into_iter().map(|x| app_local.card_meta_with(&cat, db_meta(&db, x), x)).collect();
+            let series = sr_items.into_iter().map(|x| app_local.card_meta_with(&cat, db_meta(&db, x), x)).collect();
+            let docs = docs_items.into_iter().map(|it| {
+                let m = db_meta(&db, it);
+                let slugs = crate::docs::doc_topics_with(&cat, it, m);
+                crate::docs::doc_card_with(&app_local, &cat, m, it, None, &slugs)
+            }).collect();
+            let anime = anime_items.into_iter().map(|(it, dub, dc)| {
+                let mut c = app_local.card_meta_with(&cat, db_meta(&db, it), it);
+                c["isAnime"] = json!(true);
+                c["dubStatus"] = json!(dub);
+                if dc > 0 { c["dubbedCount"] = json!(dc); }
+                c
+            }).collect();
+            let topic_hits = topic_items.into_iter().map(|x| app_local.card_meta_with(&cat, db_meta(&db, x), x)).collect();
+            (movies, series, docs, anime, topic_hits)
+        };
 
         // Live TV search: channel name OR full 48h upcoming + live + catch-up EPG programme match!
         let mut live_cards: Vec<Value> = vec![];
         let mut seen_live: HashSet<i64> = HashSet::new();
         for ch in lv_raw.into_iter().take(60) {
             if seen_live.insert(ch.id) {
-                live_cards.push(crate::sports::channel_json(&app, ch));
+                live_cards.push(crate::sports::channel_json(&app_local, ch));
             }
         }
         if live_cards.len() < 60 && !terms.is_empty() {
-            let epg_map = app.epg.read().unwrap().clone();
+            let epg_map = app_local.epg.read().unwrap().clone();
             let now = now_ms();
             let horizon = now + 48 * 3_600_000;
             let matches_prog = |t: &str| terms.iter().all(|w| contains_ci(t, w, w.len() <= 2));
@@ -1363,16 +1428,17 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
             for (_, _, _, ch, mval) in epg_hits {
                 if live_cards.len() >= 60 { break; }
                 if seen_live.insert(ch.id) {
-                    let mut card = crate::sports::channel_json(&app, ch);
+                    let mut card = crate::sports::channel_json(&app_local, ch);
                     card["epgMatch"] = mval;
                     live_cards.push(card);
                 }
             }
         }
         (movies, series, docs, anime, topic_hits, live_cards, fuzzy, unique_cat)
-    };
+    });
 
-    let (people, smart, missing) = tokio::join!(people(&app, &qs), smart(&app, &qs), missing(&app, &qs));
+    let (local_res, people, smart, missing) = tokio::join!(local_fut, people(&app, &qs), smart(&app, &qs), missing(&app, &qs));
+    let (movies, series, docs, anime, topic_hits, live, fuzzy, unique_cat) = local_res.unwrap_or_default();
     let total = unique_cat + live.len() + people.len();
     json!({
         "movies": movies,
@@ -1500,10 +1566,52 @@ pub fn peek(app: &App, k: &str, id: i64) -> Value {
     let cat = app.catalog();
     let it = if k == "s" { cat.series_item(id) } else { cat.movie(id) };
     let Some(it) = it else { return json!({}) };
-    let mut c = app.card_meta(it); let m = app.meta_of(it);
-    c["overview"] = json!(m.as_ref().map(|m| m.ov.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| it.plot.clone()));
-    c["seasons"] = json!(m.as_ref().map(|m| m.ns).unwrap_or(0));
-    c["watched"] = json!(it.tmdb.as_ref().is_some_and(|t| watched_set(app).contains(&format!("{}:{t}", if k == "s" { "tv" } else { "movie" }))));
+    let mt = if k == "s" { "tv" } else { "movie" };
+    let (mut c, ov, ns) = {
+        let db = app.meta.read().unwrap();
+        let m = it
+            .tmdb
+            .as_deref()
+            .and_then(|t| db.get(&format!("{mt}:{t}")))
+            .filter(|m| !m.missing);
+        let c = app.card_meta_with(&cat, m, it);
+        let ov = m.map(|m| m.ov.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| it.plot.clone());
+        let ns = m.map(|m| m.ns).unwrap_or(0);
+        (c, ov, ns)
+    };
+    c["overview"] = json!(ov);
+    c["seasons"] = json!(ns);
+    let watched = it.tmdb.as_deref().is_some_and(|t| {
+        let tkey = format!("{mt}:{t}");
+        let want_kind = if k == "s" { "s" } else { "m" };
+        app.state.read(|st| {
+            if st["watched"].get(&tkey).is_some() { return true; }
+            if st["history"].as_array().is_some_and(|arr| {
+                arr.iter().any(|h| {
+                    let hk = if h["kind"] == "s" { "s" } else { "m" };
+                    hk == want_kind && s(&h["tmdb"]) == t
+                })
+            }) {
+                return true;
+            }
+            if k != "s" {
+                for p in st["progress"].as_object().into_iter().flat_map(|m| m.values()) {
+                    if p["item"]["k"] == "m" {
+                        let d = p["dur"].as_f64().unwrap_or(0.0);
+                        if d > 0.0 && p["pos"].as_f64().unwrap_or(0.0) / d >= COMPLETE_RATIO {
+                            if let Some(pid) = p["item"]["id"].as_i64() {
+                                if cat.movie(pid).and_then(|m_it| m_it.tmdb.as_deref()) == Some(t) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        })
+    });
+    c["watched"] = json!(watched);
     c
 }
 

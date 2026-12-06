@@ -54,6 +54,16 @@ pub struct Item {
     pub variants: Vec<Variant>,
     /// live: catch-up days available (0 = none)
     pub archive: i64,
+    pub title_norm: String,
+    pub title_compact: String,
+    pub orig_norm: String,
+    pub orig_compact: String,
+    pub platform_mask: u16,
+}
+
+pub fn compute_item_cache(it: &mut Item) {
+    it.title_norm = crate::util::norm(&it.title);
+    it.title_compact = it.title_norm.chars().filter(|c| !c.is_whitespace()).collect();
 }
 
 #[derive(Clone, Debug, Default)]
@@ -263,6 +273,60 @@ pub fn platform_from_cat(cat_name: &str) -> Option<&'static str> {
     if u.contains("MARVEL") { return Some("Marvel"); }
     if re!(r"\bSKY\b").is_match(&u) { return Some("Sky"); }
     None
+}
+
+pub const PLATFORM_LIST: [&str; 12] = [
+    "Netflix",
+    "Apple TV+",
+    "Disney+",
+    "Amazon",
+    "HBO",
+    "Discovery+",
+    "Paramount+",
+    "Peacock",
+    "Showtime",
+    "Crunchyroll",
+    "Marvel",
+    "Sky",
+];
+
+fn platform_slug_bit(canon: &str) -> u16 {
+    match canon {
+        "Netflix" => 1 << 0,
+        "Apple TV+" => 1 << 1,
+        "Disney+" => 1 << 2,
+        "Amazon" => 1 << 3,
+        "HBO" => 1 << 4,
+        "Discovery+" => 1 << 5,
+        "Paramount+" => 1 << 6,
+        "Peacock" => 1 << 7,
+        "Showtime" => 1 << 8,
+        "Crunchyroll" => 1 << 9,
+        "Marvel" => 1 << 10,
+        "Sky" => 1 << 11,
+        _ => 0,
+    }
+}
+
+pub fn platform_bit(slug: &str) -> u16 {
+    let b = platform_slug_bit(slug);
+    if b != 0 {
+        b
+    } else {
+        platform_canonical(slug).map(platform_slug_bit).unwrap_or(0)
+    }
+}
+
+pub fn mask_to_platforms(mut mask: u16) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    while mask != 0 {
+        let bit = mask.trailing_zeros() as usize;
+        if let Some(&name) = PLATFORM_LIST.get(bit) {
+            out.push(name);
+        }
+        mask &= mask - 1;
+    }
+    out
 }
 
 fn platform_canonical(q: &str) -> Option<&'static str> {
@@ -515,6 +579,7 @@ fn origins_compatible(a: &str, b: &str) -> bool {
 }
 
 fn merge_variant(prev: &mut Item, it: &Item) {
+    prev.platform_mask |= it.platform_mask;
     if prev.id == it.id {
         prev.added = prev.added.max(it.added);
         return;
@@ -551,16 +616,22 @@ impl Catalog {
                 c.cats.insert(key, Cat { id, kind, name, en, sport, uhd: is_uhd(&raw), count: 0 });
             });
         }
+        let cat_platforms: HashMap<String, u16> = c
+            .cats
+            .iter()
+            .filter_map(|(k, cat)| platform_from_cat(&cat.name).map(|p| (k.clone(), platform_bit(p))))
+            .collect();
 
         // Movies (two-pass: stream-parse EN catalog & deduplicate by TMDB + (title, year) fallback;
         // then attach clean subtitle-only 4K/HDR/Dolby upgrades and map every primary + variant ID in O(1))
-        let mut movie_sub_candidates: Vec<(String, Variant, i64)> = vec![];
+        let mut movie_sub_candidates: Vec<(String, Variant, i64, u16)> = vec![];
         let mut en_movie_by_ty: HashMap<(String, i32), usize> = HashMap::new();
         stream_json_array::<RawMovie>(&dir, "get_vod_streams", |v| {
             let cat_id = v.category_id;
             let cat_key = format!("movie:{cat_id}");
             let Some(cat) = c.cats.get_mut(&cat_key) else { return };
             cat.count += 1;
+            let pmask = cat_platforms.get(&cat_key).copied().unwrap_or(0);
             let raw_name = v.name;
             let raw_cat = raw_cats.get(&cat_key).map(String::as_str).unwrap_or("");
             let cl = clean_title(&raw_name);
@@ -573,21 +644,24 @@ impl Catalog {
             let uhd = !cam && (cat.uhd || dv || hdr || crate::showcase::is_uhd_tag(&raw_name, raw_cat));
             let is_osn_non_en = cat.name.to_uppercase().starts_with("OSN+") && has_arabic_script(&raw_name);
             let en = cat.en && !is_osn_non_en;
-            let it = Item {
+            let mut it = Item {
                 k: "m", id: v.stream_id, title: cl.title, year: cl.year, origin: cl.origin,
                 poster: v.stream_icon, rating: norm_rating(v.rating),
                 tmdb: tm.clone(), added: v.added, cat: cat_id,
                 ext: if v.container_extension.is_empty() { "mp4".into() } else { v.container_extension },
-                en, sport: cat.sport, uhd, hdr, cam, dv, bluray, dolby_audio, trailer: v.trailer, ..Default::default()
+                en, sport: cat.sport, uhd, hdr, cam, dv, bluray, dolby_audio, trailer: v.trailer,
+                platform_mask: pmask,
+                ..Default::default()
             };
+            compute_item_cache(&mut it);
             c.movie_raw.insert(it.id, it.clone());
             if !en && !cam && (uhd || hdr || dolby_audio) && is_sub_market_en_movie_upgrade(&cat.name) {
                 if let Some(ref t) = tm {
-                    movie_sub_candidates.push((t.clone(), Variant { id: it.id, uhd, hdr, cam: false, dv, bluray, dolby_audio, sub_market: true }, it.added));
+                    movie_sub_candidates.push((t.clone(), Variant { id: it.id, uhd, hdr, cam: false, dv, bluray, dolby_audio, sub_market: true }, it.added, pmask));
                 }
             }
             if en {
-                let ty_key = it.year.and_then(|y| { let nt = crate::util::norm(&it.title); if nt.is_empty() { None } else { Some((nt, y)) } });
+                let ty_key = it.year.and_then(|y| if it.title_norm.is_empty() { None } else { Some((it.title_norm.clone(), y)) });
                 if let Some(t) = it.tmdb.clone() {
                     if let Some(&ix) = c.movie_by_tmdb.get(&t) {
                         merge_variant(&mut c.movies[ix], &it);
@@ -630,9 +704,10 @@ impl Catalog {
         });
         // Pass 2 (movies): attach clean subtitle-only 4K / 4K HDR / Dolby Audio upgrade variants onto existing English movies by TMDB ID
         let mut attached_movie_4k = 0usize;
-        for (tmdb, v, added) in movie_sub_candidates {
+        for (tmdb, v, added, pmask) in movie_sub_candidates {
             if let Some(&ix) = c.movie_by_tmdb.get(&tmdb) {
                 let prev = &mut c.movies[ix];
+                prev.platform_mask |= pmask;
                 if prev.id != v.id && !prev.variants.iter().any(|x| x.id == v.id) {
                     let vid = v.id;
                     prev.variants.push(v);
@@ -645,7 +720,7 @@ impl Catalog {
 
         // Series (two-pass: build EN catalog & deduplicate by TMDB + (norm_title, year_or_zero) fallback;
         // then attach clean subtitle-only 4K/Dolby-Audio upgrades and map every primary + variant ID in O(1))
-        let mut sub_market_candidates: Vec<(String, Variant, i64)> = vec![];
+        let mut sub_market_candidates: Vec<(String, Variant, i64, u16)> = vec![];
         let mut en_series_by_title: HashMap<(String, i32), usize> = HashMap::new();
         let mut en_series_by_norm: HashMap<String, Vec<usize>> = HashMap::new();
         stream_json_array::<RawSeries>(&dir, "get_series", |x| {
@@ -653,6 +728,7 @@ impl Catalog {
             let cat_key = format!("series:{cat_id}");
             let Some(cat) = c.cats.get_mut(&cat_key) else { return };
             cat.count += 1;
+            let pmask = cat_platforms.get(&cat_key).copied().unwrap_or(0);
             let raw_name = x.name;
             let raw_cat = raw_cats.get(&cat_key).map(String::as_str).unwrap_or("");
             let cl = clean_title(&raw_name);
@@ -667,22 +743,25 @@ impl Catalog {
             // OSN+ 4K is an EN HBO/Sky/Showtime category, except occasional Arabic-script standup specials
             let is_osn_non_en = cat.name.to_uppercase().starts_with("OSN+") && has_arabic_script(&raw_name);
             let en = cat.en && !is_osn_non_en;
-            let it = Item {
+            let mut it = Item {
                 k: "s", id: x.series_id, title: cl.title, origin: cl.origin,
                 year: cl.year.or_else(|| rd.get(0..4).and_then(|y| y.parse().ok())),
                 poster: x.cover, backdrop: x.backdrop_path,
                 rating: norm_rating(x.rating), tmdb: tm.clone(), added: x.last_modified,
                 cat: cat_id, genre: x.genre, plot: x.plot,
-                en, sport: cat.sport, uhd, hdr, cam, dv, bluray, dolby_audio, ..Default::default()
+                en, sport: cat.sport, uhd, hdr, cam, dv, bluray, dolby_audio,
+                platform_mask: pmask,
+                ..Default::default()
             };
+            compute_item_cache(&mut it);
             c.series_raw.insert(it.id, it.clone());
             if !en && !cam && (uhd || hdr || dolby_audio) && is_sub_market_en_upgrade(&cat.name) {
                 if let Some(ref t) = tm {
-                    sub_market_candidates.push((t.clone(), Variant { id: it.id, uhd, hdr, cam: false, dv, bluray, dolby_audio, sub_market: true }, it.added));
+                    sub_market_candidates.push((t.clone(), Variant { id: it.id, uhd, hdr, cam: false, dv, bluray, dolby_audio, sub_market: true }, it.added, pmask));
                 }
             }
             if en {
-                let norm_t = crate::util::norm(&it.title);
+                let norm_t = it.title_norm.clone();
                 let yr_key = it.year.unwrap_or(0);
                 // Helper: find compatible series fallback index without colliding distinct-year remakes (The Office 2001 vs 2005, Doctor Who 1963 vs 2005)
                 fn find_series_fallback(
@@ -772,9 +851,10 @@ impl Catalog {
         });
         // Pass 2 (series): attach clean subtitle-only 4K / Dolby Audio upgrade variants onto existing English shows by TMDB ID
         let mut attached_sub_4k = 0usize;
-        for (tmdb, v, added) in sub_market_candidates {
+        for (tmdb, v, added, pmask) in sub_market_candidates {
             if let Some(&ix) = c.series_by_tmdb.get(&tmdb) {
                 let prev = &mut c.series[ix];
+                prev.platform_mask |= pmask;
                 if prev.id != v.id && !prev.variants.iter().any(|x| x.id == v.id) {
                     let vid = v.id;
                     prev.variants.push(v);
@@ -795,19 +875,22 @@ impl Catalog {
             let name = re!(r"\s{2,}").replace_all(&crate::showcase::fold_superscripts(&raw_name), " ").trim().to_string();
             if name.is_empty() || name.starts_with('#') { return; }
             cat.count += 1;
+            let pmask = cat_platforms.get(&cat_key).copied().unwrap_or(0);
             let raw_cat = raw_cats.get(&cat_key).map(String::as_str).unwrap_or("");
             let dv = crate::showcase::is_dv_tag(&raw_name, raw_cat);
             let hdr = dv || crate::showcase::is_hdr_tag(&raw_name, raw_cat) || re!(r"(?i)\b(?:hdr10\+?|hdr|hlg)\b").is_match(&name);
             let dolby_audio = crate::showcase::is_dolby_audio_tag(&raw_name, raw_cat);
             let uhd = cat.uhd || dv || hdr || crate::showcase::is_uhd_tag(&raw_name, raw_cat);
             let sid = l.stream_id;
-            let it = Item {
+            let mut it = Item {
                 k: "l", id: sid, title: name, poster: l.stream_icon, cat: cat_id,
                 epg: aliases.get(&sid).cloned().unwrap_or(l.epg_channel_id),
                 en: cat.en, sport: cat.sport, uhd, hdr, dv, dolby_audio, added: l.added,
                 archive: if l.tv_archive == 1 { l.tv_archive_duration.max(1) } else { 0 },
+                platform_mask: pmask,
                 ..Default::default()
             };
+            compute_item_cache(&mut it);
             c.live_by_id.insert(it.id, c.live.len());
             c.live.push(it);
         });
@@ -853,8 +936,15 @@ impl Catalog {
 
     pub fn cat_name(&self, kind: &str, id: &str) -> String { self.cats.get(&format!("{kind}:{id}")).map(|c| c.name.clone()).unwrap_or_default() }
 
-    /// Canonical platforms/studios for an item, checking both primary `cat` and all `variants`' categories.
+    /// Canonical platforms/studios for an item, decoded in O(1) from precomputed `platform_mask`
+    /// (falling back to category map lookup only for synthetic test fixtures).
     pub fn item_platforms(&self, it: &Item) -> Vec<&'static str> {
+        if it.platform_mask != 0 {
+            return mask_to_platforms(it.platform_mask);
+        }
+        if self.loaded_at > 0 || self.cats.is_empty() {
+            return vec![];
+        }
         let kind = match it.k { "s" => "series", "l" => "live", _ => "movie" };
         let mut out: Vec<&'static str> = vec![];
         let mut add = |cat_id: &str| {
@@ -879,6 +969,11 @@ impl Catalog {
     pub fn item_has_platform(&self, it: &Item, q: &str) -> bool {
         let ql = q.trim();
         if ql.is_empty() { return false; }
+        if it.platform_mask != 0 {
+            let bit = platform_bit(ql);
+            return bit != 0 && (it.platform_mask & bit) != 0;
+        }
+        if self.loaded_at > 0 || self.cats.is_empty() { return false; }
         let plats = self.item_platforms(it);
         if plats.is_empty() { return false; }
         if let Some(canon) = platform_canonical(ql) {
@@ -1000,7 +1095,6 @@ impl Catalog {
             }
             // 5. Short-word Damerau-Levenshtein edit distance (`<= 1` for len 4..=6, `<= 2` for len >= 7)
             if allow_fuzzy && !q_terms.is_empty() {
-                let words: Vec<&str> = text_norm.split_whitespace().collect();
                 let mut total_dist = 0usize;
                 let mut all_ok = true;
                 for (ti, &w) in q_terms.iter().enumerate() {
@@ -1011,7 +1105,7 @@ impl Catalog {
                     if max_d == 0 { all_ok = false; break; }
                     let wm = q_term_masks[ti];
                     let mut best = usize::MAX;
-                    for &tw in &words {
+                    for tw in text_norm.split_whitespace() {
                         if let Some(d) = osa_bounded(w, tw, wm, max_d) {
                             if d < best { best = d; if best == 1 { break; } }
                         }
@@ -1037,11 +1131,23 @@ impl Catalog {
 
         let run = |list: &'a [Item], check_orig: bool, allow_fuzzy: bool| -> Vec<&'a Item> {
             let mut out: Vec<(&Item, f64)> = list.iter().filter(|x| all || x.en || x.sport).filter_map(|x| {
-                let t_norm = crate::util::norm(&x.title);
-                let t_compact: String = t_norm.chars().filter(|c| !c.is_whitespace()).collect();
+                let (t_norm, t_compact): (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) =
+                    if self.loaded_at > 0 || !x.title_norm.is_empty() || x.title.is_empty() {
+                        (std::borrow::Cow::Borrowed(&x.title_norm), std::borrow::Cow::Borrowed(&x.title_compact))
+                    } else {
+                        let tn = crate::util::norm(&x.title);
+                        let tc: String = tn.chars().filter(|c| !c.is_whitespace()).collect();
+                        (std::borrow::Cow::Owned(tn), std::borrow::Cow::Owned(tc))
+                    };
                 let mut best = score_text(&t_norm, &t_compact, None, allow_fuzzy);
                 if check_orig {
-                    if let Some(orig) = meta_orig(x) {
+                    if !x.orig_norm.is_empty() {
+                        let o_low = if has_non_ascii_q { meta_orig(x).map(|o| o.to_lowercase()) } else { None };
+                        if let Some(os) = score_text(&x.orig_norm, &x.orig_compact, o_low.as_deref(), allow_fuzzy) {
+                            let adj = os * 0.92;
+                            if best.is_none_or(|b| adj > b) { best = Some(adj); }
+                        }
+                    } else if let Some(orig) = meta_orig(x) {
                         if !orig.is_empty() {
                             let o_norm = crate::util::norm(orig);
                             let o_compact: String = o_norm.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1151,7 +1257,11 @@ fn swap_primary(prev: &mut Item, it: &Item) {
     prev.id = it.id; prev.cat = it.cat.clone(); prev.ext = it.ext.clone();
     prev.uhd = it.uhd; prev.hdr = it.hdr; prev.cam = it.cam; prev.dv = it.dv; prev.bluray = it.bluray; prev.dolby_audio = it.dolby_audio;
     if replacing_cam {
-        if !it.title.is_empty() { prev.title = it.title.clone(); }
+        if !it.title.is_empty() {
+            prev.title = it.title.clone();
+            prev.title_norm = it.title_norm.clone();
+            prev.title_compact = it.title_compact.clone();
+        }
         if it.year.is_some() { prev.year = it.year; }
         if it.rating > 0.0 { prev.rating = it.rating; }
     } else {
@@ -1352,5 +1462,64 @@ mod tests {
         assert_eq!(s.first().map(|x| x.id), Some(10));
         let (m, _, _) = cat.search_rich("Sen to Chihiro", false, 10, |it| orig_map.get(&it.id).copied());
         assert_eq!(m.first().map(|x| x.id), Some(5));
+    }
+
+    #[test]
+    fn precomputed_title_norm_platform_mask_and_search_rich_match_legacy_behavior() {
+        let mut cat = Catalog::default();
+        cat.loaded_at = 1;
+        let p_nf = platform_bit("Netflix");
+        let p_hbo = platform_bit("hbo");
+        let p_cr = platform_bit("Crunchyroll");
+        assert_ne!(p_nf, 0);
+        assert_ne!(p_hbo, 0);
+        assert_ne!(p_cr, 0);
+
+        let mut m1 = Item {
+            k: "m",
+            id: 1,
+            title: "Spider-Man: No Way Home".into(),
+            year: Some(2021),
+            en: true,
+            rating: 8.2,
+            platform_mask: p_nf | p_hbo,
+            ..Default::default()
+        };
+        compute_item_cache(&mut m1);
+        assert_eq!(m1.title_norm, crate::util::norm(&m1.title));
+        assert_eq!(m1.title_compact, "spidermannowayhome");
+
+        let mut s1 = Item {
+            k: "s",
+            id: 10,
+            title: "Attack on Titan".into(),
+            year: Some(2013),
+            en: true,
+            rating: 9.0,
+            platform_mask: p_cr,
+            orig_norm: crate::util::norm("Shingeki no Kyojin"),
+            orig_compact: "shingekinokyojin".into(),
+            ..Default::default()
+        };
+        compute_item_cache(&mut s1);
+
+        cat.movies.push(m1);
+        cat.series.push(s1);
+        cat.en_movies.push(0);
+        cat.en_series.push(0);
+
+        let mv = &cat.movies[0];
+        assert_eq!(cat.item_platforms(mv), vec!["Netflix", "HBO"]);
+        assert!(cat.item_has_platform(mv, "netflix"));
+        assert!(cat.item_has_platform(mv, "HBO Max"));
+        assert!(!cat.item_has_platform(mv, "Disney+"));
+        assert_eq!(mask_to_platforms(p_nf | p_cr), vec!["Netflix", "Crunchyroll"]);
+
+        let (m_hits, _, _) = cat.search("spiderman", false, 5);
+        assert_eq!(m_hits.first().map(|x| x.id), Some(1));
+        let (m_fz, _, _) = cat.search("spiedr man", false, 5);
+        assert_eq!(m_fz.first().map(|x| x.id), Some(1));
+        let (_, s_orig, _) = cat.search("shingeki", false, 5);
+        assert_eq!(s_orig.first().map(|x| x.id), Some(10));
     }
 }

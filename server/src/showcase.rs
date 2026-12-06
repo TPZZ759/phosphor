@@ -342,7 +342,7 @@ fn resolve_source_tier(tag_tier: QualityTier, is_bluray: bool, probe: Option<&Pr
     (tag_tier, tag_tier == QualityTier::Dv4k)
 }
 
-fn assess_quality(app: &App, it: &Item, check_probes: bool) -> ItemQuality {
+fn assess_quality_with(it: &Item, mut probe_fn: impl FnMut(i64) -> Option<Value>) -> ItemQuality {
     let cam_only = is_cam_only_item(it);
     if cam_only {
         return ItemQuality {
@@ -355,7 +355,6 @@ fn assess_quality(app: &App, it: &Item, check_probes: bool) -> ItemQuality {
         };
     }
 
-    let probe_enabled = check_probes && it.k == "m";
     let mut best = QualityTier::Hd;
     let mut any_source = false;
     let mut is_dv = false;
@@ -365,11 +364,7 @@ fn assess_quality(app: &App, it: &Item, check_probes: bool) -> ItemQuality {
 
     let mut eval_source = |sid: i64, uhd: bool, hdr: bool, dv: bool, bluray: bool, dolby_audio: bool| {
         let tag_tier = flag_tier(false, uhd, hdr, dv, bluray);
-        let ps_opt = if probe_enabled {
-            app.stream.quality_of(sid).map(|pic| probe_to_summary(&pic))
-        } else {
-            None
-        };
+        let ps_opt = probe_fn(sid).map(|pic| probe_to_summary(&pic));
         let (eff_tier, eff_dv) = resolve_source_tier(tag_tier, bluray, ps_opt.as_ref());
         if !any_source || eff_tier > best {
             best = eff_tier;
@@ -414,6 +409,11 @@ fn assess_quality(app: &App, it: &Item, check_probes: bool) -> ItemQuality {
         has_dolby_audio,
         probe: best_probe,
     }
+}
+
+fn assess_quality(app: &App, it: &Item, check_probes: bool) -> ItemQuality {
+    let probe_enabled = check_probes && it.k == "m";
+    assess_quality_with(it, |sid| if probe_enabled { app.stream.quality_of(sid) } else { None })
 }
 
 /// Best available quality tier across an item, all its variants, and cached stream probes
@@ -579,9 +579,9 @@ fn is_nature_doc(it: &Item, meta: Option<&Meta>) -> bool {
 
 /// Build the full English non-sport showcase candidate pool (drops `app.meta` read lock before returning).
 fn build_pool(app: &App) -> (Vec<ShowcaseEntry>, Vec<ShowcaseEntry>, Vec<ShowcaseEntry>) {
+    let movie_quals = app.stream.movie_quality_snapshot();
     let cat = app.catalog();
     let db = app.meta.read().unwrap();
-    let have_probes = app.stream.probe_count() > 0;
 
     let mut showcase: Vec<ShowcaseEntry> = Vec::new();
     let mut dolby_hd: Vec<ShowcaseEntry> = Vec::new();
@@ -591,7 +591,9 @@ fn build_pool(app: &App) -> (Vec<ShowcaseEntry>, Vec<ShowcaseEntry>, Vec<Showcas
         if it.sport {
             return;
         }
-        let qual = assess_quality(app, it, have_probes);
+        let qual = assess_quality_with(it, |sid| {
+            if it.k == "m" { movie_quals.get(&sid).cloned() } else { None }
+        });
         let keep = qual.cam_only || qual.tier >= QualityTier::Bluray || qual.has_dolby_audio;
         if !keep {
             return;
@@ -636,8 +638,7 @@ pub fn showcase_card(app: &App, it: &Item) -> Value {
     enrich_card(app, it, &qual)
 }
 
-fn enrich_card(app: &App, it: &Item, qual: &ItemQuality) -> Value {
-    let mut c = app.card_meta(it);
+fn format_enrich_card(mut c: Value, qual: &ItemQuality) -> Value {
     c["uhd"] = json!(qual.tier >= QualityTier::Uhd4k);
     c["qualityTier"] = json!(qual.tier.as_u8());
     c["qualityLabel"] = json!(qual.tier.label());
@@ -661,6 +662,14 @@ fn enrich_card(app: &App, it: &Item, qual: &ItemQuality) -> Value {
         c["probedCh"] = json!(qual.probe.ch);
     }
     c
+}
+
+fn enrich_card_with(app: &App, cat: &Catalog, meta: Option<&Meta>, it: &Item, qual: &ItemQuality) -> Value {
+    format_enrich_card(app.card_meta_with(cat, meta, it), qual)
+}
+
+fn enrich_card(app: &App, it: &Item, qual: &ItemQuality) -> Value {
+    format_enrich_card(app.card_meta(it), qual)
 }
 
 fn push_row(rows: &mut Vec<Value>, id: &str, title: &str, sub: Option<&str>, items: Vec<Value>, min_len: usize) {
@@ -830,7 +839,7 @@ pub fn hub(app: &App) -> Value {
     }
     let hero: Vec<Value> = hero_picks
         .into_iter()
-        .map(|idx| enrich_card(app, &showcase[idx].item, &showcase[idx].qual))
+        .map(|idx| enrich_card_with(app, &cat, showcase[idx].meta.as_ref(), &showcase[idx].item, &showcase[idx].qual))
         .collect();
 
     // Curated rows
@@ -908,7 +917,7 @@ pub fn hub(app: &App) -> Value {
     let dv_mv_cards: Vec<Value> = dv_mv
         .into_iter()
         .take(40)
-        .map(|i| enrich_card(app, &showcase[i].item, &showcase[i].qual))
+        .map(|i| enrich_card_with(app, &cat, showcase[i].meta.as_ref(), &showcase[i].item, &showcase[i].qual))
         .collect();
     push_row(&mut rows, "dv-movies", "4K Dolby Vision Films", Some("True OLED Dolby Vision · 3840p"), dv_mv_cards, 3);
 
@@ -922,7 +931,7 @@ pub fn hub(app: &App) -> Value {
     let dv_tv_cards: Vec<Value> = dv_tv
         .into_iter()
         .take(40)
-        .map(|i| enrich_card(app, &showcase[i].item, &showcase[i].qual))
+        .map(|i| enrich_card_with(app, &cat, showcase[i].meta.as_ref(), &showcase[i].item, &showcase[i].qual))
         .collect();
     push_row(&mut rows, "dv-series", "4K Dolby Vision Series", Some("Dolby Vision originals & prestige TV"), dv_tv_cards, 3);
 
@@ -953,7 +962,7 @@ pub fn hub(app: &App) -> Value {
     let uhd_mv_cards: Vec<Value> = uhd_mv
         .into_iter()
         .take(40)
-        .map(|i| enrich_card(app, &showcase[i].item, &showcase[i].qual))
+        .map(|i| enrich_card_with(app, &cat, showcase[i].meta.as_ref(), &showcase[i].item, &showcase[i].qual))
         .collect();
     push_row(&mut rows, "4k-movies", "4K UHD Movies (3840p)", Some("Ultra HD 3840p & 4K HDR films"), uhd_mv_cards, 3);
 
@@ -984,7 +993,7 @@ pub fn hub(app: &App) -> Value {
     let uhd_tv_cards: Vec<Value> = uhd_tv
         .into_iter()
         .take(40)
-        .map(|i| enrich_card(app, &showcase[i].item, &showcase[i].qual))
+        .map(|i| enrich_card_with(app, &cat, showcase[i].meta.as_ref(), &showcase[i].item, &showcase[i].qual))
         .collect();
     push_row(&mut rows, "4k-series", "4K UHD Series", Some("Amazon, HBO, Marvel & more in 3840p"), uhd_tv_cards, 3);
 
@@ -1006,7 +1015,7 @@ pub fn hub(app: &App) -> Value {
     let doc_4k_cards: Vec<Value> = doc_4k
         .into_iter()
         .take(40)
-        .map(|i| enrich_card(app, &showcase[i].item, &showcase[i].qual))
+        .map(|i| enrich_card_with(app, &cat, showcase[i].meta.as_ref(), &showcase[i].item, &showcase[i].qual))
         .collect();
     push_row(&mut rows, "4k-docs", "4K Nature & Documentaries", Some("OLED eye candy · 4K & Dolby Vision docs"), doc_4k_cards, 3);
 
@@ -1033,7 +1042,7 @@ pub fn hub(app: &App) -> Value {
     let br_cards: Vec<Value> = br_cands
         .into_iter()
         .take(40)
-        .map(|(_, e)| enrich_card(app, &e.item, &e.qual))
+        .map(|(_, e)| enrich_card_with(app, &cat, e.meta.as_ref(), &e.item, &e.qual))
         .collect();
     push_row(&mut rows, "bluray", "Blu-Ray Masters & Dolby Audio", Some("High-bitrate Blu-Ray masters & Dolby Audio"), br_cards, 3);
 
@@ -1062,7 +1071,7 @@ pub fn hub(app: &App) -> Value {
     let top_4k_cards: Vec<Value> = top_4k
         .into_iter()
         .take(40)
-        .map(|i| enrich_card(app, &showcase[i].item, &showcase[i].qual))
+        .map(|i| enrich_card_with(app, &cat, showcase[i].meta.as_ref(), &showcase[i].item, &showcase[i].qual))
         .collect();
     push_row(&mut rows, "top-4k", "Highest-Rated in 4K", Some("Acclaimed 7.5+ cinema & TV in 4K"), top_4k_cards, 3);
 
@@ -1086,7 +1095,7 @@ pub fn hub(app: &App) -> Value {
             .into_iter()
             .take(24)
             .map(|e| {
-                let mut c = enrich_card(app, &e.item, &e.qual);
+                let mut c = enrich_card_with(app, &cat, e.meta.as_ref(), &e.item, &e.qual);
                 let mt = if e.item.k == "s" { "tv" } else { "movie" };
                 let is_w = e
                     .item
@@ -1472,7 +1481,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
         .into_iter()
         .skip(page.saturating_mul(limit))
         .take(limit)
-        .map(|e| enrich_card(app, &e.item, &e.qual))
+        .map(|e| enrich_card_with(app, &cat, e.meta.as_ref(), &e.item, &e.qual))
         .collect();
 
     let mut plats_vec: Vec<(&str, usize)> = plat_map.into_iter().collect();
@@ -1811,9 +1820,9 @@ fn load_user_watchlists(app: &App) -> UserWatchlists {
 ///   alert-worthy titles (Wanted, My List, Followed, or trending `pop >= 40`) ready
 ///   for `crate::notify_all`.
 pub fn check_upgrades(app: &App) -> Vec<Value> {
+    let movie_quals = app.stream.movie_quality_snapshot();
     let cat = app.catalog();
     let wl = load_user_watchlists(app);
-    let have_probes = app.stream.probe_count() > 0;
     let db = app.meta.read().unwrap();
     let mut candidates: Vec<UpgradeCandidate> = Vec::with_capacity(cat.en_movies.len() + cat.en_series.len());
 
@@ -1821,7 +1830,9 @@ pub fn check_upgrades(app: &App) -> Vec<Value> {
         if it.sport {
             return;
         }
-        let tier = assess_quality(app, it, have_probes).tier;
+        let tier = assess_quality_with(it, |sid| {
+            if it.k == "m" { movie_quals.get(&sid).cloned() } else { None }
+        }).tier;
         let meta = it
             .tmdb
             .as_deref()

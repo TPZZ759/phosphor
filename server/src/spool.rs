@@ -412,6 +412,14 @@ impl St {
     }
 }
 
+fn target_jumped(st: &mut St) -> bool {
+    let at = st.upstream_pos;
+    match st.target() {
+        Some(t) => t < at || t - at >= REUSE_GAP,
+        None => false,
+    }
+}
+
 pub struct Spool {
     pub gen: u64,
     pub url: String,
@@ -441,6 +449,18 @@ impl Spool {
         self.close_notify.notify_waiters();
         self.data.notify_waiters();
         self.demand.notify_waiters();
+    }
+
+    async fn wait_seek_jump(&self) {
+        loop {
+            let n = self.demand.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if target_jumped(&mut self.st.lock().unwrap()) {
+                return;
+            }
+            n.await;
+        }
     }
 
     async fn wait_closed(&self) {
@@ -744,16 +764,23 @@ impl Spool {
                 }
             }
 
+            enum ReadStep {
+                Chunk(Result<Option<reqwest::Result<Bytes>>, tokio::time::error::Elapsed>),
+                SeekJump,
+                Abort,
+            }
+
             let next = tokio::select! {
-                r = tokio::time::timeout(std::time::Duration::from_secs(12), body.as_mut().unwrap().next()) => Some(r),
+                r = tokio::time::timeout(std::time::Duration::from_secs(12), body.as_mut().unwrap().next()) => ReadStep::Chunk(r),
+                _ = self.wait_seek_jump() => ReadStep::SeekJump,
                 _ = async {
                     if let Some(ref l) = lease { l.cancelled().await; }
                     else { std::future::pending::<()>().await; }
-                } => None,
-                _ = self.wait_closed() => None,
+                } => ReadStep::Abort,
+                _ = self.wait_closed() => ReadStep::Abort,
             };
             match next {
-                None => {
+                ReadStep::Abort => {
                     // Cancelled or closed mid-read: drop HTTP stream immediately (<20 ms)
                     body = None;
                     crate::slot::mark_released();
@@ -765,7 +792,18 @@ impl Spool {
                     self.close();
                     break;
                 }
-                Some(Ok(Some(Ok(chunk)))) => {
+                ReadStep::SeekJump => {
+                    // Reader target jumped outside [upstream_pos, upstream_pos + REUSE_GAP):
+                    // drop stalled/old HTTP stream immediately so the outer loop reconnects at the seek target.
+                    body = None;
+                    crate::slot::mark_released();
+                    LAST_CLOSE.store(now_ms(), SeqCst);
+                    self.st.lock().unwrap().connected = false;
+                    if let Some(l) = lease.take() {
+                        l.release();
+                    }
+                }
+                ReadStep::Chunk(Ok(Some(Ok(chunk)))) => {
                     {
                         let mut st = self.st.lock().unwrap();
                         let p = st.upstream_pos;
@@ -781,7 +819,7 @@ impl Spool {
                     }
                     self.data.notify_waiters();
                 }
-                Some(other) => {
+                ReadStep::Chunk(other) => {
                     // End of file, error, or silence for 12 s: drop the connection; loop reconnects where needed
                     let at_end = {
                         let st = self.st.lock().unwrap();
@@ -1704,5 +1742,32 @@ mod tests {
         assert_eq!(recent_slot_reject(), Some(460));
         clear_slot_reject();
         assert_eq!(recent_slot_reject(), None);
+    }
+
+    #[test]
+    fn target_jumped_detects_out_of_window_seeks() {
+        let mut st = St {
+            total: Some(100 * BLOCK),
+            upstream_pos: 20 * BLOCK,
+            ..Default::default()
+        };
+        st.readers.insert(
+            1,
+            Reader {
+                pos: 20 * BLOCK,
+                served: 20 * BLOCK,
+                waiting: Some(22 * BLOCK),
+            },
+        );
+        // Within [upstream_pos, upstream_pos + REUSE_GAP): keep streaming
+        assert!(!target_jumped(&mut st));
+
+        // Forward jump >= REUSE_GAP: abort stalled chunk immediately
+        st.readers.get_mut(&1).unwrap().waiting = Some(20 * BLOCK + REUSE_GAP);
+        assert!(target_jumped(&mut st));
+
+        // Backward jump < upstream_pos: abort stalled chunk immediately
+        st.readers.get_mut(&1).unwrap().waiting = Some(5 * BLOCK);
+        assert!(target_jumped(&mut st));
     }
 }

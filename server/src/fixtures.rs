@@ -198,7 +198,7 @@ pub async fn all(app: &Arc<App>) -> Vec<Value> {
                 })
                 .collect();
             let _ = futures_util::future::join_all(futs).await;
-            app_bg.memo.remove_prefix("sports");
+            app_bg.memo.expire_prefix("sports");
         });
     }
 

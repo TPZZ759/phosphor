@@ -32,6 +32,7 @@ $app = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\WindowsPowerShell\v1.0\powershe
 pub struct Omdb {
     file: std::path::PathBuf,
     cache: Arc<Mutex<HashMap<String, (i64, Value)>>>,
+    inflight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Value>>>>,
     save_lock: Arc<Mutex<()>>,
     dirty: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -44,6 +45,7 @@ impl Omdb {
         Omdb {
             file,
             cache: Arc::new(Mutex::new(cache)),
+            inflight: tokio::sync::Mutex::new(HashMap::new()),
             save_lock: Arc::new(Mutex::new(())),
             dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -82,17 +84,22 @@ impl Omdb {
     pub fn flush(&self) {
         Self::write_snapshot(&self.file, &self.cache, &self.save_lock, &self.dirty);
     }
-    fn persist(&self) {
-        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-        let file = self.file.clone();
-        let cache = self.cache.clone();
-        let save_lock = self.save_lock.clone();
-        let dirty = self.dirty.clone();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::spawn_blocking(move || Self::write_snapshot(&file, &cache, &save_lock, &dirty));
-        } else {
-            Self::write_snapshot(&file, &cache, &save_lock, &dirty);
+    pub fn flush_if_dirty(&self) {
+        use std::sync::atomic::Ordering;
+        if self.dirty.load(Ordering::Acquire) {
+            let file = self.file.clone();
+            let cache = self.cache.clone();
+            let save_lock = self.save_lock.clone();
+            let dirty = self.dirty.clone();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::spawn_blocking(move || Self::write_snapshot(&file, &cache, &save_lock, &dirty));
+            } else {
+                Self::write_snapshot(&file, &cache, &save_lock, &dirty);
+            }
         }
+    }
+    fn mark_dirty(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
     pub async fn test(app: &App, key: &str) -> bool {
         let url = format!("https://www.omdbapi.com/?i=tt0111161&apikey={}", crate::util::enc(key));
@@ -113,32 +120,58 @@ impl Omdb {
                 return if is_neg { Value::Null } else { v.clone() };
             }
         }
-        let url = format!("https://www.omdbapi.com/?i={}&apikey={}", crate::util::enc(imdb), crate::util::enc(key.trim()));
-        let Ok(r) = (async { app.http.get(&url).timeout(Duration::from_secs(8)).send().await?.json::<Value>().await }).await else {
-            return hit.and_then(|(_, v)| v.is_object().then_some(v)).unwrap_or(Value::Null);
+        let cell = {
+            let mut inf = app.omdb.inflight.lock().await;
+            inf.entry(imdb.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
         };
-        if r["Response"] != "True" {
-            // Cache genuine misses ("Movie not found!") for 7 days so we don't burn OMDb quota repeatedly,
-            // while never caching transient quota-limit or invalid-key failures.
-            let err_low = s(&r["Error"]).to_lowercase();
-            let transient = err_low.contains("limit") || err_low.contains("invalid api key") || err_low.contains("api key");
-            if !transient {
-                app.omdb.cache.lock().unwrap().insert(imdb.to_string(), (now_ms(), json!("none")));
-                app.omdb.persist();
+        let v = cell
+            .get_or_init(|| async {
+                let hit2 = app.omdb.cache.lock().unwrap().get(imdb).cloned();
+                if let Some((t, v)) = &hit2 {
+                    let is_neg = v.as_str() == Some("none") || v.is_null();
+                    let ttl = if is_neg { OMDB_NEG_TTL_MS } else { OMDB_POS_TTL_MS };
+                    if now_ms() - t < ttl {
+                        return if is_neg { Value::Null } else { v.clone() };
+                    }
+                }
+                let url = format!("https://www.omdbapi.com/?i={}&apikey={}", crate::util::enc(imdb), crate::util::enc(key.trim()));
+                let Ok(r) = (async { app.http.get(&url).timeout(Duration::from_secs(8)).send().await?.json::<Value>().await }).await else {
+                    return hit2.and_then(|(_, v)| v.is_object().then_some(v)).unwrap_or(Value::Null);
+                };
+                if r["Response"] != "True" {
+                    // Cache genuine misses ("Movie not found!") for 7 days so we don't burn OMDb quota repeatedly,
+                    // while never caching transient quota-limit or invalid-key failures.
+                    let err_low = s(&r["Error"]).to_lowercase();
+                    let transient = err_low.contains("limit") || err_low.contains("invalid api key") || err_low.contains("api key");
+                    if !transient {
+                        app.omdb.cache.lock().unwrap().insert(imdb.to_string(), (now_ms(), json!("none")));
+                        app.omdb.mark_dirty();
+                    }
+                    return hit2.and_then(|(_, v)| v.is_object().then_some(v)).unwrap_or(Value::Null);
+                }
+                let find = |src: &str| r["Ratings"].as_array().into_iter().flatten().find(|x| x["Source"] == src).map(|x| s(&x["Value"])).unwrap_or_default();
+                let na = |v: &Value| { let x = s(v); if x == "N/A" { String::new() } else { x } };
+                let v = json!({
+                    "imdb": na(&r["imdbRating"]),
+                    "votes": na(&r["imdbVotes"]),
+                    "rt": find("Rotten Tomatoes"),
+                    "mc": find("Metacritic").replace("/100", ""),
+                    "awards": na(&r["Awards"])
+                });
+                app.omdb.cache.lock().unwrap().insert(imdb.to_string(), (now_ms(), v.clone()));
+                app.omdb.mark_dirty();
+                v
+            })
+            .await
+            .clone();
+        {
+            let mut inf = app.omdb.inflight.lock().await;
+            if inf.get(imdb).is_some_and(|cur| Arc::ptr_eq(cur, &cell)) {
+                inf.remove(imdb);
             }
-            return hit.and_then(|(_, v)| v.is_object().then_some(v)).unwrap_or(Value::Null);
         }
-        let find = |src: &str| r["Ratings"].as_array().into_iter().flatten().find(|x| x["Source"] == src).map(|x| s(&x["Value"])).unwrap_or_default();
-        let na = |v: &Value| { let x = s(v); if x == "N/A" { String::new() } else { x } };
-        let v = json!({
-            "imdb": na(&r["imdbRating"]),
-            "votes": na(&r["imdbVotes"]),
-            "rt": find("Rotten Tomatoes"),
-            "mc": find("Metacritic").replace("/100", ""),
-            "awards": na(&r["Awards"])
-        });
-        app.omdb.cache.lock().unwrap().insert(imdb.to_string(), (now_ms(), v.clone()));
-        app.omdb.persist();
         v
     }
 }
@@ -208,8 +241,8 @@ async fn fetch_series_episodes(app: &App, sid: i64) -> Option<Vec<(i64, i64, i64
         // Keep app.xinfo fresh so opening the show immediately includes newly discovered episodes!
         {
             let mut m = app.xinfo.lock().unwrap();
-            if m.len() > 3000 { m.clear(); }
             m.insert(format!("get_series_info:{vsid}"), (now_ms(), Arc::new(info.clone())));
+            crate::app::prune_xinfo(&mut m, 3000, 2400);
         }
         for (sn_s, list) in info["episodes"].as_object().into_iter().flatten() {
             let sn: i64 = sn_s.parse().unwrap_or(0);
@@ -231,8 +264,8 @@ async fn fetch_series_episodes(app: &App, sid: i64) -> Option<Vec<(i64, i64, i64
             any_ok = true;
             {
                 let mut m = app.xinfo.lock().unwrap();
-                if m.len() > 3000 { m.clear(); }
                 m.insert(format!("get_series_info:{vsid}"), (now_ms(), Arc::new(info.clone())));
+                crate::app::prune_xinfo(&mut m, 3000, 2400);
             }
             for (sn_s, list) in info["episodes"].as_object().into_iter().flatten() {
                 let sn: i64 = sn_s.parse().unwrap_or(0);

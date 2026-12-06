@@ -493,6 +493,23 @@ pub fn cached_vtt(app: &App, key: &str) -> Option<String> {
     Some(format!("/api/extsubs/file/{safe}.vtt"))
 }
 
+/// Snapshot all cached `.vtt` file stems in one directory read so callers avoid per-episode `stat` syscalls.
+pub fn cached_keys_set(app: &App) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    let Ok(rd) = std::fs::read_dir(sub_dir(app)) else {
+        return set;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(stem) = s.strip_suffix(".vtt") else { continue };
+        if entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 16) {
+            set.insert(stem.to_string());
+        }
+    }
+    set
+}
+
 /// Local `.srt` path for mpv (`--sub-file=...`), if an external subtitle is already cached.
 pub fn cached_srt_path(app: &App, key: &str) -> Option<PathBuf> {
     let safe = sanitize_key(key);

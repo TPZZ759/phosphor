@@ -269,13 +269,13 @@ where
 }
 
 /// Streams `r` through, fixing tfdt once the start markers are known.
-/// - Waits up to 1.2 s for framecrc start markers; if missing/NOPTS, emits `requested_start`
+/// - Waits up to 300 ms for framecrc start markers; if missing/NOPTS, emits `requested_start`
 ///   in the `TVST` box instead of snapping back to 0.0 s.
 /// - If the first `moof` is audio-only (no video `trun` CTO yet), defers locking the video CTO
 ///   and buffers the tiny leading audio fragment(s) until the first video `moof` arrives so
 ///   B-frame lip-sync stays exact.
 pub fn rewrite_with_fallback<R, F>(
-    mut r: R,
+    r: R,
     starts: F,
     emit_start: bool,
     requested_start: f64,
@@ -286,6 +286,7 @@ where
 {
     let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(8);
     tokio::spawn(async move {
+        let mut r = tokio::io::BufReader::with_capacity(64 * 1024, r);
         let mut tracks: HashMap<u32, Track> = HashMap::new();
         let mut shift: Option<HashMap<u32, i64>> = None;
         let mut cached_starts: Option<Option<Starts>> = None;
@@ -416,17 +417,27 @@ where
             }
             if &typ == b"moof" {
                 if shift.is_none() {
-                    // Fetch markers once (poll every 15 ms up to 1.2 s so local-spool seeks flush immediately)
+                    // Fetch markers once (yield briefly, then poll every 3 ms up to 300 ms so local-spool seeks flush immediately)
                     let s = match cached_starts {
                         Some(prev) => prev,
                         None => {
-                            let mut got = None;
-                            for _ in 0..80 {
-                                got = starts();
-                                if got.is_some() {
-                                    break;
+                            let mut got = starts();
+                            if got.is_none() {
+                                let deadline = std::time::Instant::now()
+                                    + std::time::Duration::from_millis(300);
+                                let mut iter = 0u32;
+                                while std::time::Instant::now() < deadline {
+                                    if iter < 3 {
+                                        tokio::task::yield_now().await;
+                                    } else {
+                                        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                                    }
+                                    iter += 1;
+                                    got = starts();
+                                    if got.is_some() {
+                                        break;
+                                    }
                                 }
-                                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                             }
                             cached_starts = Some(got);
                             got

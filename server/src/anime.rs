@@ -612,18 +612,29 @@ fn anime_pool_with_cache(app: &App, include_sub_only: bool) -> (Vec<Item>, Vec<I
     let cat = app.catalog();
     let disliked = crate::rec::hidden_ratings(app);
     let hide_cams = crate::discover::hide_cams_enabled(app);
+    let (tv_cands, mv_cands): (Vec<&Item>, Vec<&Item>) = {
+        let db = app.meta.read().unwrap();
+        let tvs = cat
+            .en_series_items()
+            .filter(|it| is_anime_item_with(&cat, &db, it) && !is_hidden_anime(app, it, &disliked, hide_cams))
+            .collect();
+        let mvs = cat
+            .en_movie_items()
+            .filter(|it| is_anime_item_with(&cat, &db, it) && !is_hidden_anime(app, it, &disliked, hide_cams))
+            .collect();
+        (tvs, mvs)
+    };
     let mut tv_dubs: DubSummaryMap = HashMap::new();
     let mut tv: Vec<Item> = vec![];
     let mut mv: Vec<Item> = vec![];
-    let db = app.meta.read().unwrap();
-    for it in cat.en_series_items().filter(|it| is_anime_item_with(&cat, &db, it) && !is_hidden_anime(app, it, &disliked, hide_cams)) {
+    for it in tv_cands {
         let sum = series_dub_summary(app, it.id);
         tv_dubs.insert(it.id, sum);
         if include_sub_only || sum.0 != "no" {
             tv.push(it.clone());
         }
     }
-    for it in cat.en_movie_items().filter(|it| is_anime_item_with(&cat, &db, it) && !is_hidden_anime(app, it, &disliked, hide_cams)) {
+    for it in mv_cands {
         if include_sub_only || movie_dub_status(app, it) != "no" {
             mv.push(it.clone());
         }
@@ -1197,7 +1208,7 @@ pub async fn check_dub_watches(app: &Arc<App>) {
                 crate::notify_all(app, "dub", "English dub is out!", &label, &link, action);
                 app.state.with(|st| { if let Some(m) = st["dubWatch"].as_object_mut() { m.remove(&key); } });
                 app.state.save();
-                app.memo.remove_prefix("anime");
+                app.memo.expire_prefix("anime");
                 println!("[anime-dub-watch] DUB ARRIVED: {label}");
             } else {
                 app.state.with(|st| { if let Some(ent) = st["dubWatch"].get_mut(&key) { ent["lastCheck"] = json!(now_ms()); } });
@@ -1264,7 +1275,7 @@ pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) 
             }
         }
     }
-    if checked > 0 { app.memo.remove_prefix("anime"); }
+    if checked > 0 { app.memo.expire_prefix("anime"); }
     if picks.is_empty() {
         return Ok(json!({ "ok": true, "checked": checked, "dubbed": dubbed, "subOnly": sub_only, "results": results, "dubStats": dub_stats(app) }));
     }
@@ -1307,7 +1318,7 @@ pub async fn check_series(app: &Arc<App>, sid: i64, season_filter: Option<i64>) 
         if app.skips.cancel.load(SeqCst) { break; }
         tokio::time::sleep(Duration::from_millis(1800)).await;
     }
-    if checked > before_live { app.memo.remove_prefix("anime"); }
+    if checked > before_live { app.memo.expire_prefix("anime"); }
     Ok(json!({ "ok": true, "checked": checked, "dubbed": dubbed, "subOnly": sub_only, "results": results, "dubStats": dub_stats(app) }))
 }
 
@@ -1394,22 +1405,20 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
             }
             if !terms.is_empty() {
                 let is_tv = it.k == "s";
-                let mut hay = it.title.to_lowercase();
-                if let Some(m) = m {
-                    if !m.ot.is_empty() { hay.push(' '); hay.push_str(&m.ot.to_lowercase()); }
-                    if !m.ov.is_empty() { hay.push(' '); hay.push_str(&m.ov.to_lowercase()); }
-                    for &g in &m.g {
-                        if let Some(gn) = crate::meta::genre_name(is_tv, g) {
-                            hay.push(' '); hay.push_str(&gn.to_lowercase());
-                        }
-                    }
-                }
-                if !it.plot.is_empty() { hay.push(' '); hay.push_str(&it.plot.to_lowercase()); }
-                if !it.genre.is_empty() { hay.push(' '); hay.push_str(&it.genre.to_lowercase()); }
-                for p in cat.item_platforms(it) {
-                    hay.push(' '); hay.push_str(&p.to_lowercase());
-                }
-                if !terms.iter().all(|w| hay.contains(w.as_str())) { continue; }
+                let plats = cat.item_platforms(it);
+                let ok = terms.iter().all(|w| {
+                    let w = w.as_str();
+                    crate::discover::contains_ci(&it.title, w, false)
+                        || m.is_some_and(|m| {
+                            (!m.ot.is_empty() && crate::discover::contains_ci(&m.ot, w, false))
+                                || (!m.ov.is_empty() && crate::discover::contains_ci(&m.ov, w, false))
+                                || m.g.iter().filter_map(|&g| crate::meta::genre_name(is_tv, g)).any(|gn| crate::discover::contains_ci(gn, w, false))
+                        })
+                        || (!it.plot.is_empty() && crate::discover::contains_ci(&it.plot, w, false))
+                        || (!it.genre.is_empty() && crate::discover::contains_ci(&it.genre, w, false))
+                        || plats.iter().any(|p| crate::discover::contains_ci(p, w, false))
+                });
+                if !ok { continue; }
             }
             let is_ver = if it.k == "s" {
                 tv_dubs.get(&it.id).is_some_and(|d| d.0 == "yes")
@@ -1546,7 +1555,7 @@ pub async fn dub_worker(app: &Arc<App>) {
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
-    if changed { app.memo.remove_prefix("anime"); }
+    if changed { app.memo.expire_prefix("anime"); }
 }
 
 #[cfg(test)]

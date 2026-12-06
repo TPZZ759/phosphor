@@ -18,7 +18,7 @@ type XinfoInflight = tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCel
 const XINFO_MAX_ENTRIES: usize = 3000;
 const XINFO_EVICT_TARGET: usize = 2400;
 
-fn prune_xinfo(map: &mut HashMap<String, (i64, Arc<Value>)>, cap: usize, target: usize) {
+pub fn prune_xinfo(map: &mut HashMap<String, (i64, Arc<Value>)>, cap: usize, target: usize) {
     if map.len() <= cap {
         return;
     }
@@ -94,7 +94,11 @@ impl App {
     pub fn meta_get(&self, mt: &str, id: &str) -> Option<Meta> { self.meta.read().unwrap().get(&format!("{mt}:{id}")).cloned() }
     pub fn meta_of(&self, it: &Item) -> Option<Meta> { it.tmdb.as_ref().and_then(|t| self.meta_get(if it.k == "s" { "tv" } else { "movie" }, t)).filter(|m| !m.missing) }
     pub fn save_meta_blocking(&self) {
-        let body = { serde_json::to_vec(&*self.meta.read().unwrap()).unwrap() };
+        let snap: HashMap<String, Meta> = {
+            let guard = self.meta.read().unwrap();
+            guard.clone()
+        };
+        let body = serde_json::to_vec(&snap).unwrap();
         let f = self.data.join("meta.json");
         if let Err(e) = crate::store::atomic_write(&f, &body) {
             eprintln!("[meta] failed to save {}: {e}", f.display());
@@ -127,11 +131,28 @@ impl App {
         }
         c
     }
-    /// Card enriched from the local metadata index (zero network calls).
-    pub fn card_meta(&self, it: &Item) -> Value {
-        let m = self.meta_of(it);
-        let tm = m.as_ref().map(|m| json!({ "backdrop_path": m.bd, "poster_path": m.pp, "overview": m.ov, "vote_average": m.va, "release_date": m.d }));
-        let mut c = self.card(it, tm.as_ref());
+    /// Card enriched from a pre-acquired catalog & local metadata reference (zero Meta clone).
+    pub fn card_meta_with(&self, cat: &Catalog, m: Option<&Meta>, it: &Item) -> Value {
+        let cam_only = it.cam && it.variants.iter().all(|v| v.cam);
+        let has_uhd = (!it.cam && it.uhd) || it.variants.iter().any(|v| !v.cam && v.uhd);
+        let has_dv = (!it.cam && it.dv) || it.variants.iter().any(|v| !v.cam && v.dv);
+        let has_bluray = (!it.cam && it.bluray) || it.variants.iter().any(|v| !v.cam && v.bluray);
+        let poster_fast = it.poster.replace("/t/p/w600_and_h900_bestv2/", "/t/p/w342/");
+        let mut c = json!({
+            "k": it.k,
+            "id": it.id,
+            "tmdb": it.tmdb,
+            "title": it.title,
+            "year": it.year,
+            "poster": poster_fast,
+            "backdrop": it.backdrop,
+            "rating": it.rating,
+            "uhd": has_uhd,
+        });
+        if has_dv { c["dv"] = json!(true); }
+        if has_bluray { c["bluray"] = json!(true); }
+        if cam_only { c["cam"] = json!(true); }
+        let mut has_ov = false;
         let fallback_genres = || -> Vec<String> {
             it.genre.split([',', '/', '|'])
                 .map(|x| x.trim().to_string())
@@ -140,6 +161,16 @@ impl App {
                 .collect()
         };
         if let Some(m) = m {
+            if !m.bd.is_empty() { c["backdrop"] = json!(tmdb_img(&m.bd, "w1280")); }
+            if !m.pp.is_empty() { c["poster"] = json!(tmdb_img(&m.pp, "w342")); }
+            if !m.ov.is_empty() {
+                c["overview"] = json!(m.ov);
+                has_ov = true;
+            } else {
+                c["overview"] = json!("");
+            }
+            if m.va > 0.0 { c["rating"] = json!((m.va * 10.0).round() / 10.0); }
+            if let Some(y) = m.d.get(0..4).and_then(|y| y.parse::<i32>().ok()) { c["year"] = json!(y); }
             let g: Vec<&str> = m.g.iter().filter_map(|g| crate::meta::genre_name(it.k == "s", *g)).take(6).collect();
             if !g.is_empty() {
                 c["genres"] = json!(g);
@@ -164,14 +195,24 @@ impl App {
         } else if !it.genre.is_empty() {
             c["genres"] = json!(fallback_genres());
         }
-        if c["overview"].as_str().unwrap_or("").is_empty() && !it.plot.is_empty() {
+        if !has_ov && !it.plot.is_empty() {
             c["overview"] = json!(it.plot);
         }
-        let plats = self.catalog().item_platforms(it);
+        let plats = cat.item_platforms(it);
         if !plats.is_empty() { c["platforms"] = json!(plats); }
         let versions = 1 + it.variants.len();
         if versions > 1 { c["versions"] = json!(versions); }
         c
+    }
+    /// Card enriched from the local metadata index (zero network calls).
+    pub fn card_meta(&self, it: &Item) -> Value {
+        let cat = self.catalog();
+        let meta_guard = self.meta.read().unwrap();
+        let m = it.tmdb.as_ref().and_then(|t| {
+            let mt = if it.k == "s" { "tv" } else { "movie" };
+            meta_guard.get(&format!("{mt}:{t}")).filter(|m| !m.missing)
+        });
+        self.card_meta_with(&cat, m, it)
     }
 
     /// Provider title info (get_vod_info / get_series_info), cached with single-flight in-flight
@@ -230,9 +271,25 @@ impl App {
     }
 }
 
+#[derive(Clone)]
+pub struct MemoEntry {
+    pub val: Arc<Value>,
+    pub bytes: bytes::Bytes,
+}
+
+impl MemoEntry {
+    pub fn new(v: Value) -> Arc<Self> {
+        let bytes: bytes::Bytes = serde_json::to_vec(&v).unwrap_or_default().into();
+        Arc::new(Self {
+            val: Arc::new(v),
+            bytes,
+        })
+    }
+}
+
 #[derive(Default)]
 struct MemoState {
-    map: HashMap<String, (i64, Arc<Value>)>,
+    map: HashMap<String, (i64, Arc<MemoEntry>)>,
     refreshing: HashSet<String>,
     gen: u64,
     prefix_gens: HashMap<String, u64>,
@@ -269,6 +326,18 @@ impl Memo {
             v.0 = 0;
         }
     }
+    /// Marks all entries matching prefix `p` as stale without deleting them,
+    /// so the next request serves cached data immediately while revalidating in background.
+    pub fn expire_prefix(&self, p: &str) {
+        let mut st = self.state.lock().unwrap();
+        for (k, v) in st.map.iter_mut() {
+            if k.starts_with(p) {
+                v.0 = 0;
+            }
+        }
+        let entry = st.prefix_gens.entry(p.to_string()).or_default();
+        *entry = entry.wrapping_add(1);
+    }
     pub fn remove_prefix(&self, p: &str) {
         let mut st = self.state.lock().unwrap();
         st.map.retain(|k, _| !k.starts_with(p));
@@ -277,13 +346,14 @@ impl Memo {
     }
     pub fn get_fresh(&self, key: &str, ttl_ms: i64) -> Option<Arc<Value>> {
         let st = self.state.lock().unwrap();
-        st.map.get(key).and_then(|(t, v)| (now_ms() - t < ttl_ms).then(|| v.clone()))
+        st.map.get(key).and_then(|(t, e)| (now_ms() - t < ttl_ms).then(|| e.val.clone()))
     }
     #[cfg(test)]
     fn insert_if_version(&self, key: &str, ver0: u64, v: Arc<Value>) -> bool {
         let mut st = self.state.lock().unwrap();
         if st.version(key) == ver0 {
-            st.map.insert(key.to_string(), (now_ms(), v));
+            let bytes: bytes::Bytes = serde_json::to_vec(&*v).unwrap_or_default().into();
+            st.map.insert(key.to_string(), (now_ms(), Arc::new(MemoEntry { val: v, bytes })));
             true
         } else {
             false
@@ -296,55 +366,64 @@ impl Memo {
 }
 
 impl App {
-    pub async fn memo<F, Fut>(self: &Arc<Self>, key: &str, ttl_ms: i64, f: F) -> Arc<Value>
+    pub async fn memo_entry<F, Fut>(self: &Arc<Self>, key: &str, ttl_ms: i64, f: F) -> Arc<MemoEntry>
     where F: Fn(Arc<App>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Value> + Send + 'static {
         let (hit, start_bg, ver0) = {
             let mut st = self.memo.state.lock().unwrap();
             let hit = st.map.get(key).cloned();
-            if let Some((t, v)) = hit {
+            if let Some((t, entry)) = hit {
                 if now_ms() - t < ttl_ms {
-                    return v;
+                    return entry;
                 }
                 let ver = st.version(key);
                 let bg = st.refreshing.insert(key.to_string());
-                (Some(v), bg, ver)
+                (Some(entry), bg, ver)
             } else {
                 (None, false, 0)
             }
         };
-        if let Some(v) = hit {
+        if let Some(entry) = hit {
             // stale: serve now, refresh once in the background (guarded by generation counter)
             if start_bg {
                 let (app, key) = (self.clone(), key.to_string());
                 tokio::spawn(async move {
                     let fresh = f(app.clone()).await;
+                    let built = MemoEntry::new(fresh);
                     let mut st = app.memo.state.lock().unwrap();
                     if st.version(&key) == ver0 {
-                        st.map.insert(key.clone(), (now_ms(), Arc::new(fresh)));
+                        st.map.insert(key.clone(), (now_ms(), built));
                     }
                     st.refreshing.remove(&key);
                 });
             }
-            return v;
+            return entry;
         }
         // missing: compute (one at a time per key)
         let l = { let mut m = self.memo.lock.lock().await; m.entry(key.to_string()).or_default().clone() };
         let _g = l.lock().await;
         let ver0 = {
             let st = self.memo.state.lock().unwrap();
-            if let Some((_, v)) = st.map.get(key) {
-                return v.clone();
+            if let Some((_, entry)) = st.map.get(key) {
+                return entry.clone();
             }
             st.version(key)
         };
-        let v = Arc::new(f(self.clone()).await);
+        let built = MemoEntry::new(f(self.clone()).await);
         {
             let mut st = self.memo.state.lock().unwrap();
             if st.version(key) == ver0 {
-                st.map.insert(key.to_string(), (now_ms(), v.clone()));
+                st.map.insert(key.to_string(), (now_ms(), built.clone()));
             }
         }
-        v
+        built
+    }
+    pub async fn memo<F, Fut>(self: &Arc<Self>, key: &str, ttl_ms: i64, f: F) -> Arc<Value>
+    where F: Fn(Arc<App>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Value> + Send + 'static {
+        self.memo_entry(key, ttl_ms, f).await.val.clone()
+    }
+    pub async fn memo_bytes<F, Fut>(self: &Arc<Self>, key: &str, ttl_ms: i64, f: F) -> bytes::Bytes
+    where F: Fn(Arc<App>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Value> + Send + 'static {
+        self.memo_entry(key, ttl_ms, f).await.bytes.clone()
     }
 }
 
@@ -391,5 +470,25 @@ mod tests {
         for recent in 5..=10 {
             assert!(map.contains_key(&format!("k:{recent}")), "recent k:{recent} should stay");
         }
+    }
+
+    #[test]
+    fn memo_expire_prefix_keeps_stale_entry_and_marks_expired() {
+        let memo = Memo::default();
+        let ver_home = memo.version_of("home-shared");
+        let ver_movies = memo.version_of("movies");
+        assert!(memo.insert_if_version("home-shared", ver_home, Arc::new(json!({ "ok": true }))));
+        assert!(memo.insert_if_version("movies", ver_movies, Arc::new(json!({ "ok": 2 }))));
+
+        memo.expire_prefix("home");
+        assert!(memo.get_fresh("home-shared", 60_000).is_none());
+        assert_eq!(memo.get_fresh("movies", 60_000).as_deref(), Some(&json!({ "ok": 2 })));
+        {
+            let st = memo.state.lock().unwrap();
+            let stale_home = st.map.get("home-shared").expect("stale entry retained for SWR");
+            assert_eq!(stale_home.0, 0);
+            assert!(!stale_home.1.bytes.is_empty());
+        }
+        assert!(!memo.insert_if_version("home-shared", ver_home, Arc::new(json!("stale-write"))));
     }
 }

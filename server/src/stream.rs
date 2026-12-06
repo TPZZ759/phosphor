@@ -161,6 +161,42 @@ impl ProbeStore {
         }
         None
     }
+
+    fn kind_rank(kind: u8) -> u8 {
+        match kind {
+            KIND_MOVIE => 0,
+            KIND_SERIES => 1,
+            KIND_LIVE => 2,
+            _ => 3,
+        }
+    }
+
+    fn snapshot_kind<T, F: Fn(&Value) -> Option<T>>(&self, kind: &str, f: F) -> HashMap<i64, T> {
+        let nk = norm_kind_code(kind);
+        let mut out = HashMap::new();
+        for (&(k_kind, id), key) in &self.by_id {
+            if k_kind == nk {
+                if let Some(res) = self.by_key.get(key).and_then(&f) {
+                    out.insert(id, res);
+                }
+            }
+        }
+        out
+    }
+
+    fn snapshot_any<T, F: Fn(&Value) -> Option<T>>(&self, f: F) -> HashMap<i64, T> {
+        let mut best: HashMap<i64, (u8, T)> = HashMap::with_capacity(self.by_id.len());
+        for (&(kind, id), key) in &self.by_id {
+            let rank = Self::kind_rank(kind);
+            if best.get(&id).map_or(false, |&(r, _)| r <= rank) {
+                continue;
+            }
+            if let Some(res) = self.by_key.get(key).and_then(&f) {
+                best.insert(id, (rank, res));
+            }
+        }
+        best.into_iter().map(|(id, (_, v))| (id, v)).collect()
+    }
 }
 
 pub struct Streamer {
@@ -469,13 +505,17 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
             a.push(x.into());
         }
     } else {
-        // VOD (both local RAM spool & direct): full 3 MB / 3 s analysis ensures 4K HEVC + 5.1 + multi-sub MKVs
-        // open reliably on deep seeks without +fastseek cluster stalls.
+        // Pre-probed VOD uses fast 500k/1M header scan; unprobed VOD keeps full 3M/3s analysis.
+        let (analyze, probe_sz) = if cfg.info.is_some() {
+            ("500000", "1000000")
+        } else {
+            ("3000000", "3000000")
+        };
         for x in [
             "-analyzeduration",
-            "3000000",
+            analyze,
             "-probesize",
-            "3000000",
+            probe_sz,
             "-rw_timeout",
             "15000000",
             "-reconnect",
@@ -695,7 +735,9 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
             "-movflags",
             "frag_keyframe+empty_moov+default_base_moof",
             "-frag_duration",
-            "500000",
+            "200000",
+            "-flush_packets",
+            "1",
             "-f",
             "mp4",
             "pipe:1",
@@ -997,27 +1039,41 @@ impl Streamer {
         crate::slot::mark_released();
     }
 
-    pub async fn probe(&self, url: &str, ua: &str) -> Option<Value> {
+    /// Pre-warm cached NVENC availability checks (`h264_nvenc` / `hevc_nvenc`) at startup.
+    #[allow(dead_code)]
+    pub fn prewarm_nvenc() {
+        let _ = nvenc_available("h264_nvenc");
+        let _ = nvenc_available("hevc_nvenc");
+    }
+
+    /// Return a cached v2 probe entry without stopping playback or spawning `ffprobe`.
+    pub fn probe_cached(&self, url: &str) -> Option<Value> {
         let k = pkey(url);
         // v2 entries carry picture details (resolution, HDR, frame rate); older ones are re-probed
-        {
-            let mut p = self.probes.lock().unwrap();
-            if let Some(mut v) = p.by_key.get(&k).cloned() {
-                if v["v"].as_i64() == Some(2) {
-                    p.touch(&k);
-                    fix_fps(&mut v["pic"]);
-                    return Some(v);
-                }
+        let mut p = self.probes.lock().unwrap();
+        if let Some(mut v) = p.by_key.get(&k).cloned() {
+            if v["v"].as_i64() == Some(2) {
+                p.touch(&k);
+                fix_fps(&mut v["pic"]);
+                return Some(v);
             }
         }
-        self.stop("probe");
-        // Through the read-ahead cache when this title is spooled (no new provider connection);
-        // otherwise coordinate via SlotArbiter for exact single cooldown.
+        None
+    }
+
+    pub async fn probe(&self, url: &str, ua: &str) -> Option<Value> {
+        if let Some(v) = self.probe_cached(url) {
+            return Some(v);
+        }
+        let k = pkey(url);
+        // Check local spool BEFORE stopping active playback so pre-spooled next-episode probes
+        // never kill the currently playing episode's ffmpeg session.
         let local = crate::spool::local_for(url);
         let via_spool = local.is_some();
         let lease = if via_spool {
             None
         } else {
+            self.stop("probe");
             let l = crate::slot::acquire(Owner::Probe, url);
             if !l.wait_cooldown().await {
                 l.release();
@@ -1026,46 +1082,21 @@ impl Streamer {
             Some(l)
         };
         let src = local.unwrap_or_else(|| url.to_string());
-        let out = tokio::select! {
-            r = tokio::time::timeout(std::time::Duration::from_secs(25), {
-                let mut c = Command::new("ffprobe");
-                c.args([
-                    "-v",
-                    "error",
-                    "-user_agent",
-                    ua,
-                    "-rw_timeout",
-                    "15000000",
-                    "-probesize",
-                    "2000000",
-                    "-analyzeduration",
-                    "1500000",
-                    "-show_entries",
-                    "format=duration,bit_rate:stream=index,codec_type,codec_name,codec_tag_string,profile,channels,width,height,pix_fmt,color_transfer,color_primaries,avg_frame_rate,r_frame_rate,field_order,bit_rate:stream_side_data=side_data_type,dv_profile:stream_tags=language,title:stream_disposition=forced,default",
-                    "-show_chapters",
-                    "-of",
-                    "json",
-                    &src,
-                ]);
-                #[cfg(windows)]
-                c.creation_flags(0x08000000);
-                c.kill_on_drop(true).output()
-            }) => r.ok().and_then(|x| x.ok()),
-            _ = async {
-                if let Some(ref l) = lease { l.cancelled().await; }
-                else { std::future::pending::<()>().await; }
-            } => None,
-        };
+        let mut parsed = run_ffprobe_json(&src, ua, "1000000", "750000", lease.as_ref()).await;
+        if let Some(ref j) = parsed {
+            let has_video = j["streams"]
+                .as_array()
+                .map_or(false, |s| s.iter().any(|x| x["codec_type"] == "video"));
+            if !has_video {
+                parsed = run_ffprobe_json(&src, ua, "2000000", "1500000", lease.as_ref()).await;
+            }
+        }
         // Only update upstream release timestamps when we actually touched the provider (not local spool!)
         if let Some(l) = lease {
             l.release();
             self.last_stop.store(now_ms(), Ordering::SeqCst);
         }
-        let out = out?;
-        if !out.status.success() {
-            return None;
-        }
-        let j: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let j = parsed?;
         let streams = j["streams"].as_array().cloned().unwrap_or_default();
         let video = streams
             .iter()
@@ -1214,6 +1245,42 @@ impl Streamer {
         p.find_by_id_any(id, |v| v["audio"].as_array().cloned())
     }
 
+    /// Snapshot all probed `"movie"` picture quality entries in a single lock acquisition.
+    #[allow(dead_code)]
+    pub fn movie_quality_snapshot(&self) -> HashMap<i64, Value> {
+        let p = self.probes.lock().unwrap();
+        p.snapshot_kind("movie", quality_json_from_probe)
+    }
+
+    /// Snapshot all probed `"series"` `(quality, audio)` pairs in a single lock acquisition.
+    #[allow(dead_code)]
+    pub fn series_meta_snapshot(&self) -> HashMap<i64, (Option<Value>, Option<Vec<Value>>)> {
+        let p = self.probes.lock().unwrap();
+        p.snapshot_kind("series", |v| {
+            let q = quality_json_from_probe(v);
+            let a = v["audio"].as_array().cloned();
+            if q.is_some() || a.is_some() {
+                Some((q, a))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Snapshot all probed quality entries matching `quality_of(id)` semantics in a single lock.
+    #[allow(dead_code)]
+    pub fn quality_snapshot(&self) -> HashMap<i64, Value> {
+        let p = self.probes.lock().unwrap();
+        p.snapshot_any(quality_json_from_probe)
+    }
+
+    /// Snapshot all probed audio track lists matching `audio_of(id)` semantics in a single lock.
+    #[allow(dead_code)]
+    pub fn audio_snapshot(&self) -> HashMap<i64, Vec<Value>> {
+        let p = self.probes.lock().unwrap();
+        p.snapshot_any(|v| v["audio"].as_array().cloned())
+    }
+
     fn sub_path_in(&self, dir: &Path, i: i64) -> PathBuf {
         dir.join(format!("sub_{i}.vtt"))
     }
@@ -1335,23 +1402,25 @@ impl Streamer {
         self.cur_seq.store(seq, Ordering::SeqCst);
 
         // Background sweep of stale old `s_*` dirs (leave seq and seq-1 alone for ended() callback)
-        let sweep_root = self.sub_dir.clone();
-        std::thread::spawn(move || {
-            if let Ok(rd) = std::fs::read_dir(&sweep_root) {
-                for entry in rd.flatten() {
-                    let name = entry.file_name();
-                    let name_s = name.to_string_lossy();
-                    if let Some(old_seq) = name_s
-                        .strip_prefix("s_")
-                        .and_then(|n| n.parse::<u64>().ok())
-                    {
-                        if old_seq + 1 < seq {
-                            let _ = std::fs::remove_dir_all(entry.path());
+        if seq % 8 == 1 {
+            let sweep_root = self.sub_dir.clone();
+            std::thread::spawn(move || {
+                if let Ok(rd) = std::fs::read_dir(&sweep_root) {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name();
+                        let name_s = name.to_string_lossy();
+                        if let Some(old_seq) = name_s
+                            .strip_prefix("s_")
+                            .and_then(|n| n.parse::<u64>().ok())
+                        {
+                            if old_seq + 1 < seq {
+                                let _ = std::fs::remove_dir_all(entry.path());
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
 
         let local_src = local_override
             .map(String::from)
@@ -1601,6 +1670,49 @@ impl Streamer {
     pub fn finished(&self, seq: u64) {
         self.stop_if(seq, "client closed");
     }
+}
+
+async fn run_ffprobe_json(
+    src: &str,
+    ua: &str,
+    probesize: &str,
+    analyzeduration: &str,
+    lease: Option<&SlotLease>,
+) -> Option<Value> {
+    let out = tokio::select! {
+        r = tokio::time::timeout(std::time::Duration::from_secs(25), {
+            let mut c = Command::new("ffprobe");
+            c.args([
+                "-v",
+                "error",
+                "-user_agent",
+                ua,
+                "-rw_timeout",
+                "15000000",
+                "-probesize",
+                probesize,
+                "-analyzeduration",
+                analyzeduration,
+                "-show_entries",
+                "format=duration,bit_rate:stream=index,codec_type,codec_name,codec_tag_string,profile,channels,width,height,pix_fmt,color_transfer,color_primaries,avg_frame_rate,r_frame_rate,field_order,bit_rate:stream_side_data=side_data_type,dv_profile:stream_tags=language,title:stream_disposition=forced,default",
+                "-show_chapters",
+                "-of",
+                "json",
+                src,
+            ]);
+            #[cfg(windows)]
+            c.creation_flags(0x08000000);
+            c.kill_on_drop(true).output()
+        }) => r.ok().and_then(|x| x.ok()),
+        _ = async {
+            if let Some(l) = lease { l.cancelled().await; }
+            else { std::future::pending::<()>().await; }
+        } => None,
+    }?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
 }
 
 fn parse_framecrc_marker(t: &str) -> Option<(f64, f64, f64)> {
@@ -2318,5 +2430,110 @@ mod tests {
         assert_eq!(store.by_key.len(), MAX_PROBE_ENTRIES);
         assert!(store.get_by_kind_id("movie", 0).is_none());
         assert!(store.get_by_kind_id("movie", (MAX_PROBE_ENTRIES + 4) as i64).is_some());
+    }
+
+    #[test]
+    fn probe_cached_and_batch_snapshots_match_lookup_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_stream_snap_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let st = Streamer::new(&dir);
+        {
+            let mut p = st.probes.lock().unwrap();
+            p.insert(
+                "movie:10".into(),
+                json!({
+                    "v": 2,
+                    "pic": { "w": 3840, "h": 2160, "fps": 24.417 },
+                    "audio": [{ "i": 0, "ch": 6, "lang": "eng" }]
+                }),
+            );
+            p.insert(
+                "series:10".into(),
+                json!({
+                    "v": 2,
+                    "pic": { "w": 1920, "h": 1080, "fps": 23.976 },
+                    "audio": [{ "i": 0, "ch": 2, "lang": "jpn" }]
+                }),
+            );
+            p.insert(
+                "series:20".into(),
+                json!({
+                    "v": 1,
+                    "pic": { "w": 1280, "h": 720 },
+                    "audio": [{ "i": 0, "ch": 2, "lang": "eng" }]
+                }),
+            );
+        }
+
+        // probe_cached returns v2 entries with snapped fps and skips v1 entries
+        let cached = st.probe_cached("http://example.invalid/movie/u/p/10.mkv").unwrap();
+        assert_eq!(cached["pic"]["fps"], 23.976);
+        assert!(st.probe_cached("http://example.invalid/series/u/p/20.mkv").is_none());
+
+        // movie_quality_snapshot & series_meta_snapshot & quality/audio snapshots match O(1) lookups
+        let mq = st.movie_quality_snapshot();
+        assert_eq!(mq.get(&10), st.quality_of_kind("movie", 10).as_ref());
+        assert!(!mq.contains_key(&20));
+
+        let sm = st.series_meta_snapshot();
+        assert_eq!(sm.get(&10).unwrap().0, st.quality_of_kind("series", 10));
+        assert_eq!(sm.get(&10).unwrap().1, st.audio_of_kind("series", 10));
+        assert_eq!(sm.get(&20).unwrap().0, None);
+        assert_eq!(sm.get(&20).unwrap().1, st.audio_of_kind("series", 20));
+
+        let q_any = st.quality_snapshot();
+        assert_eq!(q_any.get(&10), st.quality_of(10).as_ref());
+        let a_any = st.audio_snapshot();
+        assert_eq!(a_any.get(&10), st.audio_of(10).as_ref());
+        assert_eq!(a_any.get(&20), st.audio_of(20).as_ref());
+
+        // Startup & fMP4 flag tuning
+        let sdir = Path::new("s_flag_check");
+        let probed_info = json!({ "video": "h264", "pic": { "bits": 8 }, "audio": [{ "i": 0, "ch": 2 }], "subs": [] });
+        let fast_vod = build_ffmpeg_args(&FfmpegBuildCfg {
+            src: "http://127.0.0.1:7878/spool/9",
+            ua: "TestUA",
+            live: false,
+            start: 0.0,
+            audio: 0,
+            transcode: false,
+            use_sw: false,
+            info: Some(&probed_info),
+            audio_delay_ms: 0,
+            ts: false,
+            surround_out: false,
+            night: false,
+            deint: false,
+            sdir,
+        });
+        assert!(fast_vod.args.windows(2).any(|w| w == ["-analyzeduration", "500000"]));
+        assert!(fast_vod.args.windows(2).any(|w| w == ["-probesize", "1000000"]));
+        assert!(fast_vod.args.windows(2).any(|w| w == ["-frag_duration", "200000"]));
+        assert!(fast_vod.args.windows(2).any(|w| w == ["-flush_packets", "1"]));
+
+        let unprobed_vod = build_ffmpeg_args(&FfmpegBuildCfg {
+            src: "http://127.0.0.1:7878/spool/10",
+            ua: "TestUA",
+            live: false,
+            start: 0.0,
+            audio: 0,
+            transcode: false,
+            use_sw: false,
+            info: None,
+            audio_delay_ms: 0,
+            ts: false,
+            surround_out: false,
+            night: false,
+            deint: false,
+            sdir,
+        });
+        assert!(unprobed_vod.args.windows(2).any(|w| w == ["-analyzeduration", "3000000"]));
+        assert!(unprobed_vod.args.windows(2).any(|w| w == ["-probesize", "3000000"]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

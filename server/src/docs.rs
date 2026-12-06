@@ -375,12 +375,20 @@ fn doc_pool(app: &App) -> Vec<DocEntry> {
 
 /// Enriched documentary card JSON (adds `isDoc`, `docTopics`, `docTopicSlugs`).
 pub fn doc_card(app: &App, it: &Item, tm: Option<&Value>) -> Value {
-    let slugs = doc_topics(app, it);
-    doc_card_with(app, it, tm, &slugs)
+    let cat = app.catalog();
+    let db = app.meta.read().unwrap();
+    let mt = if it.k == "s" { "tv" } else { "movie" };
+    let m = it
+        .tmdb
+        .as_deref()
+        .and_then(|t| db.get(&format!("{mt}:{t}")))
+        .filter(|m| !m.missing);
+    let slugs = doc_topics_with(&cat, it, m);
+    doc_card_with(app, &cat, m, it, tm, &slugs)
 }
 
-fn doc_card_with(app: &App, it: &Item, tm: Option<&Value>, slugs: &[&'static str]) -> Value {
-    let mut c = app.card_meta(it);
+pub(crate) fn doc_card_with(app: &App, cat: &crate::catalog::Catalog, m: Option<&Meta>, it: &Item, tm: Option<&Value>, slugs: &[&'static str]) -> Value {
+    let mut c = app.card_meta_with(cat, m, it);
     if let Some(t) = tm {
         if s(&c["backdrop"]).is_empty() {
             if let Some(b) = t["backdrop_path"].as_str().filter(|x| !x.is_empty()) {
@@ -630,9 +638,10 @@ fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, V
             hero_picks.push((idx, None));
         }
     }
+    let cat = app.catalog();
     let hero: Vec<Value> = hero_picks
         .into_iter()
-        .map(|(idx, tm)| doc_card_with(app, &pool[idx].item, tm.as_ref(), &pool[idx].topics))
+        .map(|(idx, tm)| doc_card_with(app, &cat, pool[idx].meta.as_ref(), &pool[idx].item, tm.as_ref(), &pool[idx].topics))
         .collect();
 
     // Curated rows (each emitted only if >= 3 items).
@@ -643,7 +652,7 @@ fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, V
     let mut trend_seen: HashSet<usize> = HashSet::new();
     for (idx, r) in tmdb_interleaved.iter().take(40) {
         if trend_seen.insert(*idx) {
-            trend_items.push(doc_card_with(app, &pool[*idx].item, Some(r), &pool[*idx].topics));
+            trend_items.push(doc_card_with(app, &cat, pool[*idx].meta.as_ref(), &pool[*idx].item, Some(r), &pool[*idx].topics));
         }
     }
     if trend_items.len() < 40 {
@@ -658,7 +667,7 @@ fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, V
             sb.total_cmp(&sa)
         });
         for idx in local_top.into_iter().take(40 - trend_items.len()) {
-            trend_items.push(doc_card_with(app, &pool[idx].item, None, &pool[idx].topics));
+            trend_items.push(doc_card_with(app, &cat, pool[idx].meta.as_ref(), &pool[idx].item, None, &pool[idx].topics));
         }
     }
     push_row(&mut rows, "doc-trend", "Trending & Acclaimed Documentaries", Some("Popular & critically acclaimed"), trend_items);
@@ -673,7 +682,7 @@ fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, V
     let uhd_items: Vec<Value> = uhd_ids
         .into_iter()
         .take(40)
-        .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
+        .map(|i| doc_card_with(app, &cat, pool[i].meta.as_ref(), &pool[i].item, None, &pool[i].topics))
         .collect();
     push_row(&mut rows, "doc-4k", "4K & Dolby Vision Documentaries", Some("Ultra HD showcase"), uhd_items);
 
@@ -697,7 +706,7 @@ fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, V
         });
         ids.into_iter()
             .take(40)
-            .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
+            .map(|i| doc_card_with(app, &cat, pool[i].meta.as_ref(), &pool[i].item, None, &pool[i].topics))
             .collect()
     };
 
@@ -726,7 +735,7 @@ fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, V
     let lim_items: Vec<Value> = lim_ids
         .into_iter()
         .take(40)
-        .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
+        .map(|i| doc_card_with(app, &cat, pool[i].meta.as_ref(), &pool[i].item, None, &pool[i].topics))
         .collect();
     push_row(&mut rows, "doc-limited", "Limited Docuseries (1 Season)", Some("Complete in one season"), lim_items);
 
@@ -744,7 +753,7 @@ fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, V
     let short_items: Vec<Value> = short_ids
         .into_iter()
         .take(40)
-        .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
+        .map(|i| doc_card_with(app, &cat, pool[i].meta.as_ref(), &pool[i].item, None, &pool[i].topics))
         .collect();
     push_row(&mut rows, "doc-short", "Short Documentaries (Under 90 min)", None, short_items);
 
@@ -757,7 +766,7 @@ fn page_assemble(app: &App, pool: Vec<DocEntry>, tmdb_res: Option<(Vec<Value>, V
     let added_items: Vec<Value> = added_ids
         .into_iter()
         .take(40)
-        .map(|i| doc_card_with(app, &pool[i].item, None, &pool[i].topics))
+        .map(|i| doc_card_with(app, &cat, pool[i].meta.as_ref(), &pool[i].item, None, &pool[i].topics))
         .collect();
     push_row(&mut rows, "doc-added", "Recently Added Documentaries", None, added_items);
 
@@ -917,50 +926,29 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
             }
             // multi-term search across title, overview/plot, genre, platforms, topic labels, country
             if !terms.is_empty() {
-                let mut hay = String::with_capacity(256);
-                hay.push_str(&e.item.title);
-                hay.push(' ');
-                if let Some(m) = &e.meta {
-                    hay.push_str(&m.ov);
-                    hay.push(' ');
-                    for g in &m.g {
-                        if let Some(gn) = crate::meta::genre_name(e.item.k == "s", *g) {
-                            hay.push_str(gn);
-                            hay.push(' ');
-                        }
-                    }
-                }
-                if !e.item.plot.is_empty() {
-                    hay.push_str(&e.item.plot);
-                    hay.push(' ');
-                }
-                if !e.item.genre.is_empty() {
-                    hay.push_str(&e.item.genre);
-                    hay.push(' ');
-                }
-                for p in &e.platforms {
-                    hay.push_str(p);
-                    hay.push(' ');
-                }
-                for t in &e.topics {
-                    hay.push_str(t);
-                    hay.push(' ');
-                    if let Some(lbl) = topic_label(t) {
-                        hay.push_str(lbl);
-                        hay.push(' ');
-                    }
-                }
-                for c in &e.countries {
-                    hay.push_str(c);
-                    hay.push(' ');
-                    let al = country_aliases(c);
-                    if !al.is_empty() {
-                        hay.push_str(al);
-                        hay.push(' ');
-                    }
-                }
-                let hay_lo = hay.to_lowercase();
-                if !terms.iter().all(|w| hay_lo.contains(w.as_str())) {
+                let is_tv = e.item.k == "s";
+                let ok = terms.iter().all(|w| {
+                    let w = w.as_str();
+                    crate::discover::contains_ci(&e.item.title, w, false)
+                        || e.meta.as_ref().is_some_and(|m| {
+                            crate::discover::contains_ci(&m.ov, w, false)
+                                || m.g.iter().filter_map(|&g| crate::meta::genre_name(is_tv, g)).any(|gn| crate::discover::contains_ci(gn, w, false))
+                        })
+                        || (!e.item.plot.is_empty() && crate::discover::contains_ci(&e.item.plot, w, false))
+                        || (!e.item.genre.is_empty() && crate::discover::contains_ci(&e.item.genre, w, false))
+                        || e.platforms.iter().any(|p| crate::discover::contains_ci(p, w, false))
+                        || e.topics.iter().any(|t| {
+                            crate::discover::contains_ci(t, w, false)
+                                || topic_label(t).is_some_and(|lbl| crate::discover::contains_ci(lbl, w, false))
+                        })
+                        || e.countries.iter().any(|c| {
+                            crate::discover::contains_ci(c, w, false) || {
+                                let al = country_aliases(c);
+                                !al.is_empty() && crate::discover::contains_ci(al, w, false)
+                            }
+                        })
+                });
+                if !ok {
                     return false;
                 }
             }
@@ -995,7 +983,7 @@ pub fn browse(app: &App, q: &HashMap<String, String>) -> Value {
         .into_iter()
         .skip(page * per)
         .take(per)
-        .map(|e| doc_card_with(app, &e.item, None, &e.topics))
+        .map(|e| doc_card_with(app, &cat, e.meta.as_ref(), &e.item, None, &e.topics))
         .collect();
 
     json!({
