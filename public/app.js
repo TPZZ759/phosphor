@@ -4182,17 +4182,33 @@ const Player = (() => {
                         }
                       }
                     } catch {}
-                    const reachedExact = exactSeekGoal === null || be >= exactSeekGoal + 0.1 || (performance.now() - exactStartMs > 1200);
+                    const hasBuf = video.buffered.length > 0 && be > bs + 0.05;
+                    const reachedExact = hasBuf && (exactSeekGoal === null || be >= exactSeekGoal + 0.1 || (performance.now() - exactStartMs > 1200));
                     if (reachedExact) {
                       playbackStarted = true;
                       exactSeekGoal = null;
                       try {
-                        video.currentTime = be > bs ? Math.max(bs, Math.min(be - 0.05, seekGoal)) : seekGoal;
+                        video.currentTime = Math.max(bs + 0.01, Math.min(be - 0.05, seekGoal));
                       } catch {}
                       if (!keepPaused) video.play().catch(() => {});
                       else video.pause();
                     }
                   }
+                }
+                // Snap past any leading/inter-track A/V alignment gap (<2s) before playback reaches frame 1
+                if (playbackStarted && !started && video && !video.paused && video.readyState < 3 && video.buffered.length > 0 && fg === fetchGen && o === me) {
+                  try {
+                    const ct0 = video.currentTime || 0;
+                    for (let bi = 0; bi < video.buffered.length; bi++) {
+                      const rs = video.buffered.start(bi);
+                      const re = video.buffered.end(bi);
+                      if (rs > ct0 && rs - ct0 < 2.0 && re > rs + 0.05) {
+                        video.currentTime = rs + 0.01;
+                        video.play().catch(() => {});
+                        break;
+                      }
+                    }
+                  } catch {}
                 }
                 // Evict old behind-buffer early (keep 25s behind) so maximum Chromium quota goes FORWARD!
                 if (sb && !sb.updating && video && video.buffered.length) {
@@ -6875,6 +6891,7 @@ const Player = (() => {
       }).catch(() => {});
     }
     if (typeof pushRemoteState === 'function') pushRemoteState(true);
+    const openLoadGen = loadGen;
     spin(true, 'Loading…');
     if (!o || o !== opts) return;
     if (!o.live && !o.catchup) {
@@ -7041,7 +7058,7 @@ const Player = (() => {
         renderDock();
       }
     }
-    load({ target: offset });
+    if (loadGen === openLoadGen) load({ target: offset });
     if (o.kind === 'series' && !o.live && !o.catchup) scheduleScenePoll(opts);
     saveTimer = setInterval(save, 10000);
     if (!o.live && !o.catchup) {
@@ -7463,6 +7480,21 @@ const Player = (() => {
     video.addEventListener('seeked', () => { if (video.readyState >= 3) spin(false); });
     video.addEventListener('progress', updateBufferedBar);
     video.addEventListener('waiting', () => {
+      // If Chromium stalled sitting inside a tiny leading/internal MSE timestamp gap (<1.5s), snap straight into buffered media
+      if (mseActive && video.buffered.length > 0 && !video.seeking && o) {
+        try {
+          const ctNow = video.currentTime || 0;
+          for (let bi = 0; bi < video.buffered.length; bi++) {
+            const rs = video.buffered.start(bi);
+            const re = video.buffered.end(bi);
+            if (rs > ctNow && rs - ctNow < 1.5 && re > rs + 0.1) {
+              video.currentTime = rs + 0.01;
+              if (!video.paused) video.play().catch(() => {});
+              return;
+            }
+          }
+        } catch {}
+      }
       // Avoid 1-frame spinner flash on 0ms in-buffer MSE seeks or brief GPU keyframe decodes
       if (started && (mseActive || video.seeking)) {
         clearTimeout(spinDelayTimer);
