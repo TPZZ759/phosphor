@@ -6,7 +6,7 @@ const SHELL_ASSETS = [
   '/icon-192.png',
   '/icon-512.png',
   '/app.css?v=49',
-  '/app.js?v=49',
+  '/app.js?v=50',
 ];
 
 self.addEventListener('install', (event) => {

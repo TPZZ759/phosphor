@@ -495,7 +495,10 @@ async fn prewarm_once(app: Arc<App>) {
         }),
         sports_fut,
     );
-    println!("[prewarm] pages ready in {}ms", t0.elapsed().as_millis());
+    let ms = t0.elapsed().as_millis();
+    if ms >= 50 {
+        println!("[prewarm] pages ready in {ms}ms");
+    }
 }
 
 /// Compute every shared page in the background so requests are answered from memory.

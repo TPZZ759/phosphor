@@ -4834,6 +4834,13 @@ const Player = (() => {
           showSlotBusy(e.code);
           return;
         }
+        // If video already buffered through end-of-episode (e.g. trailing MKV frame non-zero exit), finish cleanly without reconnecting
+        const bufEnd = video?.buffered?.length ? video.buffered.end(video.buffered.length - 1) : 0;
+        const realEnd = credits && credits > duration * 0.6 ? credits - 30 : duration - 30;
+        if (duration > 60 && bufEnd >= realEnd && bufEnd > pos() + 5 && ms && ms.readyState === 'open' && fg === fetchGen) {
+          try { await enqueue(async () => { await waitUpdate(sb); try { if (ms?.readyState === 'open') ms.endOfStream(); } catch {} }); } catch {}
+          return;
+        }
         if (e?.fallback || !started) {
           destroy();
           if (e?.fallback) mseFailed = true;

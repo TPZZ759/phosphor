@@ -19,6 +19,14 @@ const KIND_MOVIE: u8 = 1;
 const KIND_SERIES: u8 = 2;
 const KIND_LIVE: u8 = 3;
 
+fn should_evict_probe_on_exit(elapsed_ms: i64, bytes: u64) -> bool {
+    elapsed_ms < 8000 && bytes < 1024 * 1024
+}
+
+fn should_enable_nvenc_fallback(elapsed_ms: i64, used_nvenc: bool, bytes: u64) -> bool {
+    used_nvenc && elapsed_ms < 8000 && bytes == 0
+}
+
 #[derive(Default)]
 struct ProbeStore {
     by_key: HashMap<String, Value>,
@@ -1845,15 +1853,15 @@ impl Streamer {
                 Some(Ok(Some(code))) => {
                     if !code.success() {
                         let (s, k, t, used_nvenc) = self.began.lock().unwrap().clone();
-                        if s == seq && now_ms() - t < 8000 {
-                            if used_nvenc && self.bytes.load(Ordering::Relaxed) == 0 {
-                                println!("[stream] NVENC exited early with 0 bytes — enabling libx264 fallback for 10m");
-                                self.nvenc_fallback_until
-                                    .store(now_ms() + 10 * 60_000, Ordering::Relaxed);
-                            }
-                            if self.probes.lock().unwrap().remove(&k) {
-                                self.schedule_probe_flush();
-                            }
+                        let elapsed = now_ms() - t;
+                        let written = self.bytes.load(Ordering::Relaxed);
+                        if s == seq && should_enable_nvenc_fallback(elapsed, used_nvenc, written) {
+                            println!("[stream] NVENC exited early with 0 bytes — enabling libx264 fallback for 10m");
+                            self.nvenc_fallback_until
+                                .store(now_ms() + 10 * 60_000, Ordering::Relaxed);
+                        }
+                        if s == seq && should_evict_probe_on_exit(elapsed, written) && self.probes.lock().unwrap().remove(&k) {
+                            self.schedule_probe_flush();
                         }
                     }
                     return code.success();
@@ -2931,5 +2939,16 @@ mod tests {
         assert!(st.read_sub_font(".done").is_none());
         assert!(st.read_sub_font("").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_eviction_only_triggers_on_early_low_byte_failures() {
+        assert!(should_evict_probe_on_exit(500, 0));
+        assert!(should_evict_probe_on_exit(4_000, 512 * 1024));
+        assert!(!should_evict_probe_on_exit(500, 2 * 1024 * 1024));
+        assert!(!should_evict_probe_on_exit(9_500, 0));
+        assert!(should_enable_nvenc_fallback(1_200, true, 0));
+        assert!(!should_enable_nvenc_fallback(1_200, true, 4096));
+        assert!(!should_enable_nvenc_fallback(1_200, false, 0));
     }
 }
