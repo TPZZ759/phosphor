@@ -27,12 +27,93 @@ function resetRouteCleanups() {
 }
 const isAbort = (e) => !!(e && (e.name === 'AbortError' || e.aborted));
 
-const SWR = new Map(); // url -> { data, ts, promise }
+const SWR = new Map(); // url -> { data, ts, promise, fromPersist }
 const LOCAL_CACHE = new Map();
+const API_CACHE_NAME = 'phosphor-api-v1';
+const BOOT_LS_PREFIX = 'tv.boot.v1.';
+const PERSIST_API_URLS = new Set([
+  '/api/status', '/api/hero', '/api/home', '/api/movies', '/api/series',
+  '/api/anime', '/api/docs', '/api/showcase', '/api/sports', '/api/live/groups',
+  '/api/genres', '/api/settings',
+]);
+const BOOT_LS_URLS = new Set(['/api/status', '/api/hero', '/api/home']);
+
+function readBootCache(url) {
+  if (!BOOT_LS_URLS.has(url)) return undefined;
+  try {
+    const raw = localStorage.getItem(BOOT_LS_PREFIX + url);
+    if (!raw) return undefined;
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+function writeBootCache(url, data) {
+  if (!BOOT_LS_URLS.has(url)) return;
+  try {
+    const s = JSON.stringify(data);
+    if (s.length < 350000) localStorage.setItem(BOOT_LS_PREFIX + url, s);
+  } catch {}
+}
+function writePersistCache(url, data) {
+  if (!PERSIST_API_URLS.has(url)) return;
+  writeBootCache(url, data);
+  if (typeof caches === 'undefined') return;
+  try {
+    const res = new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } });
+    caches.open(API_CACHE_NAME).then((c) => c.put(url, res)).catch(() => {});
+  } catch {}
+}
+async function readPersistCache(url) {
+  const ls = readBootCache(url);
+  if (ls !== undefined) return ls;
+  if (!PERSIST_API_URLS.has(url) || typeof caches === 'undefined') return undefined;
+  try {
+    const c = await caches.open(API_CACHE_NAME);
+    const m = await c.match(url);
+    if (!m) return undefined;
+    return await m.json();
+  } catch {
+    return undefined;
+  }
+}
+// Synchronous 0ms boot hydration for Home / Hero / Status
+for (const u of BOOT_LS_URLS) {
+  const d = readBootCache(u);
+  if (d !== undefined) SWR.set(u, { data: d, ts: 1, promise: null, fromPersist: true });
+}
+const frontPageFp = (d) => {
+  if (!Array.isArray(d)) return '';
+  return d.slice(0, 6).map((r) => {
+    const first = Array.isArray(r?.items) ? r.items.slice(0, 4).map((x) => x?.id).join(',') : '';
+    return `${r?.id || ''}:${r?.items?.length || 0}:${first}`;
+  }).join('|');
+};
+
 function invalidateCache(...prefixes) {
-  if (!prefixes.length) { SWR.clear(); return; }
+  if (!prefixes.length) {
+    SWR.clear();
+    try { for (const u of BOOT_LS_URLS) localStorage.removeItem(BOOT_LS_PREFIX + u); } catch {}
+    if (typeof caches !== 'undefined') caches.delete(API_CACHE_NAME).catch(() => {});
+    return;
+  }
   for (const k of [...SWR.keys()]) {
     if (prefixes.some((p) => k.startsWith(p))) SWR.delete(k);
+  }
+  try {
+    for (const u of BOOT_LS_URLS) {
+      if (prefixes.some((p) => u.startsWith(p))) localStorage.removeItem(BOOT_LS_PREFIX + u);
+    }
+  } catch {}
+  if (typeof caches !== 'undefined') {
+    caches.open(API_CACHE_NAME).then((c) => c.keys().then((reqs) => Promise.all(
+      reqs.filter((req) => {
+        try {
+          const p = new URL(req.url).pathname;
+          return prefixes.some((pre) => p.startsWith(pre));
+        } catch { return false; }
+      }).map((req) => c.delete(req)),
+    ))).catch(() => {});
   }
 }
 
@@ -47,29 +128,49 @@ async function api(path, opts = {}) {
   if (!res.ok) throw Object.assign(new Error(j.error || `HTTP ${res.status}`), { status: res.status });
   return j;
 }
-function apiCached(url, ttlMs = 60000) {
+function revalidateCached(url, cur, onRefresh) {
+  if (cur.promise) return cur.promise;
+  cur.promise = api(url).then((d) => {
+    const prev = cur.data;
+    SWR.set(url, { data: d, ts: Date.now(), promise: null, fromPersist: false });
+    writePersistCache(url, d);
+    if (typeof onRefresh === 'function') {
+      try { onRefresh(d, prev); } catch {}
+    }
+    return d;
+  }).catch(() => {
+    const e = SWR.get(url); if (e) e.promise = null;
+  });
+  return cur.promise;
+}
+function apiCached(url, ttlMs = 60000, opts = {}) {
   const now = Date.now();
   const cur = SWR.get(url);
   if (cur && cur.data !== undefined) {
     if (now - cur.ts >= ttlMs && !cur.promise) {
-      cur.promise = api(url).then((d) => {
-        SWR.set(url, { data: d, ts: Date.now(), promise: null });
-        return d;
-      }).catch(() => {
-        const e = SWR.get(url); if (e) e.promise = null;
-      });
+      revalidateCached(url, cur, opts.onRefresh);
     }
     return Promise.resolve(cur.data);
   }
   if (cur?.promise) return cur.promise;
-  const p = api(url).then((d) => {
-    SWR.set(url, { data: d, ts: Date.now(), promise: null });
-    return d;
+  const persistHit = PERSIST_API_URLS.has(url) ? readPersistCache(url) : Promise.resolve(undefined);
+  const p = persistHit.then((cached) => {
+    if (cached !== undefined) {
+      const entry = { data: cached, ts: 1, promise: null, fromPersist: true };
+      SWR.set(url, entry);
+      revalidateCached(url, entry, opts.onRefresh);
+      return cached;
+    }
+    return api(url).then((d) => {
+      SWR.set(url, { data: d, ts: Date.now(), promise: null, fromPersist: false });
+      writePersistCache(url, d);
+      return d;
+    });
   }).catch((err) => {
     SWR.delete(url);
     throw err;
   });
-  SWR.set(url, { data: undefined, ts: 0, promise: p });
+  SWR.set(url, { data: undefined, ts: 0, promise: p, fromPersist: false });
   return p;
 }
 const post = (path, body) => api(path, { body });
@@ -644,12 +745,28 @@ function updateRemoteClient(st) {
     REMOTE_CLIENT = st.remoteClient || !!(window.matchMedia?.('(pointer: coarse)')?.matches && window.innerWidth <= 900);
   }
 }
+{
+  const cachedStatus = SWR.get('/api/status')?.data;
+  if (cachedStatus && cachedStatus.ready) {
+    STATUS = cachedStatus;
+    updateRemoteClient(STATUS);
+  }
+}
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 async function pageHome() {
   const my = routeGen;
-  const [hero, rows, sp] = await Promise.all([apiCached('/api/hero', 60000), apiCached('/api/home', 45000), apiCached('/api/sports', 45000).catch(() => null)]);
+  const canQuietRefresh = () => my === routeGen && $('#player').hidden && (!modal || modal.hidden) && window.scrollY < 120;
+  const onHomeRefresh = (fresh, prev) => {
+    if (!canQuietRefresh()) return;
+    if (frontPageFp(fresh) !== frontPageFp(prev)) pageHome();
+  };
+  const [hero, rows, sp] = await Promise.all([
+    apiCached('/api/hero', 60000),
+    apiCached('/api/home', 45000, { onRefresh: onHomeRefresh }),
+    apiCached('/api/sports', 45000).catch(() => null),
+  ]);
   if (my !== routeGen) return;
   let html = heroHTML(hero) + '<div class="rows">';
   if (ACCOUNT?.daysLeft != null && ACCOUNT.daysLeft <= 7) html += `<div class="banner warn">${I.info}<span><b>Your IPTV subscription ${ACCOUNT.daysLeft > 0 ? `ends in ${ACCOUNT.daysLeft} day${ACCOUNT.daysLeft === 1 ? '' : 's'}` : 'has expired'}.</b> Renew with your seller to keep watching.</span></div>`;
@@ -670,11 +787,19 @@ async function pageHome() {
   view.innerHTML = html + '</div>';
   wireHero(hero, (i, h) => (STATUS.tmdb ? `#${i + 1} trending today` : h.k === 's' ? 'New series' : 'New movie'));
   wireRows();
+  if (hero?.[0]?.backdrop) { try { const im = new Image(); im.src = hero[0].backdrop; } catch {} }
 }
 
 async function pageBrowse(kind) {
   const my = routeGen;
-  const [hero, rows] = await Promise.all([apiCached('/api/hero', 60000), apiCached(kind === 'movies' ? '/api/movies' : '/api/series', 120000)]);
+  const onBrowseRefresh = (fresh, prev) => {
+    if (my !== routeGen || !$('#player').hidden || (modal && !modal.hidden) || window.scrollY >= 120) return;
+    if (frontPageFp(fresh) !== frontPageFp(prev)) pageBrowse(kind);
+  };
+  const [hero, rows] = await Promise.all([
+    apiCached('/api/hero', 60000),
+    apiCached(kind === 'movies' ? '/api/movies' : '/api/series', 120000, { onRefresh: onBrowseRefresh }),
+  ]);
   if (my !== routeGen) return;
   const want = kind === 'movies' ? 'm' : 's';
   const bk = kind === 'movies' ? 'movie' : 'tv';
@@ -2405,7 +2530,7 @@ async function openConcierge(presetKind = '') {
 }
 
 // ---------------------------------------------------------------- router
-let statusBooted = false;
+let statusBooted = !!(STATUS && STATUS.ready);
 let statusAt = 0;
 function updateSubPill() {
   const pill = $('#subPill');
@@ -2418,7 +2543,10 @@ function refreshStatusBg() {
   const now = Date.now();
   if (now - statusAt >= 25000 || !statusBooted) {
     statusAt = now;
-    api('/api/status').then((s) => { STATUS = s; statusBooted = true; updateRemoteClient(s); }).catch(() => {});
+    api('/api/status').then((s) => {
+      STATUS = s; statusBooted = true; updateRemoteClient(s);
+      if (s?.ready) writePersistCache('/api/status', s);
+    }).catch(() => {});
   }
   if (!ACCOUNT || now - ACCOUNT._t >= 600e3) {
     api('/api/account').then((a) => { ACCOUNT = { ...a, _t: Date.now() }; updateSubPill(); }).catch(() => {});
@@ -2448,6 +2576,7 @@ async function route() {
     STATUS = await api('/api/status').catch(() => ({}));
     statusBooted = true; statusAt = Date.now();
     updateRemoteClient(STATUS);
+    if (STATUS?.ready) writePersistCache('/api/status', STATUS);
     if (myRoute !== routeGen) return;
     if (!ACCOUNT) api('/api/account').then((a) => { ACCOUNT = { ...a, _t: Date.now() }; updateSubPill(); }).catch(() => {});
   } else {
@@ -2469,10 +2598,18 @@ async function route() {
   if (tab === 'home' && !route.prefetched) {
     route.prefetched = true;
     setTimeout(() => {
+      if (!$('#player').hidden) return;
       apiCached('/api/movies', 120000).catch(() => {});
       apiCached('/api/series', 120000).catch(() => {});
+      apiCached('/api/anime', 120000).catch(() => {});
+    }, 350);
+    setTimeout(() => {
+      if (!$('#player').hidden) return;
       apiCached('/api/live/groups', 120000).catch(() => {});
-    }, 2500);
+      apiCached('/api/docs', 120000).catch(() => {});
+      apiCached('/api/showcase', 120000).catch(() => {});
+      apiCached('/api/genres', 300000).catch(() => {});
+    }, 1200);
   }
   if (typeof pushRemoteState === 'function') pushRemoteState();
 }
@@ -3731,11 +3868,12 @@ const Player = (() => {
       muted: savedMuted,
       speed: playRate || 1,
       shaders,
-      aid: (audio || 0) + 1,
-      sid: subSel >= 0 ? subSel + 1 : 0,
+      aid: (!o.live && audio != null && audio >= 0) ? (audio + 1) : 'auto',
+      sid: subSel >= 0 ? subSel + 1 : 'no',
       subUrl: subUrl ? (subUrl.startsWith('http') ? subUrl : new URL(subUrl, location.origin).href) : '',
       subDelay: ((+localGet('subshift.' + sk(), 0) || 0) / 1000),
       night: localGet('night', '0') === '1',
+      passthrough: !!(shellPrefsCache?.mpvPassthrough),
       title: o.title || '',
       hdr: !!(probe?.pic?.hdr),
     });
@@ -9175,16 +9313,25 @@ const Player = (() => {
   window.addEventListener('phosphor-shell-state', (ev) => {
     if (!o || !shellActive) return;
     const st = ev.detail || {};
-    if (Number.isFinite(st.pos)) { offset = st.pos; shellState.pos = st.pos; }
-    if (Number.isFinite(st.dur) && st.dur > 0) { duration = st.dur; shellState.dur = st.dur; }
-    if (typeof st.paused === 'boolean') shellState.paused = st.paused;
-    if (typeof st.eof === 'boolean') shellState.eof = st.eof;
-    if (Number.isFinite(st.cacheDur)) shellState.cacheDur = st.cacheDur;
-    if (Array.isArray(st.tracks)) shellState.tracks = st.tracks;
-    if (st.hwdec !== undefined) shellState.hwdec = st.hwdec;
-    if (st.vCodec !== undefined) shellState.vCodec = st.vCodec;
-    if (st.hdr !== undefined) shellState.hdr = st.hdr;
-    if (!started && (st.pos > 0 || st.paused === false || st.vCodec)) {
+    const stPos = Number.isFinite(st.pos) ? st.pos : (Number.isFinite(st.timePos) ? st.timePos : null);
+    const stDur = Number.isFinite(st.dur) ? st.dur : (Number.isFinite(st.duration) ? st.duration : null);
+    const stPaused = typeof st.paused === 'boolean' ? st.paused : (typeof st.pause === 'boolean' ? st.pause : null);
+    const stEof = typeof st.eof === 'boolean' ? st.eof : (typeof st.eofReached === 'boolean' ? st.eofReached : null);
+    const stCache = Number.isFinite(st.cacheDur) ? st.cacheDur : (Number.isFinite(st.demuxerCacheDuration) ? st.demuxerCacheDuration : null);
+    const stTracks = Array.isArray(st.tracks) ? st.tracks : (Array.isArray(st.trackList) ? st.trackList : null);
+    const stHwdec = st.hwdec !== undefined ? st.hwdec : st.hwdecCurrent;
+    const stVCodec = st.vCodec !== undefined ? st.vCodec : (st.videoParams?.codec || undefined);
+    const stHdr = st.hdr !== undefined ? st.hdr : (st.videoParams?.primaries || undefined);
+    if (stPos !== null) { offset = stPos; shellState.pos = stPos; }
+    if (stDur !== null && stDur > 0) { duration = stDur; shellState.dur = stDur; }
+    if (stPaused !== null) shellState.paused = stPaused;
+    if (stEof !== null) shellState.eof = stEof;
+    if (stCache !== null) shellState.cacheDur = stCache;
+    if (stTracks) shellState.tracks = stTracks;
+    if (stHwdec !== undefined) shellState.hwdec = stHwdec;
+    if (stVCodec !== undefined) shellState.vCodec = stVCodec;
+    if (stHdr !== undefined) shellState.hdr = stHdr;
+    if (!started && ((stPos !== null && stPos > 0) || st.playing === true || (stPaused === false && st.coreIdle === false))) {
       started = true; spin(false); clearTimeout(stallTimer); clearTimeout(stallTimer2);
       if (!reportedStart) { reportedStart = true; report('start', { ms: Math.round(performance.now() - loadT) }); }
       syncWakeLock(!shellState.paused);
@@ -9195,7 +9342,7 @@ const Player = (() => {
     try { if (navigator.mediaSession) navigator.mediaSession.playbackState = shellState.paused ? 'paused' : 'playing'; } catch {}
     tick();
     syncDockLiveBar();
-    if (st.eof && !o.live) {
+    if (stEof && !o.live) {
       save();
       if (sleepMode === 'ep') {
         clearSleepTimer(false);

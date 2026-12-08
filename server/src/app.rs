@@ -348,6 +348,28 @@ impl Memo {
         let st = self.state.lock().unwrap();
         st.map.get(key).and_then(|(t, e)| (now_ms() - t < ttl_ms).then(|| e.val.clone()))
     }
+    /// Export the current values for the named memo keys so front pages can be persisted across restarts.
+    pub fn export_snapshot(&self, keys: &[&str]) -> HashMap<String, Value> {
+        let st = self.state.lock().unwrap();
+        let mut out = HashMap::new();
+        for &k in keys {
+            if let Some((_, entry)) = st.map.get(k) {
+                out.insert(k.to_string(), (*entry.val).clone());
+            }
+        }
+        out
+    }
+    /// Load persisted values with timestamp 0 (stale) so first requests answer instantaneously
+    /// and trigger a single background refresh.
+    pub fn import_stale_snapshot(&self, entries: HashMap<String, Value>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        for (k, v) in entries {
+            st.map.entry(k).or_insert_with(|| (0, MemoEntry::new(v)));
+        }
+    }
     #[cfg(test)]
     fn insert_if_version(&self, key: &str, ver0: u64, v: Arc<Value>) -> bool {
         let mut st = self.state.lock().unwrap();
@@ -490,5 +512,22 @@ mod tests {
             assert!(!stale_home.1.bytes.is_empty());
         }
         assert!(!memo.insert_if_version("home-shared", ver_home, Arc::new(json!("stale-write"))));
+    }
+
+    #[test]
+    fn memo_snapshot_import_serves_stale_immediately() {
+        let memo = Memo::default();
+        let mut snap = HashMap::new();
+        snap.insert("hero".to_string(), json!([{ "id": 42, "title": "Cached Hero" }]));
+        snap.insert("home-shared".to_string(), json!([{ "id": "row-1", "items": [] }]));
+        memo.import_stale_snapshot(snap);
+
+        assert!(memo.get_fresh("hero", 60_000).is_none());
+        let st = memo.state.lock().unwrap();
+        let hero_entry = st.map.get("hero").expect("imported hero entry exists");
+        assert_eq!(hero_entry.0, 0);
+        assert!(!hero_entry.1.bytes.is_empty());
+        assert_eq!(*hero_entry.1.val, json!([{ "id": 42, "title": "Cached Hero" }]));
+        assert!(st.map.contains_key("home-shared"));
     }
 }

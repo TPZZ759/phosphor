@@ -230,6 +230,7 @@ const POLLED_PROPERTIES: &[&str] = &[
 ];
 
 pub struct MpvController {
+    app_dir: PathBuf,
     video_hwnd: isize,
     main_hwnd: isize,
     mpv_available: bool,
@@ -242,6 +243,7 @@ pub struct MpvController {
 
 impl MpvController {
     pub fn spawn(app_dir: &Path, main_hwnd: HWND, video_hwnd: HWND) -> Self {
+        let app_dir_buf = app_dir.to_path_buf();
         let main_hwnd_val = main_hwnd.0 as isize;
         let video_hwnd_val = video_hwnd.0 as isize;
         let latest_state = Arc::new(Mutex::new(None));
@@ -249,6 +251,7 @@ impl MpvController {
 
         let Some(mpv_exe) = find_mpv_exe(app_dir) else {
             return Self {
+                app_dir: app_dir_buf,
                 video_hwnd: video_hwnd_val,
                 main_hwnd: main_hwnd_val,
                 mpv_available: false,
@@ -260,9 +263,16 @@ impl MpvController {
             };
         };
 
+        let data_dir = app_dir.join("data");
+        let shader_cache_dir = data_dir.join("mpv-shader-cache");
+        let _ = fs::create_dir_all(&shader_cache_dir);
+        let log_path = data_dir.join("mpv-shell.log");
+
         let pipe_name = format!(r"\\.\pipe\phosphor-shell-mpv-{}", std::process::id());
         let wid_arg = format!("--wid={}", video_hwnd_val);
         let ipc_arg = format!("--input-ipc-server={}", pipe_name);
+        let shader_cache_arg = format!("--gpu-shader-cache-dir={}", shader_cache_dir.display());
+        let log_file_arg = format!("--log-file={}", log_path.display());
 
         let spawn_res = Command::new(&mpv_exe)
             .args([
@@ -272,7 +282,13 @@ impl MpvController {
                 "--gpu-api=d3d11",
                 "--target-colorspace-hint=yes",
                 "--hwdec=auto-safe",
-                "--audio-spdif=ac3,eac3,dts-hd,truehd",
+                "--audio-channels=auto",
+                "--volume-max=150",
+                "--alang=en,eng",
+                "--video-sync=audio",
+                "--gpu-shader-cache=yes",
+                &shader_cache_arg,
+                &log_file_arg,
                 "--osc=no",
                 "--osd-level=0",
                 "--no-input-default-bindings",
@@ -291,6 +307,7 @@ impl MpvController {
             Ok(c) => c,
             Err(_) => {
                 return Self {
+                    app_dir: app_dir_buf,
                     video_hwnd: video_hwnd_val,
                     main_hwnd: main_hwnd_val,
                     mpv_available: false,
@@ -313,6 +330,7 @@ impl MpvController {
         });
 
         Self {
+            app_dir: app_dir_buf,
             video_hwnd: video_hwnd_val,
             main_hwnd: main_hwnd_val,
             mpv_available: true,
@@ -358,6 +376,32 @@ impl MpvController {
         }
     }
 
+    fn apply_night(&self, enabled: bool) {
+        if enabled {
+            self.set_property(
+                "af",
+                json!("lavfi=[acompressor=threshold=-20dB:ratio=3.5:attack=15:release=220:makeup=2]"),
+            );
+        } else {
+            self.set_property("af", json!(""));
+        }
+    }
+
+    fn resolve_shader_path(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = if trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':') {
+            PathBuf::from(trimmed)
+        } else {
+            self.app_dir.join("mpv-shaders").join(trimmed)
+        };
+        candidate
+            .is_file()
+            .then(|| candidate.to_string_lossy().into_owned())
+    }
+
     pub fn handle_message(&self, msg: &Value) {
         let Some(cmd) = msg.get("cmd").and_then(|v| v.as_str()) else {
             return;
@@ -365,12 +409,16 @@ impl MpvController {
 
         match cmd {
             "play" => {
-                let Some(url) = msg.get("url").and_then(|v| v.as_str()) else {
+                let url = msg
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(url) = url else {
+                    // Resume playback when JS sends `{ cmd: 'play' }` without a url
+                    self.set_property("pause", json!(false));
                     return;
                 };
-                if url.trim().is_empty() {
-                    return;
-                }
 
                 if let (Some(x), Some(y), Some(w), Some(h)) = (
                     msg.get("x").and_then(as_i32),
@@ -396,8 +444,24 @@ impl MpvController {
                     self.set_property("start", json!("none"));
                 }
 
+                let passthrough = msg
+                    .get("passthrough")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.set_property(
+                    "audio-spdif",
+                    json!(if passthrough {
+                        "ac3,eac3,dts-hd,truehd"
+                    } else {
+                        ""
+                    }),
+                );
+
+                if let Some(night) = msg.get("night").and_then(|v| v.as_bool()) {
+                    self.apply_night(night);
+                }
                 if let Some(vol) = msg.get("volume").and_then(|v| v.as_f64()) {
-                    self.set_property("volume", json!(vol));
+                    self.set_property("volume", json!(vol.clamp(0.0, 150.0)));
                 }
                 if let Some(muted) = msg.get("muted").and_then(|v| v.as_bool()) {
                     self.set_property("mute", json!(muted));
@@ -421,7 +485,11 @@ impl MpvController {
                     self.set_property("aid", aid.clone());
                 }
                 if let Some(sid) = msg.get("sid").filter(|v| !v.is_null()) {
-                    self.set_property("sid", sid.clone());
+                    if sid.as_i64() == Some(0) {
+                        self.set_property("sid", json!("no"));
+                    } else {
+                        self.set_property("sid", sid.clone());
+                    }
                 }
                 if let Some(title) = msg.get("title").and_then(|v| v.as_str()) {
                     self.set_property("force-media-title", json!(title));
@@ -429,6 +497,7 @@ impl MpvController {
                     self.set_property("force-media-title", json!(""));
                 }
 
+                self.set_property("pause", json!(false));
                 self.send_cmd(json!({ "command": ["loadfile", url, "replace"] }));
 
                 if let Some(sub_url) = msg.get("subUrl").and_then(|v| v.as_str()) {
@@ -461,13 +530,14 @@ impl MpvController {
                 if let Some(b) = paused {
                     self.set_property("pause", json!(b));
                 } else {
-                    self.send_cmd(json!({ "command": ["cycle", "pause"] }));
+                    self.set_property("pause", json!(true));
                 }
             }
             "seek" => {
                 let target = msg
-                    .get("time")
+                    .get("to")
                     .and_then(|v| v.as_f64())
+                    .or_else(|| msg.get("time").and_then(|v| v.as_f64()))
                     .or_else(|| msg.get("position").and_then(|v| v.as_f64()))
                     .or_else(|| msg.get("seconds").and_then(|v| v.as_f64()))
                     .or_else(|| msg.get("value").and_then(|v| v.as_f64()));
@@ -492,7 +562,14 @@ impl MpvController {
                     .and_then(|v| v.as_f64())
                     .or_else(|| msg.get("value").and_then(|v| v.as_f64()))
                 {
-                    self.set_property("volume", json!(v));
+                    self.set_property("volume", json!(v.clamp(0.0, 150.0)));
+                }
+                if let Some(muted) = msg
+                    .get("muted")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| msg.get("mute").and_then(|v| v.as_bool()))
+                {
+                    self.set_property("mute", json!(muted));
                 }
             }
             "mute" => {
@@ -531,7 +608,20 @@ impl MpvController {
                     .or_else(|| msg.get("id"))
                     .or_else(|| msg.get("value"));
                 if let Some(val) = sid.filter(|v| !v.is_null()) {
-                    self.set_property("sid", val.clone());
+                    if val.as_i64() == Some(0) {
+                        self.set_property("sid", json!("no"));
+                    } else {
+                        self.set_property("sid", val.clone());
+                    }
+                }
+                if let Some(sub_url) = msg.get("subUrl").and_then(|v| v.as_str()) {
+                    let trimmed = sub_url.trim();
+                    if !trimmed.is_empty() {
+                        self.send_cmd(json!({ "command": ["sub-add", trimmed, "select"] }));
+                    }
+                }
+                if let Some(d) = msg.get("delay").and_then(|v| v.as_f64()) {
+                    self.set_property("sub-delay", json!(d));
                 }
             }
             "subAdd" => {
@@ -547,7 +637,7 @@ impl MpvController {
                     self.send_cmd(json!({ "command": ["sub-add", u.trim(), mode] }));
                 }
             }
-            "subDelay" => {
+            "subDelay" | "sub_delay" => {
                 if let Some(d) = msg
                     .get("delay")
                     .and_then(|v| v.as_f64())
@@ -574,6 +664,35 @@ impl MpvController {
                     self.set_property("audio-delay", json!(d));
                 }
             }
+            "night" => {
+                let enabled = msg
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| msg.get("value").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                self.apply_night(enabled);
+            }
+            "zoom" => {
+                let mode = msg
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| msg.get("value").and_then(|v| v.as_str()))
+                    .unwrap_or("fit");
+                match mode {
+                    "fill" => {
+                        self.set_property("panscan", json!(1.0));
+                        self.set_property("video-zoom", json!(0.0));
+                    }
+                    "110" => {
+                        self.set_property("panscan", json!(0.0));
+                        self.set_property("video-zoom", json!(0.14));
+                    }
+                    _ => {
+                        self.set_property("panscan", json!(0.0));
+                        self.set_property("video-zoom", json!(0.0));
+                    }
+                }
+            }
             "shaders" => {
                 let val = msg.get("shaders").or_else(|| msg.get("value"));
                 if let Some(v) = val {
@@ -594,14 +713,25 @@ impl MpvController {
         if value.is_null() {
             self.set_property("glsl-shaders", json!(""));
         } else if let Some(s) = value.as_str() {
-            self.set_property("glsl-shaders", json!(s));
+            let resolved: Vec<String> = s
+                .split(';')
+                .filter_map(|p| self.resolve_shader_path(p))
+                .collect();
+            if resolved.is_empty() {
+                self.set_property("glsl-shaders", json!(""));
+            } else {
+                self.set_property("glsl-shaders", json!(resolved));
+            }
         } else if let Some(arr) = value.as_array() {
             let paths: Vec<String> = arr
                 .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .filter(|s| !s.is_empty())
+                .filter_map(|v| v.as_str().and_then(|s| self.resolve_shader_path(s)))
                 .collect();
-            self.set_property("glsl-shaders", json!(paths));
+            if paths.is_empty() {
+                self.set_property("glsl-shaders", json!(""));
+            } else {
+                self.set_property("glsl-shaders", json!(paths));
+            }
         }
     }
 

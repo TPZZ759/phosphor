@@ -253,6 +253,7 @@ async fn main() {
         omdb: extras::Omdb::new(data.join("omdb.json")), kw_cache: Default::default(), acct: Default::default(), events_raw: Default::default(),
         net_idx: Default::default(), xinfo: Default::default(), xinfo_inflight: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), scene: scene::SceneEngine::new(&data), lens: lens::LensCache::new(&data), http, cfg, data,
     });
+    load_page_cache(&app);
 
     tokio::spawn(startup(app.clone()));
     if remote::enabled(&app) { remote::ensure_listener(app.clone()); }
@@ -468,6 +469,30 @@ impl Drop for AtomicFlagGuard<'_> {
     }
 }
 
+const PERSIST_MEMO_KEYS: &[&str] = &["hero", "home-shared", "movies", "series", "anime", "docs", "showcase"];
+
+fn load_page_cache(app: &App) {
+    let p = app.data.join("page-cache.json");
+    if let Ok(raw) = std::fs::read(&p) {
+        if let Ok(entries) = serde_json::from_slice::<HashMap<String, Value>>(&raw) {
+            app.memo.import_stale_snapshot(entries);
+        }
+    }
+}
+
+fn save_page_cache(app: Arc<App>) {
+    let snap = app.memo.export_snapshot(PERSIST_MEMO_KEYS);
+    if snap.is_empty() {
+        return;
+    }
+    let path = app.data.join("page-cache.json");
+    tokio::task::spawn_blocking(move || {
+        if let Ok(bytes) = serde_json::to_vec(&snap) {
+            let _ = store::atomic_write(&path, &bytes);
+        }
+    });
+}
+
 async fn prewarm_once(app: Arc<App>) {
     let t0 = std::time::Instant::now();
     // Wave 1: above-the-fold home & hero
@@ -495,6 +520,7 @@ async fn prewarm_once(app: Arc<App>) {
         }),
         sports_fut,
     );
+    save_page_cache(app);
     let ms = t0.elapsed().as_millis();
     if ms >= 50 {
         println!("[prewarm] pages ready in {ms}ms");
