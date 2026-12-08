@@ -1779,6 +1779,8 @@ body.mini-playing main { padding-bottom: 160px; }
 .player.mini-float .JASSUB { z-index: 2; }
 
 /* ---------- Unified Native Shell Engine (DirectComposition transparent WebView2 over mpv) */
+html.shell-video { color-scheme: normal !important; }
+html.shell-video,
 body.shell-video,
 body.shell-video #view,
 #player.shell-video,
@@ -1786,7 +1788,14 @@ body.shell-video #view,
 #player.shell-video .p-video-shell,
 #player.shell-video .stage,
 #player.shell-video .pbg { background: transparent !important; }
-#player.shell-video video { opacity: 0 !important; pointer-events: none; }
+html.shell-video:not(.shell-mini) #view,
+html.shell-video:not(.shell-mini) #nav,
+html.shell-video:not(.shell-mini) #mobileNav { visibility: hidden !important; pointer-events: none !important; }
+#player.shell-video .pc,
+#player.shell-video .p-dock,
+#player.shell-video .p-menu,
+#player.shell-video select { color-scheme: dark; }
+#player.shell-video video { display: none !important; }
 #player.shell-video .p-video-shell { pointer-events: auto; }
 #player.shell-video .p-dock { background: var(--bg); }
 

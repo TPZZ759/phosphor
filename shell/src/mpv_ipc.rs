@@ -295,6 +295,7 @@ impl MpvController {
                 "--input-vo-keyboard=no",
                 "--input-cursor=no",
                 "--keep-open=no",
+                "--ytdl=no",
                 &ipc_arg,
             ])
             .stdin(Stdio::null())

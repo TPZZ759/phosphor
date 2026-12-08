@@ -961,13 +961,8 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
     } else {
         crate::livebuf::detach();
         let sp_url = if kind != "catchup" {
-            match crate::spool::local_for(&url) {
-                Some(u) => Some(u),
-                None => {
-                    let ua = app.cfg.str("userAgent");
-                    crate::spool::attach(&url, &ua).await
-                }
-            }
+            let ua = app.cfg.str("userAgent");
+            crate::spool::attach(&url, &ua).await
         } else {
             None
         };

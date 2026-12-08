@@ -1487,7 +1487,16 @@ pub async fn serve(Path(gen): Path<u64>, headers: HeaderMap) -> Response {
     let Some(sp) = find_active_by_gen(gen) else {
         return (StatusCode::NOT_FOUND, "gone").into_response();
     };
-    let Some(total) = sp.st.lock().unwrap().total else {
+    let total = {
+        let cur = sp.st.lock().unwrap().total;
+        if cur.is_some() {
+            cur
+        } else {
+            let _ = wait_for_total(&sp, 10).await;
+            sp.st.lock().unwrap().total
+        }
+    };
+    let Some(total) = total else {
         return (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response();
     };
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());

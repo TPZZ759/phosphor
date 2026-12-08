@@ -3782,14 +3782,21 @@ const Player = (() => {
   }
 
   // ---- Unified Native Desktop Shell Bridge
+  function setShellVideoMode(on) {
+    const v = !!on;
+    document.documentElement.classList.toggle('shell-video', v);
+    document.body.classList.toggle('shell-video', v);
+    el.classList.toggle('shell-video', v);
+    if (!v) document.documentElement.classList.remove('shell-mini');
+  }
   function sendShellRect() {
     if (!shellActive || !SHELL?.send || !o || el.hidden) return;
     const host = $('#pVideoShell', el) || $('#pStage', el);
     if (!host) return;
-    const hiddenMini = el.classList.contains('mini-hidden');
+    const hiddenByUi = el.classList.contains('mini-hidden') || el.classList.contains('dock-open') || el.classList.contains('mini-float');
     const r = host.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    const visible = !hiddenMini && r.width > 8 && r.height > 8 && r.bottom > 0 && r.top < window.innerHeight;
+    const visible = !hiddenByUi && r.width > 8 && r.height > 8 && r.bottom > 0 && r.top < window.innerHeight;
     SHELL.send({
       cmd: 'rect',
       visible,
@@ -3829,16 +3836,15 @@ const Player = (() => {
   }
   async function resolveShellUrl() {
     const a = cur();
-    if (o.live) {
-      const st = await api('/api/streamstats').catch(() => null);
-      if (st?.livebuf?.url) return { url: st.livebuf.url, isDirectCopy: true };
-      const ss = await api(`/api/streamstart?kind=live&id=${encodeURIComponent(a.id)}`).catch(() => null);
-      if (ss?.livebufUrl || ss?.url) return { url: ss.livebufUrl || ss.url, isDirectCopy: true };
-      return { url: new URL(src(), location.origin).href, isDirectCopy: false };
-    }
-    if (probe?.spoolUrl) return { url: probe.spoolUrl, isDirectCopy: true };
-    const st = await api('/api/streamstats').catch(() => null);
-    if (st?.spool?.url) return { url: st.spool.url, isDirectCopy: true };
+    const ss = await post('/api/shell/stream', {
+      kind: o.live ? 'live' : (o.catchup ? 'catchup' : o.kind),
+      id: a.id,
+      ext: a.ext || o.ext || '',
+      dur: duration || 0,
+      ts: o.catchup ? (o.start || 0) : 0,
+      catchupDur: o.catchup ? (o.dur || 0) : 0,
+    }).catch(() => null);
+    if (ss?.ok && ss.url) return { url: ss.url, isDirectCopy: !!ss.isDirectCopy };
     return { url: new URL(src({ t: offset }), location.origin).href, isDirectCopy: false };
   }
   async function loadShell(why) {
@@ -3856,8 +3862,7 @@ const Player = (() => {
     const subUrl = subSel === -3 ? (o.extSubAss || o.extSub || '') : '';
     const shaders = buildShellShaderList(shellPrefsCache);
     shellState = { pos: startSec, dur: duration || 0, paused: false, eof: false, cacheDur: 0, tracks: [], hwdec: '', vCodec: '', hdr: '' };
-    document.body.classList.add('shell-video');
-    el.classList.add('shell-video');
+    setShellVideoMode(true);
     startShellObs();
     sendShellRect();
     SHELL.send({
@@ -5903,8 +5908,7 @@ const Player = (() => {
       shellActive = false;
       stopShellObs();
       SHELL?.send?.({ cmd: 'stop' });
-      document.body.classList.remove('shell-video');
-      el.classList.remove('shell-video');
+      setShellVideoMode(false);
     }
     syncWakeLock(false);
     Mse.destroy();
@@ -6235,6 +6239,7 @@ const Player = (() => {
     clearTimeout(idleTimer);
     miniFloat = true;
     el.classList.add('mini-float');
+    document.documentElement.classList.toggle('shell-mini', miniFloat);
     document.body.classList.remove('playing');
     document.body.classList.add('mini-playing');
     document.body.style.overflow = modal.hidden && $('#cmdk')?.hidden !== false ? '' : 'hidden';
@@ -6249,6 +6254,7 @@ const Player = (() => {
     if (!o || !miniFloat) return;
     miniFloat = false;
     el.classList.remove('mini-float');
+    document.documentElement.classList.toggle('shell-mini', miniFloat);
     document.body.classList.remove('mini-playing');
     document.body.classList.add('playing');
     document.body.style.overflow = 'hidden';
@@ -7840,6 +7846,7 @@ const Player = (() => {
     document.body.classList.remove('mini-playing');
     document.body.classList.add('playing');
     miniFloat = false;
+    document.documentElement.classList.remove('shell-mini');
     const closeDone = o ? close(true) : Promise.resolve();
     const needAlts = !opts.live && !opts.catchup && opts.kind === 'series' && opts.sid && opts.season != null && opts.epn != null && !Array.isArray(opts._alts) && !Array.isArray(opts.alts);
     const epAltsPromise = needAlts ? api(`/api/ep-alts/${opts.sid}/${opts.season}/${opts.rawN ?? opts.epn}`).catch(() => null) : Promise.resolve(opts._alts || opts.alts || null);
@@ -7938,8 +7945,7 @@ const Player = (() => {
     el.classList.remove('dock-open', 'mini-hidden', 'mini-float', 'is-paused');
     el.classList.toggle('spoiler-free', !!o.spoilerFree);
     el.classList.remove('zoom-fill', 'zoom-110');
-    document.body.classList.toggle('shell-video', shellActive);
-    el.classList.toggle('shell-video', shellActive);
+    setShellVideoMode(shellActive);
     applySubStyle();
     syncQualityUi();
     syncStatusPills();
@@ -9053,8 +9059,7 @@ const Player = (() => {
       shellActive = false;
       stopShellObs();
       SHELL?.send?.({ cmd: 'stop' });
-      document.body.classList.remove('shell-video');
-      el.classList.remove('shell-video');
+      setShellVideoMode(false);
     }
     syncWakeLock(false);
     Mse.destroy();
@@ -9252,8 +9257,7 @@ const Player = (() => {
       shellActive = false;
       stopShellObs();
       SHELL?.send?.({ cmd: 'stop' });
-      document.body.classList.remove('shell-video');
-      el.classList.remove('shell-video');
+      setShellVideoMode(false);
     }
     Mse.destroy();
     clearScenePolls();

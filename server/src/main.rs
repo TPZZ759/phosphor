@@ -318,6 +318,7 @@ fn build_app_router(app: Arc<App>) -> Router {
         .route("/api/dvr/start", post(dvr_start)).route("/api/dvr/stop", post(dvr_stop)).route("/api/dvr/status", get(dvr_status)).route("/api/dvr/list", get(dvr_list))
         .route("/api/prespool", post(prespool_route))
         .route("/api/prewarm-play", post(prewarm_play_route))
+        .route("/api/shell/stream", post(shell_stream_route))
         .route("/api/concierge", post(concierge_route))
         .route("/api/browse", get(browse)).route("/api/genres", get(genres)).route("/api/collection/{id}", get(collection)).route("/api/person/{id}", get(person))
         .route("/api/peek/{k}/{id}", get(peek)).route("/api/surprise", get(surprise)).route("/api/external/{mt}/{id}", get(external))
@@ -1837,6 +1838,57 @@ async fn prewarm_play_route(State(app): A, Json(b): Json<Value>) -> Response {
         }
     });
     j(json!({ "ok": true, "started": true }))
+}
+
+async fn shell_stream_route(State(app): A, Json(b): Json<Value>) -> Response {
+    let raw_kind = s(&b["kind"]).trim().to_ascii_lowercase();
+    let kind = match raw_kind.as_str() {
+        "live" => "live",
+        "catchup" => "catchup",
+        "series" | "s" | "e" => "series",
+        _ => "movie",
+    };
+    let id = s(&b["id"]).trim().to_string();
+    if id.is_empty() || id == "0" || !id.chars().all(|c| c.is_ascii_digit()) {
+        return err(400, "missing id");
+    }
+    if kind == "catchup" {
+        return j(json!({ "ok": false }));
+    }
+    let ext = b["ext"]
+        .as_str()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty() && x.len() <= 8 && x.chars().all(|c| c.is_ascii_alphanumeric()));
+    let dur = b["dur"].as_f64().unwrap_or(0.0);
+    let url = upstream(&app, kind, &id, ext.as_ref(), false);
+    if url.is_empty() || was_recently_failed(&url) {
+        return j(json!({ "ok": false }));
+    }
+    let ua = app.cfg.str("userAgent");
+    app.stream.stop("shell");
+    yield_background(&app).await;
+
+    if kind == "live" {
+        spool::detach();
+        let lb_url = match livebuf::local_for(&url, 0.0) {
+            Some(u) => Some(u),
+            None => livebuf::attach(&url, &ua, 0.0).await,
+        };
+        if let Some(u) = lb_url {
+            return j(json!({ "ok": true, "url": u, "isDirectCopy": true }));
+        }
+        return j(json!({ "ok": false }));
+    }
+
+    livebuf::detach();
+    let sp_url = spool::attach(&url, &ua).await;
+    if let Some(u) = sp_url {
+        if dur > 60.0 {
+            spool::set_duration(&url, dur);
+        }
+        return j(json!({ "ok": true, "url": u, "isDirectCopy": true }));
+    }
+    j(json!({ "ok": false }))
 }
 
 async fn subs(State(app): A, Path(i): Path<i64>) -> Response { ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], app.stream.read_sub(i)).into_response() }

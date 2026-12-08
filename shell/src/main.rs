@@ -49,15 +49,18 @@ use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT,
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, CreateSolidBrush, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, HBRUSH,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -65,17 +68,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_F11,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    GetWindowLongW, GetWindowPlacement, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT, GWL_STYLE,
-    GWLP_USERDATA, HCURSOR, HTCLIENT, HWND_TOP, IDC_ARROW, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_TIMER, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA, HCURSOR, HTCLIENT,
+    HWND_TOP, IDC_ARROW, MSG, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WINDOWPLACEMENT,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const WM_APP_NAV_RETRY: usize = 1;
@@ -103,6 +108,7 @@ impl Default for FullscreenState {
 
 struct ShellState {
     main_hwnd: HWND,
+    overlay_hwnd: HWND,
     port: u16,
     mpv: Rc<MpvController>,
     dcomp_device: IDCompositionDevice,
@@ -207,14 +213,40 @@ fn set_window_fullscreen(state: &ShellState, enable: Option<bool>) {
             fs.is_fullscreen = false;
         }
     }
+    sync_overlay_bounds(state);
 }
 
-fn sync_webview_bounds(state: &ShellState) {
-    let mut rect = RECT::default();
+fn sync_overlay_bounds(state: &ShellState) {
     unsafe {
+        if IsIconic(state.main_hwnd).as_bool() || !IsWindowVisible(state.main_hwnd).as_bool() {
+            let _ = ShowWindow(state.overlay_hwnd, SW_HIDE);
+            return;
+        }
+        let mut rect = RECT::default();
         if GetClientRect(state.main_hwnd, &mut rect).is_ok() {
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = ClientToScreen(state.main_hwnd, &mut pt);
+            let w = (rect.right - rect.left).max(1);
+            let h = (rect.bottom - rect.top).max(1);
+            let _ = SetWindowPos(
+                state.overlay_hwnd,
+                None,
+                pt.x,
+                pt.y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+            if !IsWindowVisible(state.overlay_hwnd).as_bool() {
+                let _ = ShowWindow(state.overlay_hwnd, SW_SHOWNA);
+            }
             if let Some(ctrl) = state.controller.borrow().as_ref() {
-                let _ = ctrl.SetBounds(rect);
+                let _ = ctrl.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                });
             }
             let _ = state.dcomp_device.Commit();
         }
@@ -331,7 +363,6 @@ fn init_webview2(state_rc: Rc<ShellState>) {
             result?;
             let env = env.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
             let env3: ICoreWebView2Environment3 = env.cast()?;
-            let main_hwnd = state_for_env.main_hwnd;
 
             let state_for_ctrl = Rc::clone(&state_for_env);
             let ctrl_handler =
@@ -342,7 +373,7 @@ fn init_webview2(state_rc: Rc<ShellState>) {
                         let comp_ctrl =
                             comp_ctrl.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
 
-                        let hwnd = state_for_ctrl.main_hwnd;
+                        let overlay_hwnd = state_for_ctrl.overlay_hwnd;
                         unsafe {
                             comp_ctrl.SetRootVisualTarget(&state_for_ctrl.webview_visual)?;
                         }
@@ -357,7 +388,7 @@ fn init_webview2(state_rc: Rc<ShellState>) {
                                 B: 0,
                             })?;
                             let mut rect = RECT::default();
-                            let _ = GetClientRect(hwnd, &mut rect);
+                            let _ = GetClientRect(overlay_hwnd, &mut rect);
                             ctrl.SetBounds(rect)?;
                             ctrl.SetIsVisible(true)?;
                             state_for_ctrl.dcomp_device.Commit()?;
@@ -487,11 +518,12 @@ fn init_webview2(state_rc: Rc<ShellState>) {
                         *state_for_ctrl.composition_controller.borrow_mut() = Some(comp_ctrl);
                         *state_for_ctrl.controller.borrow_mut() = Some(ctrl);
                         *state_for_ctrl.webview.borrow_mut() = Some(webview);
+                        sync_overlay_bounds(&state_for_ctrl);
 
                         // Flush any initial mpv state that arrived while WebView2 was starting
                         unsafe {
                             let _ = PostMessageW(
-                                Some(hwnd),
+                                Some(state_for_ctrl.main_hwnd),
                                 WM_APP_MPV_STATE,
                                 WPARAM(0),
                                 LPARAM(0),
@@ -502,8 +534,9 @@ fn init_webview2(state_rc: Rc<ShellState>) {
                     },
                 ));
 
+            let overlay_hwnd = state_for_env.overlay_hwnd;
             unsafe {
-                env3.CreateCoreWebView2CompositionController(main_hwnd, &ctrl_handler)?;
+                env3.CreateCoreWebView2CompositionController(overlay_hwnd, &ctrl_handler)?;
             }
             Ok(())
         },
@@ -533,14 +566,19 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_SIZE => {
-            sync_webview_bounds(state);
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                let _ = ShowWindow(state.overlay_hwnd, SW_HIDE);
+            } else {
+                sync_overlay_bounds(state);
+            }
             LRESULT(0)
         }
-        WM_MOVE => {
+        WM_MOVE | WM_WINDOWPOSCHANGED => {
+            sync_overlay_bounds(state);
             if let Some(ctrl) = state.controller.borrow().as_ref() {
                 let _ = ctrl.NotifyParentWindowPositionChanged();
             }
-            LRESULT(0)
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DPICHANGED => {
             let suggested = &*(lparam.0 as *const RECT);
@@ -553,9 +591,70 @@ unsafe extern "system" fn wnd_proc(
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            sync_webview_bounds(state);
+            sync_overlay_bounds(state);
             LRESULT(0)
         }
+        WM_SETFOCUS => {
+            if let Some(ctrl) = state.controller.borrow().as_ref() {
+                let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == VK_F11.0 as usize {
+                set_window_fullscreen(state, None);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            if wparam.0 == WM_APP_NAV_RETRY {
+                let _ = KillTimer(Some(hwnd), WM_APP_NAV_RETRY);
+                if let Some(wv) = state.webview.borrow().as_ref() {
+                    let url = HSTRING::from(format!("http://127.0.0.1:{}/", state.port));
+                    let _ = wv.Navigate(&url);
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_APP_MPV_STATE => {
+            if let Some(wv) = state.webview.borrow().as_ref() {
+                if let Some(json_str) = state.mpv.take_latest_state() {
+                    let wide = HSTRING::from(json_str);
+                    let _ = wv.PostWebMessageAsJson(&wide);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            state.mpv.shutdown();
+            let _ = SetWindowLongPtrW(state.overlay_hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(state.overlay_hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            state.mpv.shutdown();
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ShellState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &*ptr;
+
+    match msg {
         WM_SETFOCUS => {
             if let Some(ctrl) = state.controller.borrow().as_ref() {
                 let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -713,33 +812,8 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TIMER => {
-            if wparam.0 == WM_APP_NAV_RETRY {
-                let _ = KillTimer(Some(hwnd), WM_APP_NAV_RETRY);
-                if let Some(wv) = state.webview.borrow().as_ref() {
-                    let url = HSTRING::from(format!("http://127.0.0.1:{}/", state.port));
-                    let _ = wv.Navigate(&url);
-                }
-                return LRESULT(0);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_APP_MPV_STATE => {
-            if let Some(wv) = state.webview.borrow().as_ref() {
-                if let Some(json_str) = state.mpv.take_latest_state() {
-                    let wide = HSTRING::from(json_str);
-                    let _ = wv.PostWebMessageAsJson(&wide);
-                }
-            }
-            LRESULT(0)
-        }
         WM_CLOSE => {
-            state.mpv.shutdown();
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_DESTROY => {
-            state.mpv.shutdown();
-            PostQuitMessage(0);
+            let _ = PostMessageW(Some(state.main_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -756,6 +830,7 @@ unsafe extern "system" fn child_wnd_proc(
 }
 
 fn main() -> windows::core::Result<()> {
+    std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -768,6 +843,7 @@ fn main() -> windows::core::Result<()> {
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let class_name = w!("PhosphorTvShellWindow");
     let child_class_name = w!("PhosphorTvShellVideoHost");
+    let overlay_class_name = w!("PhosphorTvShellOverlay");
     let black_brush = unsafe { CreateSolidBrush(COLORREF(0)) };
 
     let wc = WNDCLASSEXW {
@@ -789,9 +865,20 @@ fn main() -> windows::core::Result<()> {
         ..Default::default()
     };
 
+    let overlay_wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(overlay_wnd_proc),
+        hInstance: hinstance.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        hbrBackground: HBRUSH::default(),
+        lpszClassName: overlay_class_name,
+        ..Default::default()
+    };
+
     unsafe {
         RegisterClassExW(&wc);
         RegisterClassExW(&child_wc);
+        RegisterClassExW(&overlay_wc);
     }
 
     let main_hwnd = unsafe {
@@ -838,8 +925,34 @@ fn main() -> windows::core::Result<()> {
         )?
     };
 
+    let overlay_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            overlay_class_name,
+            w!(""),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            1280,
+            720,
+            Some(main_hwnd),
+            None,
+            Some(hinstance.into()),
+            None,
+        )?
+    };
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(overlay_hwnd, &margins);
+    }
+
     let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice2(None)? };
-    let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(main_hwnd, true)? };
+    let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(overlay_hwnd, false)? };
     let root_visual = unsafe { dcomp_device.CreateVisual()? };
     let webview_visual = unsafe { dcomp_device.CreateVisual()? };
 
@@ -853,6 +966,7 @@ fn main() -> windows::core::Result<()> {
 
     let state = Rc::new(ShellState {
         main_hwnd,
+        overlay_hwnd,
         port,
         mpv,
         dcomp_device,
@@ -870,8 +984,10 @@ fn main() -> windows::core::Result<()> {
     let state_ptr = Rc::as_ptr(&state) as isize;
     unsafe {
         SetWindowLongPtrW(main_hwnd, GWLP_USERDATA, state_ptr);
+        SetWindowLongPtrW(overlay_hwnd, GWLP_USERDATA, state_ptr);
         let _ = ShowWindow(main_hwnd, SW_SHOW);
     }
+    sync_overlay_bounds(&state);
 
     init_webview2(Rc::clone(&state));
 
@@ -882,6 +998,7 @@ fn main() -> windows::core::Result<()> {
             DispatchMessageW(&msg);
         }
         SetWindowLongPtrW(main_hwnd, GWLP_USERDATA, 0);
+        SetWindowLongPtrW(overlay_hwnd, GWLP_USERDATA, 0);
     }
 
     state.mpv.shutdown();
