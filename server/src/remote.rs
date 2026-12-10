@@ -2842,6 +2842,7 @@ Wireless LAN adapter Wi-Fi:
             cfg,
             data,
             stream_gen: Default::default(),
+            shell_playing_until: Default::default(),
         });
         app.state.with(|st| {
             st["remote"] = json!({ "pwaEnabled": true, "pwaTailscaleOnly": false, "tokens": [] });

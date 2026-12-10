@@ -493,9 +493,15 @@ pub fn best_rate(rates: &[u32], fps: f64, current: u32) -> u32 {
     if fps < 10.0 || fps > 130.0 {
         return current;
     }
+    if current >= 200 {
+        return current;
+    }
     const EXACT_TOL: f64 = 0.0003; // zero-drift fractional/integer cadence (e.g. 239.76 for 23.976)
     const NEAR_TOL: f64 = 0.002;   // 0.1% cadence (e.g. 240/120 for 23.976 when 239/119 unavailable)
     let err = |r: u32| cadence_err(real_hz(r), fps);
+    if current >= 120 && err(current) < NEAR_TOL {
+        return current;
+    }
 
     // Tier 1: highest exact-cadence high-refresh mode (>= 50 Hz: 239.76, 143.86, 119.88, 240, 120, 100, 59.94, 50)
     if let Some(best_hi_exact) = rates.iter().copied().filter(|&r| r >= 50 && err(r) < EXACT_TOL).max() {
@@ -792,7 +798,7 @@ pub async fn watchdog(app: Arc<App>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         let pending = app.display.changed.lock().unwrap().is_some();
-        if !pending || app.stream.is_active() || crate::mpv::running(&app) {
+        if !pending || app.stream.is_active() || crate::mpv::running(&app) || app.is_shell_playing() {
             continue;
         }
         if crate::util::now_ms()
@@ -840,19 +846,23 @@ mod tests {
 
     #[test]
     fn oled_240hz_prefers_exact_239_76_and_119_88() {
-        // With fractional 239/119 modes: must pick 239 (239.76 Hz) over 240 / 119 / 24
-        assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 23.976, 240), 239);
+        // Keep >= 200 Hz and near-exact >= 120 Hz steady to avoid link-retrain blackouts
+        assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 23.976, 240), 240);
+        assert_eq!(best_rate(&[50, 59, 60, 75, 100, 119, 120, 144, 165, 240], 23.976, 240), 240);
+        assert_eq!(best_rate(&[50, 59, 60, 75, 100, 119, 120, 144, 165, 240], 25.0, 240), 240);
+        assert_eq!(best_rate(&[24, 60, 119, 120], 23.976, 120), 120);
+        // Upgrading from 60 Hz still picks exact high-refresh modes
         assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 23.976, 60), 239);
         assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 23.976, 239), 239);
-        assert_eq!(best_rate(&[24, 60, 119, 120], 23.976, 120), 119);
     }
 
     #[test]
     fn standard_cadence_rates_and_60hz_tv_fallback() {
         assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 24.0, 240), 240);
         assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 24.0, 60), 240);
-        assert_eq!(best_rate(&[24, 50, 60, 100, 120, 240], 25.0, 240), 100);
-        assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 29.97, 240), 239);
+        assert_eq!(best_rate(&[24, 50, 60, 100, 120, 240], 25.0, 60), 100);
+        assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 29.97, 240), 240);
+        assert_eq!(best_rate(&[24, 60, 119, 120, 239, 240], 29.97, 60), 239);
         assert_eq!(best_rate(&[24, 60, 120, 240], 60.0, 240), 240);
         // 60Hz-only TV still drops to 23/24 Hz to avoid 3:2 judder
         assert_eq!(best_rate(&[23, 24, 60], 23.976, 60), 23);

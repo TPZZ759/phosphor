@@ -421,7 +421,7 @@ async fn main() {
         prewarm_running: Default::default(), prewarm_pending: Default::default(), epg: Default::default(),
         syncing: Default::default(), sync_error: Default::default(), stream: stream::Streamer::new(&data), fixtures: Default::default(),
         omdb: extras::Omdb::new(data.join("omdb.json")), kw_cache: Default::default(), acct: Default::default(), events_raw: Default::default(),
-        net_idx: Default::default(), xinfo: Default::default(), xinfo_neg: Default::default(), xinfo_dirty: Default::default(), xinfo_inflight: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), scene: scene::SceneEngine::new(&data), lens: lens::LensCache::new(&data), http, cfg, data,
+        net_idx: Default::default(), xinfo: Default::default(), xinfo_neg: Default::default(), xinfo_dirty: Default::default(), xinfo_inflight: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), shell_playing_until: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), scene: scene::SceneEngine::new(&data), lens: lens::LensCache::new(&data), http, cfg, data,
     });
     app.load_xinfo();
     load_page_cache(&app);
@@ -490,6 +490,7 @@ fn build_app_router(app: Arc<App>) -> Router {
         .route("/api/prespool", post(prespool_route))
         .route("/api/prewarm-play", post(prewarm_play_route))
         .route("/api/shell/stream", post(shell_stream_route))
+        .route("/api/shell/state", post(shell_state_route))
         .route("/api/concierge", post(concierge_route))
         .route("/api/browse", get(browse)).route("/api/genres", get(genres)).route("/api/collection/{id}", get(collection)).route("/api/person/{id}", get(person))
         .route("/api/peek/{k}/{id}", get(peek)).route("/api/surprise", get(surprise)).route("/api/external/{mt}/{id}", get(external))
@@ -832,7 +833,7 @@ async fn status(
         "counts": if app.ready() { json!({ "movies": c.movies.len(), "series": c.series.len(), "live": c.live.len() }) } else { Value::Null },
         "tmdb": app.tmdb.enabled(), "tmdbError": *app.tmdb.last_error.lock().unwrap(),
         "meta": { "done": p.0, "total": p.1, "running": app.meta_running.load(std::sync::atomic::Ordering::Relaxed), "indexed": app.meta.read().unwrap().len() },
-        "epgChannels": app.epg.read().unwrap().len(), "streaming": app.stream.is_active() || mpv::running(&app) || livebuf::is_active() || livebuf::is_recording(), "recording": livebuf::is_recording(), "slot": slot::status(), "proPlayer": mpv::running(&app), "remoteClient": opt_remote.is_some(), "engine": "rust" }))
+        "epgChannels": app.epg.read().unwrap().len(), "streaming": app.stream.is_active() || mpv::running(&app) || livebuf::is_active() || livebuf::is_recording() || app.is_shell_playing(), "shellPlaying": app.is_shell_playing(), "recording": livebuf::is_recording(), "slot": slot::status(), "proPlayer": mpv::running(&app), "remoteClient": opt_remote.is_some(), "engine": "rust" }))
 }
 async fn account(State(app): A, Query(q): Q) -> Response {
     match app.account(q.get("fresh").is_some_and(|x| x == "1")).await {
@@ -2099,6 +2100,7 @@ async fn shell_stream_route(State(app): A, Json(b): Json<Value>) -> Response {
             None => livebuf::attach(&url, &ua, 0.0).await,
         };
         if let Some(u) = lb_url {
+            app.set_shell_playing(true);
             return j(json!({ "ok": true, "url": u, "isDirectCopy": true }));
         }
         return j(json!({ "ok": false }));
@@ -2132,9 +2134,16 @@ async fn shell_stream_route(State(app): A, Json(b): Json<Value>) -> Response {
             resp["bestAlt"] = best_alt;
             resp["alts"] = json!(extra_alts);
         }
+        app.set_shell_playing(true);
         return j(resp);
     }
     j(json!({ "ok": false }))
+}
+
+async fn shell_state_route(State(app): A, Json(b): Json<Value>) -> Response {
+    let playing = b["playing"].as_bool().unwrap_or(false);
+    app.set_shell_playing(playing);
+    j(json!({ "ok": true, "playing": playing }))
 }
 
 async fn subs(State(app): A, Path(i): Path<i64>) -> Response { ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], app.stream.read_sub(i)).into_response() }
@@ -3584,7 +3593,11 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
     Response::builder().header(header::CONTENT_TYPE, if ts { "video/MP2T" } else { "video/mp4" }).header(header::CACHE_CONTROL, "no-store").header("transferMode.dlna.org", "Streaming").body(body).unwrap()
 }
 /// Bytes sent for the current session (the player's stats overlay turns this into a bitrate).
-async fn stream_stats(State(app): A) -> Response { livebuf::touch(); j(json!({ "bytes": app.stream.sent(), "active": app.stream.is_active(), "slot": slot::status(), "spool": spool::stats(), "livebuf": livebuf::stats(), "dvr": livebuf::record_status() })) }
+async fn stream_stats(State(app): A) -> Response {
+    livebuf::touch();
+    let shell_playing = app.is_shell_playing();
+    j(json!({ "bytes": app.stream.sent(), "active": app.stream.is_active() || shell_playing, "shellPlaying": shell_playing, "slot": slot::status(), "spool": spool::stats(), "livebuf": livebuf::stats(), "dvr": livebuf::record_status() }))
+}
 /// Casting to a TV uses the same path (TS output) — it benefits from the cache too.
 fn ts_cast_only(_q: &HashMap<String, String>) -> bool { false }
 /// Stop: only this page's own session (another app window may be the one playing).
@@ -3594,6 +3607,7 @@ async fn stop(State(app): A, body: Option<Json<Value>>) -> Response {
     let owner = app.stream.owner.lock().unwrap().clone();
     if pg.is_empty() || owner.is_empty() || owner == pg {
         app.stream.stop("user");
+        app.set_shell_playing(false);
         if keep_pre {
             spool::detach_cur_keep_pre();
         } else {
@@ -3671,7 +3685,7 @@ impl Drop for BusyGuard<'_> {
 /// episodes around where the viewer is in each show they're watching, so intros and credits are
 /// known before they get there. Yields instantly if playback starts (see stream_route).
 async fn intro_worker(app: &Arc<App>) {
-    let idle = |app: &Arc<App>| !app.stream.is_active() && !mpv::running(app) && !livebuf::is_active() && !livebuf::is_recording() && !spool::is_connected() && !slot::is_busy() && now_ms() - app.stream.last_stop() > 120_000;
+    let idle = |app: &Arc<App>| !app.stream.is_active() && !mpv::running(app) && !app.is_shell_playing() && !livebuf::is_active() && !livebuf::is_recording() && !spool::is_connected() && !slot::is_busy() && now_ms() - app.stream.last_stop() > 120_000;
     if !idle(app) { return; }
     quality_worker(app).await;
     if !idle(app) { return; }
@@ -3980,12 +3994,12 @@ async fn quality_worker(app: &Arc<App>) {
     }
     let ua = app.cfg.str("userAgent");
     for (kind, vid, ext) in todo.into_iter().take(10) {
-        if app.stream.is_active() || mpv::running(app) || livebuf::is_active() || livebuf::is_recording() || spool::is_connected() || slot::is_busy() || now_ms() - app.stream.last_stop() < 120_000 { return; }
+        if app.stream.is_active() || mpv::running(app) || app.is_shell_playing() || livebuf::is_active() || livebuf::is_recording() || spool::is_connected() || slot::is_busy() || now_ms() - app.stream.last_stop() < 120_000 { return; }
         match app.account(true).await { Ok(a) if a.active == 0 => {} _ => return }
         let url = app.xc.stream_url(kind, &vid.to_string(), &ext, false);
         use std::sync::atomic::Ordering::SeqCst;
         let Some(mut busy) = BusyGuard::try_acquire(app) else { return };
-        if app.stream.is_active() || mpv::running(app) || livebuf::is_active() || livebuf::is_recording() || spool::is_connected() || slot::is_busy() { return; }
+        if app.stream.is_active() || mpv::running(app) || app.is_shell_playing() || livebuf::is_active() || livebuf::is_recording() || spool::is_connected() || slot::is_busy() { return; }
         busy.arm_mark_stop();
         let got = tokio::select! {
             r = app.stream.probe(&url, &ua) => {

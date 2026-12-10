@@ -273,7 +273,6 @@ select.sel { height: 36px; border-radius: 8px; background: var(--bg-3); color: v
 @keyframes pdMiniIn { from { opacity: 0; transform: translateY(14px) scale(.94); } }
 /* OLED care shifts the overlays, never the video (moving the video breaks the GPU's direct video path) */
 .player .pc, .player .stats, .player .skip-btn, .player .next-up { translate: var(--shift, 0 0); }
-.player.idle { cursor: none; }
 .player.idle .pc { opacity: 0; pointer-events: none; }
 .pc { position: absolute; inset: 0; transition: opacity .28s; pointer-events: none; }
 .pc > * { pointer-events: auto; }

@@ -237,6 +237,7 @@ pub struct MpvController {
     child: Mutex<Option<Child>>,
     ipc_tx: Option<mpsc::Sender<Value>>,
     latest_state: Arc<Mutex<Option<String>>>,
+    actively_playing: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     ipc_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -247,6 +248,7 @@ impl MpvController {
         let main_hwnd_val = main_hwnd.0 as isize;
         let video_hwnd_val = video_hwnd.0 as isize;
         let latest_state = Arc::new(Mutex::new(None));
+        let actively_playing = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let Some(mpv_exe) = find_mpv_exe(app_dir) else {
@@ -258,6 +260,7 @@ impl MpvController {
                 child: Mutex::new(None),
                 ipc_tx: None,
                 latest_state,
+                actively_playing,
                 stop_flag,
                 ipc_thread: Mutex::new(None),
             };
@@ -305,6 +308,7 @@ impl MpvController {
                 "--no-input-default-bindings",
                 "--input-vo-keyboard=no",
                 "--input-cursor=no",
+                "--cursor-autohide=no",
                 "--keep-open=no",
                 "--ytdl=no",
                 &ipc_arg,
@@ -326,6 +330,7 @@ impl MpvController {
                     child: Mutex::new(None),
                     ipc_tx: None,
                     latest_state,
+                    actively_playing,
                     stop_flag,
                     ipc_thread: Mutex::new(None),
                 };
@@ -334,11 +339,12 @@ impl MpvController {
 
         let (tx, rx) = mpsc::channel::<Value>();
         let latest_clone = Arc::clone(&latest_state);
+        let playing_clone = Arc::clone(&actively_playing);
         let stop_clone = Arc::clone(&stop_flag);
         let pipe_clone = pipe_name.clone();
 
         let handle = thread::spawn(move || {
-            ipc_worker(pipe_clone, main_hwnd_val, rx, latest_clone, stop_clone);
+            ipc_worker(pipe_clone, main_hwnd_val, rx, latest_clone, playing_clone, stop_clone);
         });
 
         Self {
@@ -349,6 +355,7 @@ impl MpvController {
             child: Mutex::new(Some(child)),
             ipc_tx: Some(tx),
             latest_state,
+            actively_playing,
             stop_flag,
             ipc_thread: Mutex::new(Some(handle)),
         }
@@ -356,6 +363,10 @@ impl MpvController {
 
     pub fn is_available(&self) -> bool {
         self.mpv_available
+    }
+
+    pub fn is_actively_playing(&self) -> bool {
+        self.actively_playing.load(Ordering::Relaxed)
     }
 
     pub fn take_latest_state(&self) -> Option<String> {
@@ -528,6 +539,7 @@ impl MpvController {
                 self.update_video_rect(x, y, w, h, visible);
             }
             "stop" => {
+                self.actively_playing.store(false, Ordering::Relaxed);
                 self.send_cmd(json!({ "command": ["stop"] }));
                 let hwnd = HWND(self.video_hwnd as *mut core::ffi::c_void);
                 unsafe {
@@ -748,6 +760,7 @@ impl MpvController {
     }
 
     pub fn shutdown(&self) {
+        self.actively_playing.store(false, Ordering::Relaxed);
         if self.stop_flag.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -810,7 +823,13 @@ fn write_json_line(writer: &mut BufWriter<&File>, payload: &Value) -> std::io::R
     writer.flush()
 }
 
-fn post_snapshot(main_hwnd: isize, latest_state: &Arc<Mutex<Option<String>>>, snap: &MpvStateSnapshot) {
+fn post_snapshot(
+    main_hwnd: isize,
+    latest_state: &Arc<Mutex<Option<String>>>,
+    actively_playing: &Arc<AtomicBool>,
+    snap: &MpvStateSnapshot,
+) {
+    actively_playing.store(snap.playing && !snap.pause, Ordering::Relaxed);
     if let Ok(json_str) = serde_json::to_string(snap) {
         if let Ok(mut slot) = latest_state.lock() {
             *slot = Some(json_str);
@@ -827,15 +846,17 @@ fn ipc_worker(
     main_hwnd: isize,
     rx: mpsc::Receiver<Value>,
     latest_state: Arc<Mutex<Option<String>>>,
+    actively_playing: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let Some(mut file) = connect_pipe(&pipe_name, &stop_flag) else {
+        actively_playing.store(false, Ordering::Relaxed);
         return;
     };
 
     let mut state = MpvStateSnapshot::new(true);
     state.connected = true;
-    post_snapshot(main_hwnd, &latest_state, &state);
+    post_snapshot(main_hwnd, &latest_state, &actively_playing, &state);
 
     let req_seq = AtomicU64::new(100);
     let mut pending_requests: HashMap<u64, &'static str> = HashMap::new();
@@ -996,7 +1017,8 @@ fn ipc_worker(
             dirty = false;
             urgent = false;
             last_push = Instant::now();
-            post_snapshot(main_hwnd, &latest_state, &state);
+            post_snapshot(main_hwnd, &latest_state, &actively_playing, &state);
         }
     }
+    actively_playing.store(false, Ordering::Relaxed);
 }

@@ -3701,6 +3701,23 @@ const Player = (() => {
   let shellState = { pos: 0, dur: 0, paused: true, eof: false, cacheDur: 0, tracks: [], hwdec: '', vCodec: '', hdr: '' };
   let shellResizeObs = null;
   let shellPrefsCache = null;
+  let shellBeatTimer = null;
+  function sendShellPlaying(playing) {
+    post('/api/shell/state', { playing: !!playing }).catch(() => {});
+  }
+  function stopShellHeartbeat(notify = false) {
+    if (shellBeatTimer) { clearInterval(shellBeatTimer); shellBeatTimer = null; }
+    if (notify) sendShellPlaying(false);
+  }
+  function startShellHeartbeat() {
+    stopShellHeartbeat(false);
+    sendShellPlaying(true);
+    shellBeatTimer = setInterval(() => {
+      if (shellActive && o && !el.hidden) sendShellPlaying(!shellState.paused);
+      else stopShellHeartbeat(false);
+    }, 15000);
+  }
+  const isActivelyPlaying = () => !!o && !el.hidden && (shellActive ? !shellState.paused : (casting ? casting.state === 'PLAYING' : (pro ? true : !!(video && !video.paused))));
   // Fullscreen Theater Dock state (in-player Episodes, Chapters, Bookmarks, Stream, Cast X-Ray, More, Sleep Timer, A-B Loop)
   let dockTab = 'episodes'; let dockSeason = null; let dockEpQuery = ''; let dockEpFilter = 'all';
   let dockShowSubOnly = false; let dockHideSpoilers = localGet('dockHideSpoilers', '0') === '1';
@@ -3711,6 +3728,7 @@ const Player = (() => {
   let sleepMode = null; let sleepEndAt = 0; let sleepInterval = null; let sleepBaseVol = null;
   let miniFloat = false;
   let dispSettlePromise = null;
+  let lastDispMatchKey = '';
   let lastWakeArmAt = 0;
   let ui = {};
 
@@ -3997,6 +4015,7 @@ const Player = (() => {
     shellState = { pos: startSec, dur: duration || 0, paused: false, eof: false, cacheDur: 0, tracks: [], hwdec: '', vCodec: '', hdr: '' };
     setShellVideoMode(true);
     startShellObs();
+    startShellHeartbeat();
     sendShellRect();
     SHELL.send({
       cmd: 'play',
@@ -5954,6 +5973,9 @@ const Player = (() => {
 
   // ---- display: refresh rate matched to the frame rate (no judder), OLED True Black HDR/SDR switch
   function matchDisplay(fps, hdr) {
+    const key = `${fps || 0}|${hdr ? 1 : 0}`;
+    if (key === lastDispMatchKey) return dispSettlePromise || Promise.resolve();
+    lastDispMatchKey = key;
     const me = o;
     const p = (async () => {
       const r = await post('/api/display/match', { fps: fps || 0, hdr: !!hdr }).catch(() => null);
@@ -6046,8 +6068,11 @@ const Player = (() => {
     shiftTimer = setInterval(() => { i = (i + 1) % steps.length; const [x, y] = steps[i]; el.style.setProperty('--shift', `${x}px, ${y}px`); }, 120000);
   }
   function pausedSaver() {
-    clearTimeout(saverTimer); if (!oled() || !video) return;
-    saverTimer = setTimeout(() => { if (video?.paused && o && !casting && !pro) Saver.show(); }, 180000);
+    clearTimeout(saverTimer); if (!oled() || (!video && !shellActive)) return;
+    saverTimer = setTimeout(() => {
+      const isPaused = shellActive ? !!shellState.paused : !!video?.paused;
+      if (isPaused && o && !casting && !pro) Saver.show();
+    }, 180000);
   }
 
   // ---- pro player (mpv): exact HDR / Dolby Vision, display-synced motion
@@ -6095,9 +6120,12 @@ const Player = (() => {
     AssSub.destroy();
     if (shellActive) {
       shellActive = false;
+      stopShellHeartbeat(true);
       stopShellObs();
       SHELL?.send?.({ cmd: 'stop' });
       setShellVideoMode(false);
+    } else {
+      stopShellHeartbeat(false);
     }
     syncWakeLock(false);
     Mse.destroy();
@@ -8041,7 +8069,7 @@ const Player = (() => {
     const epAltsPromise = needAlts ? api(`/api/ep-alts/${opts.sid}/${opts.season}/${opts.rawN ?? opts.epn}`).catch(() => null) : Promise.resolve(opts._alts || opts.alts || null);
     await closeDone;
     if (my !== openGen) return;
-    o = opts; credits = null; creditsEnd = null; creditsMixed = false; hasPostCredits = false; skipped = new Set(); userDismissed = new Set(); creditsDismissed = false; clearUndoSkip(); stalls = []; watchedSecs = 0; watchedAt = 0; offset = opts.resume > 5 ? opts.resume : 0; duration = opts.duration || 0; audio = 0; probe = null; historySent = false; nextShown = false; prespoolSent = false; nextSubPrewarmed = false; clearScenePolls();
+    o = opts; lastDispMatchKey = ''; credits = null; creditsEnd = null; creditsMixed = false; hasPostCredits = false; skipped = new Set(); userDismissed = new Set(); creditsDismissed = false; clearUndoSkip(); stalls = []; watchedSecs = 0; watchedAt = 0; offset = opts.resume > 5 ? opts.resume : 0; duration = opts.duration || 0; audio = 0; probe = null; historySent = false; nextShown = false; prespoolSent = false; nextSubPrewarmed = false; clearScenePolls();
     subSel = -1; subTrack = null; clearInterval(subTimer); clearAiSubJob(); clearDvrTimer(); dvrRec = null;
     AssSub.destroy(); AssSub.clearSessionFonts();
     abrAutoTier = null; abrStalls = []; clearTimeout(abrWaitTimer); abrWaitTimer = null; abrCountedThisStall = false;
@@ -9306,9 +9334,12 @@ const Player = (() => {
     AssSub.destroy();
     if (shellActive) {
       shellActive = false;
+      stopShellHeartbeat(true);
       stopShellObs();
       SHELL?.send?.({ cmd: 'stop' });
       setShellVideoMode(false);
+    } else {
+      stopShellHeartbeat(false);
     }
     syncWakeLock(false);
     Mse.destroy();
@@ -9504,9 +9535,12 @@ const Player = (() => {
     try { if (navigator.mediaSession) navigator.mediaSession.playbackState = 'none'; } catch {}
     if (shellActive) {
       shellActive = false;
+      stopShellHeartbeat(true);
       stopShellObs();
       SHELL?.send?.({ cmd: 'stop' });
       setShellVideoMode(false);
+    } else {
+      stopShellHeartbeat(false);
     }
     Mse.destroy();
     clearScenePolls();
@@ -9531,7 +9565,7 @@ const Player = (() => {
     if (video) { video.style.filter = ''; video.removeAttribute('src'); video.load(); }
     const vSh = $('#pVideoShell', el); if (vSh) vSh.style.filter = '';
     touchBright = 1;
-    o = null; ui = {}; dispSettlePromise = null; lastWakeArmAt = 0; clearTimeout(stallTimer2); stallAt = 0;
+    o = null; ui = {}; dispSettlePromise = null; lastDispMatchKey = ''; lastWakeArmAt = 0; clearTimeout(stallTimer2); stallAt = 0;
     await post('/api/stop', { pg: PAGE_ID, keepPre: !!switching }).catch(() => {});
     if (!switching) {
       if (closingDetailKey) invalidateCache('/api/home', '/api/anime', '/api/docs', '/api/mylist', closingDetailKey);
@@ -9588,6 +9622,13 @@ const Player = (() => {
       started = true; spin(false); clearTimeout(stallTimer); clearTimeout(stallTimer2);
       if (!reportedStart) { reportedStart = true; report('start', { ms: Math.round(performance.now() - loadT) }); }
       syncWakeLock(!shellState.paused);
+    }
+    if (!shellState.paused && started) {
+      clearTimeout(saverTimer);
+      Saver.hide();
+      Saver.touch();
+    } else if (shellState.paused) {
+      pausedSaver();
     }
     const pb = ui.pPlay || $('#pPlay', el);
     if (pb) pb.innerHTML = shellState.paused ? I.play : I.pause;
@@ -10009,7 +10050,7 @@ const Player = (() => {
     };
   }
 
-  return { open, close, back, cmd, snapshot, cycleSubs, syncSubStyle: applySubStyle, minimize: minimizeToCorner, expand: expandFromMini, isMinimized: () => miniFloat, _dbg: () => ({ ai, mse: mseActive, liveBufSecs, liveBehind, attempts: attempts.map((a) => a.id + (a.tx ? 'tx' : '') + (a.alt ? 'alt' : '')), src: video?.src }) };
+  return { open, close, back, cmd, snapshot, cycleSubs, syncSubStyle: applySubStyle, minimize: minimizeToCorner, expand: expandFromMini, isMinimized: () => miniFloat, isPlaying: isActivelyPlaying, _dbg: () => ({ ai, mse: mseActive, liveBufSecs, liveBehind, attempts: attempts.map((a) => a.id + (a.tx ? 'tx' : '') + (a.alt ? 'alt' : '')), src: video?.src }) };
 })();
 
 // OLED care: a black screen with a dim drifting clock after a while with nothing moving.
@@ -10031,7 +10072,7 @@ const Saver = (() => {
     if (!force && idleT && (now - lastArm) < 2000) return;
     lastArm = now;
     clearTimeout(idleT);
-    idleT = setTimeout(() => { const v = $('#player video'); if (!v || v.paused) show(); }, 300000);
+    idleT = setTimeout(() => { if (!Player.isPlaying()) show(); }, 300000);
   };
   document.addEventListener('keydown', (e) => {
     if (hide()) { e.preventDefault(); e.stopImmediatePropagation(); }

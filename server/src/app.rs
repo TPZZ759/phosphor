@@ -80,11 +80,20 @@ pub struct App {
     pub lens: crate::lens::LensCache,
     /// stream request generation (newest wins)
     pub stream_gen: std::sync::atomic::AtomicU64,
+    /// Unified native desktop shell active playback deadline (epoch ms).
+    pub shell_playing_until: std::sync::atomic::AtomicI64,
 }
 
 impl App {
     pub fn catalog(&self) -> Arc<Catalog> { self.cat.read().unwrap().clone() }
     pub fn ready(&self) -> bool { self.catalog().loaded_at > 0 }
+    pub fn is_shell_playing(&self) -> bool {
+        self.shell_playing_until.load(Ordering::Relaxed) > now_ms()
+    }
+    pub fn set_shell_playing(&self, playing: bool) {
+        let deadline = if playing { now_ms() + 45_000 } else { 0 };
+        self.shell_playing_until.store(deadline, Ordering::Relaxed);
+    }
     pub fn port(&self) -> u16 {
         crate::util::env_any(&["PHOSPHOR_PORT", "TV_PORT"])
             .and_then(|p| p.parse::<u16>().ok())

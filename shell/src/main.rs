@@ -62,6 +62,9 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -125,6 +128,35 @@ struct ShellState {
     tracking_mouse_leave: Cell<bool>,
     nav_retries: Cell<u32>,
     fullscreen: RefCell<FullscreenState>,
+    arrow_cursor: HCURSOR,
+    wake_lock_active: Cell<bool>,
+}
+
+fn apply_valid_cursor(state: &ShellState, cursor: HCURSOR) {
+    let c = if cursor.is_invalid() {
+        state.arrow_cursor
+    } else {
+        cursor
+    };
+    if !c.is_invalid() {
+        unsafe {
+            let _ = SetCursor(Some(c));
+        }
+    }
+}
+
+fn set_display_wake_lock(state: &ShellState, active: bool) {
+    if state.wake_lock_active.get() == active {
+        return;
+    }
+    state.wake_lock_active.set(active);
+    unsafe {
+        let _ = SetThreadExecutionState(if active {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        });
+    }
 }
 
 fn load_app_icons(hinstance: HMODULE, dir: &Path) -> (HICON, HICON) {
@@ -514,13 +546,13 @@ fn init_webview2(state_rc: Rc<ShellState>) {
                                         let mut cursor = HCURSOR::default();
                                         if let Some(cc) = sender {
                                             if cc.Cursor(&mut cursor).is_ok() {
-                                                let _ = SetCursor(Some(cursor));
+                                                apply_valid_cursor(&state_for_cursor, cursor);
                                             }
                                         } else if let Some(cc) =
                                             state_for_cursor.composition_controller.borrow().as_ref()
                                         {
                                             if cc.Cursor(&mut cursor).is_ok() {
-                                                let _ = SetCursor(Some(cursor));
+                                                apply_valid_cursor(&state_for_cursor, cursor);
                                             }
                                         }
                                         Ok(())
@@ -669,6 +701,7 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_APP_MPV_STATE => {
+            set_display_wake_lock(state, state.mpv.is_actively_playing());
             if let Some(wv) = state.webview.borrow().as_ref() {
                 if let Some(json_str) = state.mpv.take_latest_state() {
                     let wide = HSTRING::from(json_str);
@@ -678,12 +711,14 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            set_display_wake_lock(state, false);
             state.mpv.shutdown();
             let _ = SetWindowLongPtrW(state.overlay_hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(state.overlay_hwnd);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
+            set_display_wake_lock(state, false);
             state.mpv.shutdown();
             PostQuitMessage(0);
             LRESULT(0)
@@ -721,13 +756,12 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_SETCURSOR => {
             let hit = (lparam.0 & 0xFFFF) as u32;
             if hit == HTCLIENT {
+                let mut cursor = HCURSOR::default();
                 if let Some(cc) = state.composition_controller.borrow().as_ref() {
-                    let mut cursor = HCURSOR::default();
-                    if cc.Cursor(&mut cursor).is_ok() {
-                        let _ = SetCursor(Some(cursor));
-                        return LRESULT(1);
-                    }
+                    let _ = cc.Cursor(&mut cursor);
                 }
+                apply_valid_cursor(state, cursor);
+                return LRESULT(1);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -897,6 +931,7 @@ fn main() -> windows::core::Result<()> {
     ensure_local_server(&dir, port);
 
     let hinstance = unsafe { GetModuleHandleW(None)? };
+    let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
     let (icon_big, icon_small) = load_app_icons(hinstance, &dir);
     let class_name = w!("PhosphorTvShellWindow");
     let child_class_name = w!("PhosphorTvShellVideoHost");
@@ -1068,6 +1103,8 @@ fn main() -> windows::core::Result<()> {
         tracking_mouse_leave: Cell::new(false),
         nav_retries: Cell::new(0),
         fullscreen: RefCell::new(FullscreenState::default()),
+        arrow_cursor,
+        wake_lock_active: Cell::new(false),
     });
 
     let state_ptr = Rc::as_ptr(&state) as isize;
