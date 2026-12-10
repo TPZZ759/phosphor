@@ -10,7 +10,7 @@ pub fn notify_all(app: &App, kind: &str, title: &str, body: &str, link: &str, ac
 use app::App;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -181,6 +181,176 @@ fn ja_bytes(b: bytes::Bytes) -> Response {
     )
         .into_response()
 }
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("gzip")))
+}
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| {
+            let clean = t.trim().trim_start_matches("W/");
+            clean == "*" || clean == etag
+        }))
+}
+fn ja_memo(headers: &HeaderMap, entry: Arc<app::MemoEntry>) -> Response {
+    if etag_matches(headers, &entry.etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, entry.etag.as_str()),
+                (header::CACHE_CONTROL, "no-cache"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+        )
+            .into_response();
+    }
+    if accepts_gzip(headers) && !entry.gzip.is_empty() {
+        return (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "Accept-Encoding"),
+                (header::ETAG, entry.etag.as_str()),
+            ],
+            entry.gzip.clone(),
+        )
+            .into_response();
+    }
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::VARY, "Accept-Encoding"),
+            (header::ETAG, entry.etag.as_str()),
+        ],
+        entry.bytes.clone(),
+    )
+        .into_response()
+}
+
+struct CachedStaticFile {
+    mtime_ms: i64,
+    mime: &'static str,
+    bytes: bytes::Bytes,
+    gzip: bytes::Bytes,
+    etag: String,
+}
+
+fn static_mime(ext: &str) -> Option<&'static str> {
+    match ext {
+        "html" => Some("text/html; charset=utf-8"),
+        "js" | "mjs" => Some("application/javascript; charset=utf-8"),
+        "css" => Some("text/css; charset=utf-8"),
+        "svg" => Some("image/svg+xml"),
+        "json" => Some("application/json; charset=utf-8"),
+        "png" => Some("image/png"),
+        "ico" => Some("image/x-icon"),
+        "wasm" => Some("application/wasm"),
+        _ => None,
+    }
+}
+
+async fn static_cache_middleware(State(app): A, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
+        return next.run(req).await;
+    }
+    let raw_path = req.uri().path();
+    let rel = if raw_path == "/" { "index.html" } else { raw_path.trim_start_matches('/') };
+    if rel.is_empty() || rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
+        return next.run(req).await;
+    }
+    let full = app.public.join(rel);
+    let ext = full
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let Some(mime) = static_mime(&ext) else {
+        return next.run(req).await;
+    };
+    let Ok(meta) = std::fs::metadata(&full) else {
+        return next.run(req).await;
+    };
+    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+        return next.run(req).await;
+    }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    static STATIC_CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<std::path::PathBuf, Arc<CachedStaticFile>>>> =
+        std::sync::OnceLock::new();
+    let cache = STATIC_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    let cached = {
+        let rd = cache.read().unwrap();
+        rd.get(&full).filter(|e| e.mtime_ms == mtime_ms).cloned()
+    };
+    let entry = match cached {
+        Some(e) => e,
+        None => {
+            let Ok(raw_vec) = std::fs::read(&full) else {
+                return next.run(req).await;
+            };
+            let bytes: bytes::Bytes = raw_vec.into();
+            let etag = app::fnv1a_etag(&bytes);
+            let gzip = if matches!(ext.as_str(), "html" | "js" | "mjs" | "css" | "svg" | "json" | "wasm") {
+                app::gzip_fast(&bytes)
+            } else {
+                bytes::Bytes::new()
+            };
+            let built = Arc::new(CachedStaticFile { mtime_ms, mime, bytes, gzip, etag });
+            cache.write().unwrap().insert(full, built.clone());
+            built
+        }
+    };
+
+    let q = req.uri().query().unwrap_or("");
+    let versioned = q.starts_with("v=") || q.contains("&v=");
+    let cc = if versioned {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let headers = req.headers();
+    if etag_matches(headers, &entry.etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, entry.etag.as_str()),
+                (header::CACHE_CONTROL, cc),
+                (header::VARY, "Accept-Encoding"),
+            ],
+        )
+            .into_response();
+    }
+    let use_gzip = accepts_gzip(headers) && !entry.gzip.is_empty();
+    let body = if method == axum::http::Method::HEAD {
+        axum::body::Body::empty()
+    } else if use_gzip {
+        axum::body::Body::from(entry.gzip.clone())
+    } else {
+        axum::body::Body::from(entry.bytes.clone())
+    };
+    let mut rb = axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, entry.mime)
+        .header(header::CACHE_CONTROL, cc)
+        .header(header::VARY, "Accept-Encoding")
+        .header(header::ETAG, entry.etag.as_str());
+    if use_gzip {
+        rb = rb.header(header::CONTENT_ENCODING, "gzip");
+    }
+    rb.body(body).unwrap()
+}
 
 #[derive(Clone, Copy)]
 struct Compressible;
@@ -251,8 +421,9 @@ async fn main() {
         prewarm_running: Default::default(), prewarm_pending: Default::default(), epg: Default::default(),
         syncing: Default::default(), sync_error: Default::default(), stream: stream::Streamer::new(&data), fixtures: Default::default(),
         omdb: extras::Omdb::new(data.join("omdb.json")), kw_cache: Default::default(), acct: Default::default(), events_raw: Default::default(),
-        net_idx: Default::default(), xinfo: Default::default(), xinfo_inflight: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), scene: scene::SceneEngine::new(&data), lens: lens::LensCache::new(&data), http, cfg, data,
+        net_idx: Default::default(), xinfo: Default::default(), xinfo_neg: Default::default(), xinfo_dirty: Default::default(), xinfo_inflight: Default::default(), tri: Default::default(), skips: intro::Skips::new(&data), skipdb: skipdb::SkipDb::new(&data), remote: remote::Remote::new(), jobs: Default::default(), cast: Default::default(), display: display::DisplayCtl::load(&data), stream_gen: Default::default(), mpv: mpv::Mpv::new(), dubs: anime::DubCache::load(&data), scene: scene::SceneEngine::new(&data), lens: lens::LensCache::new(&data), http, cfg, data,
     });
+    app.load_xinfo();
     load_page_cache(&app);
 
     tokio::spawn(startup(app.clone()));
@@ -337,7 +508,9 @@ fn build_app_router(app: Arc<App>) -> Router {
         .route("/api/probe/{kind}/{id}", get(probe)).route("/api/skips/stats", get(skips_stats)).route("/api/skips/resolve", get(skips_resolve)).route("/api/health", post(health)).route("/api/health/reset", post(health_reset)).route("/api/syshealth", get(sys_health)).route("/api/pick", post(pick)).route("/api/guide", get(guide::guide)).route("/api/tonight", get(guide::tonight)).route("/api/import/letterboxd", post(sync::letterboxd)).route("/api/import/status", get(sync::import_status)).route("/api/trakt", get(sync::trakt_info)).route("/api/trakt/connect", post(sync::trakt_connect)).route("/api/trakt/disconnect", post(sync::trakt_disconnect)).route("/api/trakt/sync", post(sync::trakt_sync)).route("/api/cast/devices", get(cast::devices)).route("/api/cast/start", post(cast::start)).route("/api/cast/control", post(cast::control)).route("/api/cast/status", get(cast::status)).route("/api/remote", get(remote::info).post(remote::set)).route("/api/remote/device/{id}", delete(remote::revoke)).route("/api/remote/events", get(remote::events)).route("/api/remote/state", post(remote::tv_state)).route("/api/remote/send", post(remote::send_local)).route("/api/pwa/info", get(remote::pwa_info)).route("/api/pwa/config", post(remote::pwa_config)).route("/api/ep-alts/{sid}/{season}/{n}", get(ep_alts)).route("/api/display", get(display::info)).route("/api/display/match", post(display::matcher)).route("/api/display/restore", post(display::restore_route)).route("/api/mpv", get(mpv::info)).route("/api/mpv/play", post(mpv::play)).route("/api/mpv/stop", post(mpv::stop)).route("/api/mpv/control", post(mpv::control_route)).route("/api/mpv/install", post(mpv::install)).route("/stream/{kind}/{id}", get(stream_route)).route("/spool/{gen}", get(spool::serve)).route("/livebuf/{gen}", get(livebuf::serve)).route("/api/stop", post(stop)).route("/api/streamstats", get(stream_stats))
         .layer(middleware::from_fn(localhost_guard))
         .with_state(app.clone());
-    let static_files = tower_http::services::ServeDir::new(&app.public).fallback(tower_http::services::ServeFile::new(app.public.join("index.html")));
+    let static_files = Router::new()
+        .fallback_service(tower_http::services::ServeDir::new(&app.public).fallback(tower_http::services::ServeFile::new(app.public.join("index.html"))))
+        .layer(middleware::from_fn_with_state(app.clone(), static_cache_middleware));
     // no-cache: the browser revalidates (cheap 304s), so front-end updates always load.
     api
         .fallback_service(static_files)
@@ -362,6 +535,7 @@ async fn shutdown_route(State(app): A) -> Response {
         a.stream.flush_probes();
         a.omdb.flush();
         a.skips.flush();
+        a.flush_xinfo();
         if !a.meta.read().unwrap().is_empty() {
             a.save_meta_blocking();
         }
@@ -394,10 +568,11 @@ async fn startup(app: Arc<App>) {
         let data = app.data.clone();
         let _ = tokio::task::spawn_blocking(move || extsubs::cleanup_temp_files(&data)).await;
     }
-    // Eagerly populate serverTimezone on startup so catch-up timeshift URLs use the exact provider TZ immediately.
+    // Benchmark configured provider servers & auto-select lowest-RTT healthy server on startup.
     if !app.xc.base().is_empty() && !app.cfg.str("username").is_empty() {
         let a = app.clone();
         tokio::spawn(async move {
+            let _ = a.xc.benchmark_servers().await;
             let _ = a.account(false).await;
         });
     }
@@ -422,6 +597,7 @@ async fn after_catalog(app: Arc<App>) {
     { let a = app.clone(); tokio::task::spawn_blocking(move || sports::load_epg(&a)).await.ok(); }
     tokio::spawn(extra_guide(app.clone()));
     *app.tri.write().unwrap() = None; app.net_idx.lock().unwrap().clear(); app.clear_sports_cache(); app.memo.expire();
+    app.memo.remove_prefix("home:"); app.memo.remove_prefix("browse:");
     let port = app.port();
     // Run quality-upgrade checks BEFORE check_wanted clears satisfied entries from state["wanted"],
     // so Quality Upgrade alerts preserve `wanted: true`.
@@ -556,7 +732,8 @@ async fn prewarm(app: Arc<App>) {
 }
 fn spawn_loops(app: Arc<App>) {
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(1)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || b.state.flush()).await; } });
-    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(10)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || { b.tmdb.flush(); b.skipdb.save_if_dirty(false); b.stream.flush_probes(); b.omdb.flush_if_dirty(); }).await; } });
+    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(10)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || { b.tmdb.flush(); b.skipdb.save_if_dirty(false); b.stream.flush_probes(); b.omdb.flush_if_dirty(); b.flush_xinfo(); }).await; } });
+    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await; if !a.stream.is_active() && !mpv::running(&a) && !livebuf::is_active() && !spool::is_connected() { let _ = a.xc.benchmark_servers().await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(600)).await; if !a.stream.is_active() && !mpv::running(&a) && !livebuf::is_active() && !spool::is_connected() { prewarm(a.clone()).await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(60)).await; if a.ready() { fixtures::alerts(&a).await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(30)).await; reminders_tick(&a); } });
@@ -684,7 +861,8 @@ async fn settings_get(State(app): A) -> Response {
         "llmModel": app.cfg.str("llmModel"),
         "geminiKeySet": !app.cfg.str("geminiKey").trim().is_empty(),
         "servers": app.cfg.get("servers"),
-        "active": app.xc.base()
+        "active": app.xc.base(),
+        "serverBenchmarks": app.xc.server_benchmarks()
     }))
 }
 async fn settings_post(State(app): A, Json(b): Json<Value>) -> Response {
@@ -731,8 +909,12 @@ async fn settings_post(State(app): A, Json(b): Json<Value>) -> Response {
 async fn sync_now(State(app): A) -> Response { tokio::spawn(sync(app.clone())); j(json!({ "ok": true })) }
 
 // ---------------------------------------------------------------- pages
-async fn hero(State(app): A) -> Response { if let Some(r) = not_ready(&app) { return r; } ja_bytes(app.memo_bytes("hero", 30 * 60_000, rec::hero).await) }
-async fn home(State(app): A) -> Response { if let Some(r) = not_ready(&app) { return r; } j(rec::home(&app).await) }
+async fn hero(State(app): A, headers: HeaderMap) -> Response { if let Some(r) = not_ready(&app) { return r; } ja_memo(&headers, app.memo_entry("hero", 30 * 60_000, rec::hero).await) }
+async fn home(State(app): A, headers: HeaderMap) -> Response {
+    if let Some(r) = not_ready(&app) { return r; }
+    let entry = app.memo_entry("home:final", 15_000, |a| async move { rec::home(&a).await }).await;
+    ja_memo(&headers, entry)
+}
 async fn for_you_page(State(app): A, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
     let limit = q.get("limit").and_then(|x| x.parse::<usize>().ok()).unwrap_or(40).clamp(1, 80);
@@ -1378,11 +1560,29 @@ async fn concierge_route(State(app): A, Json(b): Json<Value>) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
     j(discover::concierge(app, b).await)
 }
-async fn browse(State(app): A, Query(q): Q) -> Response {
+async fn browse(State(app): A, headers: HeaderMap, Query(q): Q) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
-    let a = app.clone();
-    let v = tokio::task::spawn_blocking(move || discover::browse(&a, &q)).await.unwrap_or_default();
-    j(v)
+    let mut pairs: Vec<(&String, &String)> = q.iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)));
+    let key = format!(
+        "browse:{}",
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&")
+    );
+    let entry = app
+        .memo_entry(&key, 180_000, move |a| {
+            let q = q.clone();
+            async move {
+                tokio::task::spawn_blocking(move || discover::browse(&a, &q))
+                    .await
+                    .unwrap_or_default()
+            }
+        })
+        .await;
+    ja_memo(&headers, entry)
 }
 async fn genres() -> Response {
     let m = |g: &[(i64, &str)]| Value::Object(g.iter().map(|(k, v)| (k.to_string(), json!(v))).collect());
@@ -1443,7 +1643,7 @@ async fn watched(State(app): A, Json(b): Json<Value>) -> Response {
     let k = format!("{}:{}", s(&b["mt"]), s(&b["tmdb"]));
     app.state.with(|st| if b["on"].as_bool().unwrap_or(false) { st["watched"][&k] = json!({ "t": now_ms(), "title": b["title"] }); } else if let Some(m) = st["watched"].as_object_mut() { m.remove(&k); });
     sync::push(&app, if b["on"].as_bool().unwrap_or(false) { "history" } else { "unhistory" }, sync::ids_body(&s(&b["mt"]), &s(&b["tmdb"])));
-    app.state.save(); app.memo.expire_prefix("curated"); app.memo.expire_prefix("foryou"); app.memo.expire_prefix("dna"); app.memo.expire_prefix("showcase"); app.memo.expire_prefix("specials"); app.memo.expire_prefix("marathons"); j(json!({ "ok": true }))
+    app.state.save(); app.memo.expire_prefix("curated"); app.memo.expire_prefix("foryou"); app.memo.expire_prefix("dna"); app.memo.expire_prefix("showcase"); app.memo.expire_prefix("specials"); app.memo.expire_prefix("marathons"); app.memo.remove_prefix("home:"); app.memo.remove_prefix("browse:"); j(json!({ "ok": true }))
 }
 async fn episodes_watched(State(app): A, Json(b): Json<Value>) -> Response {
     let on = b["on"].as_bool().unwrap_or(false);
@@ -1468,7 +1668,7 @@ async fn episodes_watched(State(app): A, Json(b): Json<Value>) -> Response {
             sync::push(&app, if on { "history" } else { "unhistory" }, body);
         }
     }
-    app.state.save(); app.memo.expire_prefix("dna"); app.memo.expire_prefix("radar"); app.memo.expire_prefix("foryou"); app.memo.expire_prefix("marathons"); j(json!({ "ok": true }))
+    app.state.save(); app.memo.expire_prefix("dna"); app.memo.expire_prefix("radar"); app.memo.expire_prefix("foryou"); app.memo.expire_prefix("marathons"); app.memo.remove_prefix("home:"); j(json!({ "ok": true }))
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1531,9 +1731,11 @@ async fn prefs_post(State(app): A, Json(b): Json<Value>) -> Response {
     let ch = app.state.with(|st| apply_prefs_update(&mut st["prefs"], &b));
     app.state.save();
     if ch.catalog_filter {
-        for p in ["hero", "home-shared", "movies", "series", "curated", "foryou", "anime", "docs", "showcase", "specials", "dna", "marathons"] {
+        for p in ["hero", "home-shared", "home:", "browse:", "movies", "series", "curated", "foryou", "anime", "docs", "showcase", "specials", "dna", "marathons"] {
             app.memo.remove_prefix(p);
         }
+    } else if ch.skip_filler || ch.ufc_spoiler {
+        app.memo.remove_prefix("home:");
     }
     if ch.skip_filler {
         app.memo.remove_prefix("anime");
@@ -1669,6 +1871,7 @@ async fn sys_health(State(app): A) -> Response {
         "whisper": whisper,
         "dubs": anime::dub_stats(&app),
         "probes": app.stream.probe_count(),
+        "serverBenchmarks": app.xc.server_benchmarks(),
         "health": { "tracked": total_health, "penalised": bad_streams }
     }))
 }
@@ -1682,7 +1885,7 @@ async fn saved_rows(State(app): A, Json(b): Json<Value>) -> Response {
             }
         }
     });
-    app.state.save(); j(json!({ "ok": true, "savedRows": app.state.read(|st| st["savedRows"].clone()) }))
+    app.state.save(); app.memo.remove_prefix("home:"); j(json!({ "ok": true, "savedRows": app.state.read(|st| st["savedRows"].clone()) }))
 }
 
 // ---------------------------------------------------------------- sports
@@ -1763,7 +1966,7 @@ async fn rate(State(app): A, Json(b): Json<Value>) -> Response {
     app.state.with(|st| if v == 0 { if let Some(m) = st["ratings"].as_object_mut() { m.remove(&k); } } else { st["ratings"][&k] = json!({ "v": if v > 0 { 1 } else { -1 }, "title": b["title"], "t": now_ms() }); });
     { let mut body = sync::ids_body(&s(&b["mt"]), &s(&b["tmdb"])); if v != 0 { for k in ["movies", "shows"] { if let Some(x) = body[k].get_mut(0) { x["rating"] = json!(if v > 0 { 8 } else { 3 }); } } } sync::push(&app, if v == 0 { "unrate" } else { "rate" }, body); }
     app.state.save();
-    for p in ["foryou", "curated", "dna", "marathons", "home-shared"] {
+    for p in ["foryou", "curated", "dna", "marathons", "home-shared", "home:"] {
         app.memo.expire_prefix(p);
     }
     j(json!({ "ok": true }))
@@ -1812,7 +2015,7 @@ async fn prewarm_play_route(State(app): A, Json(b): Json<Value>) -> Response {
     let ts = now_ms();
     loop {
         let prev = LAST_PREWARM_PLAY_MS.load(SeqCst);
-        if ts - prev < 2000 {
+        if ts - prev < 800 {
             return j(json!({ "ok": true, "started": false }));
         }
         if LAST_PREWARM_PLAY_MS
@@ -1848,17 +2051,38 @@ async fn shell_stream_route(State(app): A, Json(b): Json<Value>) -> Response {
         "series" | "s" | "e" => "series",
         _ => "movie",
     };
-    let id = s(&b["id"]).trim().to_string();
+    let mut id = s(&b["id"]).trim().to_string();
     if id.is_empty() || id == "0" || !id.chars().all(|c| c.is_ascii_digit()) {
         return err(400, "missing id");
     }
     if kind == "catchup" {
         return j(json!({ "ok": false }));
     }
-    let ext = b["ext"]
+    let mut ext = b["ext"]
         .as_str()
         .map(|x| x.trim().to_string())
         .filter(|x| !x.is_empty() && x.len() <= 8 && x.chars().all(|c| c.is_ascii_alphanumeric()));
+    let sid = util::i(&b["sid"]);
+    let season = b["season"].as_i64().unwrap_or(-1);
+    let epn = b["epn"].as_i64().or_else(|| b["n"].as_i64()).unwrap_or(0);
+    let mut best_alt = Value::Null;
+    let mut extra_alts: Vec<Value> = Vec::new();
+    if kind == "series" && b["resolveAlts"].as_bool().unwrap_or(false) && sid > 0 && season >= 0 && epn > 0 {
+        let mut alts = resolve_ep_alts_vec(&app, sid, season, epn).await;
+        if !alts.is_empty() {
+            let best = alts.remove(0);
+            let bid = util::i(&best["id"]);
+            if bid > 0 {
+                id = bid.to_string();
+                let bext = s(&best["ext"]);
+                if !bext.is_empty() && bext.len() <= 8 && bext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    ext = Some(bext);
+                }
+                best_alt = best;
+                extra_alts = alts;
+            }
+        }
+    }
     let dur = b["dur"].as_f64().unwrap_or(0.0);
     let url = upstream(&app, kind, &id, ext.as_ref(), false);
     if url.is_empty() || was_recently_failed(&url) {
@@ -1886,7 +2110,29 @@ async fn shell_stream_route(State(app): A, Json(b): Json<Value>) -> Response {
         if dur > 60.0 {
             spool::set_duration(&url, dur);
         }
-        return j(json!({ "ok": true, "url": u, "isDirectCopy": true }));
+        let cached_probe = app.stream.probe_cached(&url);
+        let sub_key = format!("{}:{id}", if kind == "series" { "e" } else { "m" });
+        let cached_sub = extsubs::cached_info(&app, &sub_key);
+        let cached_ass = extsubs::cached_ass(&app, &sub_key);
+        let mut resp = json!({
+            "ok": true,
+            "url": u,
+            "isDirectCopy": true,
+            "resolvedId": id.parse::<i64>().unwrap_or(0),
+            "resolvedExt": ext.clone().unwrap_or_default(),
+            "cachedSub": cached_sub
+        });
+        if let Some(cp) = cached_probe {
+            resp["cachedProbe"] = cp;
+        }
+        if let Some(ass_url) = cached_ass {
+            resp["cachedSubAss"] = json!(ass_url);
+        }
+        if !best_alt.is_null() {
+            resp["bestAlt"] = best_alt;
+            resp["alts"] = json!(extra_alts);
+        }
+        return j(resp);
     }
     j(json!({ "ok": false }))
 }
@@ -2596,6 +2842,7 @@ async fn continue_remove(State(app): A, Json(b): Json<Value>) -> Response {
         if let Some(m) = st["cwPinned"].as_object_mut() { m.remove(&key); }
     });
     app.state.save();
+    app.memo.remove_prefix("home:");
     j(json!({ "ok": true, "items": rec::continue_watching(&app).await }))
 }
 async fn continue_restore(State(app): A, Json(b): Json<Value>) -> Response {
@@ -2606,6 +2853,7 @@ async fn continue_restore(State(app): A, Json(b): Json<Value>) -> Response {
         }
     });
     app.state.save();
+    app.memo.remove_prefix("home:");
     j(json!({ "ok": true, "items": rec::continue_watching(&app).await }))
 }
 async fn continue_pin(State(app): A, Json(b): Json<Value>) -> Response {
@@ -2618,6 +2866,7 @@ async fn continue_pin(State(app): A, Json(b): Json<Value>) -> Response {
         else if let Some(m) = st["cwPinned"].as_object_mut() { m.remove(&key); }
     });
     app.state.save();
+    app.memo.remove_prefix("home:");
     j(json!({ "ok": true, "items": rec::continue_watching(&app).await }))
 }
 async fn continue_done(State(app): A, Json(b): Json<Value>) -> Response {
@@ -2648,6 +2897,7 @@ async fn continue_done(State(app): A, Json(b): Json<Value>) -> Response {
     app.memo.expire_prefix("radar");
     app.memo.expire_prefix("showcase");
     app.memo.expire_prefix("marathons");
+    app.memo.remove_prefix("home:");
     j(json!({ "ok": true, "items": rec::continue_watching(&app).await }))
 }
 pub(crate) async fn progress(State(app): A, Json(b): Json<Value>) -> Response {
@@ -2665,6 +2915,7 @@ pub(crate) async fn progress(State(app): A, Json(b): Json<Value>) -> Response {
     });
     if b["historyKind"].is_string() { app.memo.expire_prefix("foryou"); app.memo.expire_prefix("dna"); app.memo.expire_prefix("marathons"); }
     if d > 0.0 && p / d >= util::COMPLETE_RATIO { sync::finished(&app, &key, &b["item"], &b["tmdb"]); app.memo.expire_prefix("dna"); app.memo.expire_prefix("radar"); app.memo.expire_prefix("marathons"); }
+    app.memo.remove_prefix("home:");
     app.state.save(); j(json!({ "ok": true }))
 }
 async fn list(State(app): A, Json(b): Json<Value>) -> Response {
@@ -2672,6 +2923,8 @@ async fn list(State(app): A, Json(b): Json<Value>) -> Response {
     app.state.with(|st| if on { st["list"][&key] = json!({ "item": b["item"], "t": now_ms() }); } else if let Some(m) = st["list"].as_object_mut() { m.remove(&key); });
     app.state.save();
     app.memo.remove_prefix("marathons");
+    app.memo.remove_prefix("home:");
+    app.memo.remove_prefix("browse:");
     if on { if let Some(sid) = key.strip_prefix("s:") { extras::follow(&app, sid, true, &b["item"]); } }
     j(json!({ "ok": true }))
 }
@@ -3575,12 +3828,15 @@ fn quality_score(v: &Value, pref4k: bool, pro: bool, hdr_pref: bool) -> f64 {
     let native_bonus = if !is_sub_mkt { 0.6 } else { 0.0 };
     let codec_bonus = if probed && h >= 1000.0 && matches!(q["codec"].as_str().unwrap_or(""), "hevc" | "av1") { 0.4 } else { 0.0 };
     let audio_bonus = if q["ch"].as_i64().unwrap_or(0) >= 6 { 1.2 } else { 0.0 };
-    tier * 10.0 + hdr * 3.0 + cat_boost + native_bonus + codec_bonus + audio_bonus + (q["kbps"].as_f64().unwrap_or(0.0) / 8_000.0).min(5.0)
+    // At equal picture quality, fast-start MKV (byte-0 headers) beats slow moov-at-EOF MP4 without ever outranking higher res/HDR/bitrate
+    let mkv_bonus = if v["ext"].as_str().is_some_and(|e| e.eq_ignore_ascii_case("mkv")) { 0.35 } else { 0.0 };
+    tier * 10.0 + hdr * 3.0 + cat_boost + native_bonus + codec_bonus + audio_bonus + (q["kbps"].as_f64().unwrap_or(0.0) / 8_000.0).min(5.0) + mkv_bonus
 }
 /// Best first: healthiest, then best picture (default; gigabit) or 1080p HD first if the viewer turned 4K off.
 fn rank_sources(app: &App, v: &mut [Value]) {
     let pref4k = app.state.read(|st| st["prefs"]["prefer4k"].as_bool().unwrap_or(true));
-    let pro = mpv::find(app).is_some(); let hdr_pref = app.state.read(|st| st["prefs"]["preferHdr"].as_bool().unwrap_or(false));
+    let pro = mpv::find(app).is_some() || app.public.parent().is_some_and(|p| p.join("tv-shell.exe").is_file());
+    let hdr_pref = app.state.read(|st| st["prefs"]["preferHdr"].as_bool().unwrap_or(false));
     rank_sources_with(v, pref4k, pro, hdr_pref);
 }
 fn rank_sources_with(v: &mut [Value], pref4k: bool, pro: bool, hdr_pref: bool) {
@@ -3820,7 +4076,7 @@ fn apply_pick(app: &App, key: &str, v: &mut Vec<Value>) {
     apply_pick_val(&p, v);
 }
 /// The same episode in the show's other versions (other categories / 4K DV / Dolby Audio / clean sub-market 4K), best first.
-async fn resolve_ep_alts_vec(app: &App, sid: i64, season: i64, n: i64) -> Vec<Value> {
+async fn resolve_ep_alts_vec(app: &Arc<App>, sid: i64, season: i64, n: i64) -> Vec<Value> {
     let cat = app.catalog(); let Some(it) = cat.series_item(sid).cloned() else { return vec![] };
     let has_clean = !it.cam || it.variants.iter().any(|v| !v.cam);
     let mut specs = vec![(it.id, it.uhd, it.dv, it.bluray, it.dolby_audio, it.cam, false, it.cat.clone())];
@@ -3979,6 +4235,23 @@ mod quality_tests {
         ];
         rank_sources_with(&mut v, true, true, false);
         assert_eq!(v[0]["id"].as_i64(), Some(1904708), "proven 4K must stay #1 ahead of 1080p & Blu-Ray");
+    }
+
+    #[test]
+    fn fast_start_mkv_beats_mp4_at_equal_quality_never_outranking_4k() {
+        let mut equal_tier = vec![
+            json!({ "id": 1, "ext": "mp4", "uhd": false, "dv": false, "cam": false, "subMarket": false, "cat": "ENGLISH SERIES", "health": 0.0, "q": Value::Null }),
+            json!({ "id": 2, "ext": "mkv", "uhd": false, "dv": false, "cam": false, "subMarket": false, "cat": "ENGLISH SERIES", "health": 0.0, "q": Value::Null }),
+        ];
+        rank_sources_with(&mut equal_tier, true, true, false);
+        assert_eq!(equal_tier[0]["id"].as_i64(), Some(2), "MKV should win tie-breaker at equal quality");
+
+        let mut higher_res = vec![
+            json!({ "id": 10, "ext": "mkv", "uhd": false, "dv": false, "cam": false, "subMarket": false, "cat": "ENGLISH SERIES", "health": 0.0, "q": Value::Null }),
+            json!({ "id": 20, "ext": "mp4", "uhd": true, "dv": false, "cam": false, "subMarket": false, "cat": "ENGLISH SERIES 4K", "health": 0.0, "q": Value::Null }),
+        ];
+        rank_sources_with(&mut higher_res, true, true, false);
+        assert_eq!(higher_res[0]["id"].as_i64(), Some(20), "4K MP4 must still decisively beat 1080p MKV");
     }
 
     #[test]

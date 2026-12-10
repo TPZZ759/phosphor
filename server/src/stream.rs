@@ -1196,7 +1196,7 @@ impl Streamer {
             Some(l)
         };
         let src = local.unwrap_or_else(|| url.to_string());
-        let mut parsed = run_ffprobe_json(&src, ua, "1000000", "750000", lease.as_ref()).await;
+        let mut parsed = run_ffprobe_json(&src, ua, "512000", "500000", lease.as_ref()).await;
         if let Some(ref j) = parsed {
             let has_video = j["streams"]
                 .as_array()

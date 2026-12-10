@@ -159,6 +159,7 @@ static CUR: Mutex<Option<Arc<Spool>>> = Mutex::new(None);
 /// Secondary pre-spooled next episode (primed only after `CUR` reaches EOF & releases upstream).
 static PRE: Mutex<Option<Arc<Spool>>> = Mutex::new(None);
 static FAIL_HOOK: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
+static SPEED_HOOK: Mutex<Option<Arc<dyn Fn(&str, f64, u64) + Send + Sync>>> = Mutex::new(None);
 
 pub fn set_port(p: u16) {
     PORT.store(p, SeqCst);
@@ -168,11 +169,63 @@ pub fn set_fail_hook(hook: Arc<dyn Fn(&str) + Send + Sync>) {
     *FAIL_HOOK.lock().unwrap() = Some(hook);
 }
 
+pub fn set_speed_hook(hook: Arc<dyn Fn(&str, f64, u64) + Send + Sync>) {
+    *SPEED_HOOK.lock().unwrap() = Some(hook);
+}
+
 fn notify_stream_failed(url: &str) {
     let hook = FAIL_HOOK.lock().unwrap().clone();
     if let Some(f) = hook {
         f(url);
     }
+}
+
+fn notify_stream_speed(url: &str, mbps: f64, ttfb_ms: u64) {
+    let hook = SPEED_HOOK.lock().unwrap().clone();
+    if let Some(f) = hook {
+        f(url, mbps, ttfb_ms);
+    }
+}
+
+/// Detect MP4 containers whose `moov` atom sits after `mdat` (at EOF), so speculative/pre-spool
+/// warming can fetch the tail `moov` atom before `mpv` / `ffprobe` seeks there.
+pub fn mp4_needs_tail_moov(head: &[u8]) -> bool {
+    if head.len() < 12 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    let mut off = 0usize;
+    while off + 8 <= head.len() {
+        let size32 = u32::from_be_bytes([head[off], head[off + 1], head[off + 2], head[off + 3]]);
+        let box_type = &head[off + 4..off + 8];
+        if box_type == b"moov" {
+            return false;
+        }
+        if box_type == b"mdat" {
+            return true;
+        }
+        let step = if size32 == 1 {
+            if off + 16 > head.len() {
+                break;
+            }
+            let sz64 = u64::from_be_bytes([
+                head[off + 8], head[off + 9], head[off + 10], head[off + 11],
+                head[off + 12], head[off + 13], head[off + 14], head[off + 15],
+            ]);
+            usize::try_from(sz64).unwrap_or(usize::MAX)
+        } else if size32 == 0 {
+            break;
+        } else {
+            size32 as usize
+        };
+        if step < 8 {
+            break;
+        }
+        match off.checked_add(step) {
+            Some(next) if next > off => off = next,
+            _ => break,
+        }
+    }
+    false
 }
 
 struct Reader {
@@ -191,6 +244,8 @@ struct St {
     bitrate: f64, // bytes per second (file size / duration), once known
     prime: bool,  // fetch the start of the file (up to prime_bytes or EOF) before first reader joins
     prime_bytes: u64,
+    tail_primed: bool,
+    want_tail_prime: bool,
     refilling: bool, // high/low-water hysteresis: fill to cap_high, stay closed until ahead < cap_low
     connected: bool,
     upstream_pos: u64,
@@ -296,6 +351,17 @@ impl St {
                 return Some(f);
             }
             return None;
+        }
+        if self.want_tail_prime {
+            if let Some(tot) = self.total.filter(|&t| t > (8 << 20)) {
+                let tail_start = ((tot.saturating_sub(4 << 20)) / BLOCK) * BLOCK;
+                let f = self.frontier(tail_start);
+                if f < tot {
+                    return Some(f);
+                }
+            }
+            self.want_tail_prime = false;
+            self.tail_primed = true;
         }
         if self.prime {
             let goal_base = if self.prime_bytes > 0 { self.prime_bytes } else { PRIME_BYTES };
@@ -509,6 +575,10 @@ impl Spool {
         let mut backoff = 1000u64;
         let mut slot_errs = 0u32;
         let mut grace_since: Option<i64> = None;
+        let mut conn_opened_ms: i64 = 0;
+        let mut conn_ttfb_ms: u64 = 0;
+        let mut conn_bytes: u64 = 0;
+        let mut speed_reported = false;
 
         loop {
             if self.closed.load(SeqCst) {
@@ -535,7 +605,7 @@ impl Spool {
                 } else {
                     st.no_readers_since = 0;
                 }
-                let idle_limit = if st.prime { 45_000 } else { 15_000 };
+                let idle_limit = if st.prime || st.want_tail_prime { 45_000 } else { 15_000 };
                 let idle = st.no_readers_since > 0 && now - st.no_readers_since > idle_limit;
                 let at_end = st.total.map_or(false, |tot| st.upstream_pos >= tot);
                 (
@@ -647,6 +717,7 @@ impl Spool {
                     break;
                 }
 
+                let t_connect = now_ms();
                 let open_res = tokio::select! {
                     r = self.open(start) => Some(r),
                     _ = new_lease.cancelled() => None,
@@ -667,6 +738,10 @@ impl Spool {
                         lease = Some(new_lease);
                         backoff = 1000;
                         slot_errs = 0;
+                        conn_opened_ms = now_ms();
+                        conn_ttfb_ms = (conn_opened_ms - t_connect).max(0) as u64;
+                        conn_bytes = 0;
+                        speed_reported = false;
                         {
                             let mut st = self.st.lock().unwrap();
                             st.connected = true;
@@ -807,11 +882,41 @@ impl Spool {
                     }
                 }
                 ReadStep::Chunk(Ok(Some(Ok(chunk)))) => {
+                    conn_bytes += chunk.len() as u64;
+                    if !speed_reported && conn_bytes >= (8 << 20) {
+                        speed_reported = true;
+                        let elapsed_s = ((now_ms() - conn_opened_ms).max(50) as f64) / 1000.0;
+                        let mbps = (conn_bytes as f64 / (1024.0 * 1024.0)) / elapsed_s;
+                        notify_stream_speed(&self.url, mbps, conn_ttfb_ms);
+                    }
                     {
                         let mut st = self.st.lock().unwrap();
                         let p = st.upstream_pos;
                         st.store(p, &chunk);
                         st.upstream_pos += chunk.len() as u64;
+                        if !st.tail_primed
+                            && (self.is_pre.load(SeqCst) || self.speculative.load(SeqCst))
+                            && st.total.is_some_and(|t| t > (8 << 20))
+                            && st.blocks.get(&0).is_some_and(|b| b.len() >= 128 * 1024)
+                        {
+                            if let Some(b0) = st.blocks.get(&0) {
+                                if mp4_needs_tail_moov(b0) {
+                                    st.want_tail_prime = true;
+                                    st.prime = false;
+                                } else {
+                                    st.tail_primed = true;
+                                }
+                            }
+                        }
+                        if st.want_tail_prime {
+                            if let Some(tot) = st.total.filter(|&t| t > (8 << 20)) {
+                                let tail_start = ((tot.saturating_sub(4 << 20)) / BLOCK) * BLOCK;
+                                if st.frontier(tail_start) >= tot {
+                                    st.want_tail_prime = false;
+                                    st.tail_primed = true;
+                                }
+                            }
+                        }
                         if st.prime {
                             let goal_base = if st.prime_bytes > 0 { st.prime_bytes } else { PRIME_BYTES };
                             let goal = st.total.map_or(goal_base, |tot| goal_base.min(tot));
@@ -1679,6 +1784,31 @@ mod tests {
         assert_eq!(parse_content_range("äääää0-99/100"), None);
         assert!(parse_http_range("🔥🔥🔥=0-99", 1000).is_err());
         assert!(parse_http_range("äääää=0-99", 1000).is_err());
+    }
+
+    #[test]
+    fn detects_mp4_moov_at_eof_without_false_positives() {
+        let mut mp4_eof = Vec::new();
+        mp4_eof.extend_from_slice(&24u32.to_be_bytes());
+        mp4_eof.extend_from_slice(b"ftypmp42");
+        mp4_eof.extend_from_slice(&[0u8; 12]);
+        mp4_eof.extend_from_slice(&1024u32.to_be_bytes());
+        mp4_eof.extend_from_slice(b"mdat");
+        assert!(mp4_needs_tail_moov(&mp4_eof));
+
+        let mut mp4_fast = Vec::new();
+        mp4_fast.extend_from_slice(&24u32.to_be_bytes());
+        mp4_fast.extend_from_slice(b"ftypmp42");
+        mp4_fast.extend_from_slice(&[0u8; 12]);
+        mp4_fast.extend_from_slice(&64u32.to_be_bytes());
+        mp4_fast.extend_from_slice(b"moov");
+        mp4_fast.extend_from_slice(&[0u8; 56]);
+        mp4_fast.extend_from_slice(&1024u32.to_be_bytes());
+        mp4_fast.extend_from_slice(b"mdat");
+        assert!(!mp4_needs_tail_moov(&mp4_fast));
+
+        let mkv_ebml = [0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81, 0x01];
+        assert!(!mp4_needs_tail_moov(&mkv_ebml));
     }
 
     #[test]

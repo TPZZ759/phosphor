@@ -3,21 +3,32 @@ use crate::store::Config;
 use crate::util::{enc, i, now_ms, s};
 use futures_util::StreamExt;
 use serde::de::IgnoredAny;
+use serde::Serialize;
 use serde_json::Value;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ServerBench {
+    pub url: String,
+    pub ok: bool,
+    pub rtt_ms: u64,
+    pub stream_mbps: f64,
+    pub last_checked_ms: i64,
+}
 
 pub struct Xc {
     pub cfg: Arc<Config>,
     pub http: reqwest::Client,
     active: Arc<AtomicUsize>,
+    benches: Arc<Mutex<Vec<ServerBench>>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -124,17 +135,157 @@ fn rotate_stream_server(cfg: &Config, active: &AtomicUsize, failed_url: &str) {
     }
 }
 
+fn record_stream_perf_inner(
+    cfg: &Config,
+    active: &AtomicUsize,
+    benches: &Mutex<Vec<ServerBench>>,
+    stream_url: &str,
+    mbps: f64,
+    ttfb_ms: u64,
+) {
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return;
+    }
+    let servers = normalized_servers(cfg);
+    let Some(idx) = servers.iter().position(|s| stream_url.starts_with(s.as_str())) else {
+        return;
+    };
+    let should_rotate = {
+        let mut g = benches.lock().unwrap();
+        if g.is_empty() {
+            for s in &servers {
+                g.push(ServerBench {
+                    url: s.clone(),
+                    ok: true,
+                    rtt_ms: ttfb_ms,
+                    stream_mbps: 0.0,
+                    last_checked_ms: 0,
+                });
+            }
+        }
+        if let Some(entry) = g.iter_mut().find(|b| b.url == servers[idx]) {
+            entry.stream_mbps = if entry.stream_mbps > 0.0 {
+                (entry.stream_mbps * 0.6 + mbps * 0.4).max(0.01)
+            } else {
+                mbps
+            };
+            entry.ok = true;
+            entry.last_checked_ms = now_ms();
+        }
+        servers.len() >= 2
+            && mbps < 1.5
+            && g.iter()
+                .enumerate()
+                .any(|(i, b)| i != idx && b.ok && (b.stream_mbps == 0.0 || b.stream_mbps > mbps + 0.5))
+    };
+    if should_rotate {
+        let raw = active.load(Ordering::Relaxed);
+        let cur = raw % servers.len();
+        if cur == idx {
+            let next = (cur + 1) % servers.len();
+            if active
+                .compare_exchange(raw, next, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                println!(
+                    "[xc] slow stream ({mbps:.1} MB/s), rotating server {} -> {}",
+                    servers[cur], servers[next]
+                );
+            }
+        }
+    }
+}
+
 impl Xc {
     pub fn new(cfg: Arc<Config>, http: reqwest::Client) -> Self {
         let active = Arc::new(AtomicUsize::new(0));
+        let benches = Arc::new(Mutex::new(Vec::new()));
         let hook_cfg = cfg.clone();
         let hook_active = active.clone();
         let hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |failed_url: &str| {
             rotate_stream_server(&hook_cfg, &hook_active, failed_url);
         });
+        let spd_cfg = cfg.clone();
+        let spd_active = active.clone();
+        let spd_benches = benches.clone();
+        let spd_hook: Arc<dyn Fn(&str, f64, u64) + Send + Sync> =
+            Arc::new(move |stream_url: &str, mbps: f64, ttfb_ms: u64| {
+                record_stream_perf_inner(&spd_cfg, &spd_active, &spd_benches, stream_url, mbps, ttfb_ms);
+            });
         crate::spool::set_fail_hook(hook.clone());
+        crate::spool::set_speed_hook(spd_hook);
         crate::livebuf::set_fail_hook(hook);
-        Xc { cfg, http, active }
+        Xc { cfg, http, active, benches }
+    }
+    pub fn server_benchmarks(&self) -> Vec<ServerBench> {
+        self.benches.lock().unwrap().clone()
+    }
+    pub fn record_stream_perf(&self, url: &str, mbps: f64, ttfb_ms: u64) {
+        record_stream_perf_inner(&self.cfg, &self.active, &self.benches, url, mbps, ttfb_ms);
+    }
+    pub async fn benchmark_servers(&self) -> Vec<ServerBench> {
+        let servers = self.servers();
+        if servers.is_empty() {
+            return Vec::new();
+        }
+        let prev_map: std::collections::HashMap<String, f64> = self
+            .benches
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| (b.url.clone(), b.stream_mbps))
+            .collect();
+        let ua = self.ua();
+        let mut results: Vec<(usize, ServerBench)> = Vec::with_capacity(servers.len());
+        for (idx, srv) in servers.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let api_url = self.api_url(srv, "", "");
+            let prev_mbps = prev_map.get(srv).copied().unwrap_or(0.0);
+            let t0 = Instant::now();
+            let ok = matches!(
+                self.http
+                    .get(&api_url)
+                    .header("User-Agent", &ua)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await,
+                Ok(r) if r.status().is_success()
+            );
+            let rtt_ms = if ok { t0.elapsed().as_millis() as u64 } else { 9_999 };
+            results.push((
+                idx,
+                ServerBench {
+                    url: srv.clone(),
+                    ok,
+                    rtt_ms,
+                    stream_mbps: prev_mbps,
+                    last_checked_ms: now_ms(),
+                },
+            ));
+        }
+        let cur_idx = self.active.load(Ordering::Relaxed) % servers.len();
+        let cur_ok = results.get(cur_idx).is_some_and(|(_, b)| b.ok);
+        let cur_rtt = results.get(cur_idx).map(|(_, b)| b.rtt_ms).unwrap_or(9_999);
+        if let Some((best_idx, best_b)) = results
+            .iter()
+            .filter(|(_, b)| b.ok)
+            .min_by_key(|(_, b)| b.rtt_ms)
+        {
+            if !cur_ok || (*best_idx != cur_idx && best_b.rtt_ms.saturating_add(120) < cur_rtt) {
+                self.active.store(*best_idx, Ordering::Relaxed);
+                println!("[xc] fastest server: {} ({}ms)", best_b.url, best_b.rtt_ms);
+            } else {
+                println!(
+                    "[xc] server check: keeping {} ({}ms; best {}ms)",
+                    servers[cur_idx], cur_rtt, best_b.rtt_ms
+                );
+            }
+        }
+        let benches: Vec<ServerBench> = results.into_iter().map(|(_, b)| b).collect();
+        *self.benches.lock().unwrap() = benches.clone();
+        benches
     }
     fn servers(&self) -> Vec<String> { normalized_servers(&self.cfg) }
     pub fn base(&self) -> String {

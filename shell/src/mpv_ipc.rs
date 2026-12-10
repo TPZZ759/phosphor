@@ -277,11 +277,22 @@ impl MpvController {
         let spawn_res = Command::new(&mpv_exe)
             .args([
                 &wid_arg,
+                "--no-config",
+                "--load-scripts=no",
                 "--idle=yes",
                 "--vo=gpu-next",
                 "--gpu-api=d3d11",
                 "--target-colorspace-hint=yes",
                 "--hwdec=auto-safe",
+                "--vd-lavc-threads=0",
+                "--demuxer-lavf-probesize=1048576",
+                "--demuxer-lavf-analyzeduration=1.5",
+                "--cache=yes",
+                "--demuxer-max-bytes=256MiB",
+                "--demuxer-max-back-bytes=64MiB",
+                "--demuxer-readahead-secs=60",
+                "--hr-seek=yes",
+                "--hr-seek-framedrop=yes",
                 "--audio-channels=auto",
                 "--volume-max=150",
                 "--alang=en,eng",
@@ -780,14 +791,14 @@ fn as_i32(v: &Value) -> Option<i32> {
 }
 
 fn connect_pipe(pipe_name: &str, stop_flag: &AtomicBool) -> Option<File> {
-    for _ in 0..40 {
+    for _ in 0..130 {
         if stop_flag.load(Ordering::Relaxed) {
             return None;
         }
         if let Ok(file) = OpenOptions::new().read(true).write(true).open(pipe_name) {
             return Some(file);
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(15));
     }
     None
 }
@@ -844,6 +855,7 @@ fn ipc_worker(
     let mut last_poll = Instant::now() - Duration::from_secs(1);
     let mut last_push = Instant::now() - Duration::from_millis(50);
     let mut dirty = false;
+    let mut urgent = false;
 
     while !stop_flag.load(Ordering::Relaxed) {
         // Wait briefly for incoming commands, waking immediately if one arrives
@@ -916,6 +928,9 @@ fn ipc_worker(
                             let data = val.get("data").unwrap_or(&Value::Null);
                             state.apply_property(name, data);
                             dirty = true;
+                            if matches!(name, "pause" | "eof-reached" | "track-list" | "hwdec-current") {
+                                urgent = true;
+                            }
                         }
                     } else if event == "end-file" {
                         let reason = val.get("reason").and_then(|v| v.as_str());
@@ -923,6 +938,7 @@ fn ipc_worker(
                         state.playing = false;
                         state.eof_reached = reason == Some("eof");
                         dirty = true;
+                        urgent = true;
                     } else if event == "idle" {
                         state.core_idle = true;
                         state.playing = false;
@@ -930,11 +946,13 @@ fn ipc_worker(
                     } else if event == "start-file" {
                         state.eof_reached = false;
                         dirty = true;
+                        urgent = true;
                     } else if event == "file-loaded" || event == "playback-restart" {
                         state.core_idle = false;
                         state.eof_reached = false;
                         state.playing = true;
                         dirty = true;
+                        urgent = true;
                     }
                 } else if let Some(rid) = val.get("request_id").and_then(|v| v.as_u64()) {
                     if let Some(prop) = pending_requests.remove(&rid) {
@@ -974,8 +992,9 @@ fn ipc_worker(
             }
         }
 
-        if dirty && last_push.elapsed() >= Duration::from_millis(30) {
+        if urgent || (dirty && last_push.elapsed() >= Duration::from_millis(30)) {
             dirty = false;
+            urgent = false;
             last_push = Instant::now();
             post_snapshot(main_hwnd, &latest_state, &state);
         }

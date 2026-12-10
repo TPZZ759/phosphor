@@ -8,8 +8,9 @@ use crate::xc::{Account, Xc};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub type TrigramIndex = Vec<(bool, usize, HashSet<[u8; 3]>)>;
@@ -63,6 +64,8 @@ pub struct App {
     pub events_raw: Mutex<Option<(i64, Arc<Vec<crate::sports::Event>>)>>,
     pub net_idx: Mutex<HashMap<String, Vec<i64>>>,
     pub xinfo: Mutex<HashMap<String, (i64, Arc<Value>)>>,
+    pub xinfo_neg: Mutex<HashMap<String, i64>>,
+    pub xinfo_dirty: AtomicBool,
     pub xinfo_inflight: XinfoInflight,
     pub tri: RwLock<Option<Arc<TrigramIndex>>>,
     pub skips: crate::intro::Skips,
@@ -214,15 +217,102 @@ impl App {
         });
         self.card_meta_with(&cat, m, it)
     }
+}
 
-    /// Provider title info (get_vod_info / get_series_info), cached with single-flight in-flight
-    /// deduplication and partial oldest eviction: it's the slowest call we make.
-    pub async fn xc_info(&self, action: &str, param: &str, id: i64, ttl_ms: i64) -> Value {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct XinfoDiskEntry {
+    t: i64,
+    v: Value,
+}
+
+impl App {
+    pub fn load_xinfo(&self) {
+        let p = self.data.join("xc-info-cache.json");
+        let Ok(raw) = std::fs::read(&p) else { return };
+        let Ok(entries) = serde_json::from_slice::<HashMap<String, XinfoDiskEntry>>(&raw) else { return };
+        let mut m = self.xinfo.lock().unwrap();
+        for (k, e) in entries {
+            m.insert(k, (e.t, Arc::new(e.v)));
+        }
+        prune_xinfo(&mut m, XINFO_MAX_ENTRIES, XINFO_EVICT_TARGET);
+    }
+
+    pub fn flush_xinfo(&self) {
+        if !self.xinfo_dirty.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let snap: HashMap<String, XinfoDiskEntry> = {
+            let m = self.xinfo.lock().unwrap();
+            m.iter()
+                .map(|(k, (t, v))| (k.clone(), XinfoDiskEntry { t: *t, v: (**v).clone() }))
+                .collect()
+        };
+        let p = self.data.join("xc-info-cache.json");
+        if let Ok(bytes) = serde_json::to_vec(&snap) {
+            if let Err(e) = crate::store::atomic_write(&p, &bytes) {
+                self.xinfo_dirty.store(true, Ordering::SeqCst);
+                eprintln!("[xinfo] failed to save {}: {e}", p.display());
+            }
+        }
+    }
+
+    /// Provider title info (get_vod_info / get_series_info), disk-persisted and stale-while-revalidate
+    /// with single-flight in-flight deduplication and oldest eviction.
+    pub async fn xc_info(self: &Arc<Self>, action: &str, param: &str, id: i64, ttl_ms: i64) -> Value {
         let key = format!("{action}:{id}");
         let hit = self.xinfo.lock().unwrap().get(&key).cloned();
         if let Some((t, v)) = &hit {
             if now_ms() - t < ttl_ms {
                 return (**v).clone();
+            }
+            // Stale hit: return immediately and revalidate once in the background!
+            let app = self.clone();
+            let action_s = action.to_string();
+            let param_s = param.to_string();
+            let key_bg = key.clone();
+            tokio::spawn(async move {
+                let cell = {
+                    let mut m = app.xinfo_inflight.lock().await;
+                    m.entry(key_bg.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                        .clone()
+                };
+                let _ = cell
+                    .get_or_init(|| async {
+                        if let Some((t2, v2)) = app.xinfo.lock().unwrap().get(&key_bg).cloned() {
+                            if now_ms() - t2 < ttl_ms {
+                                return Some(v2);
+                            }
+                        }
+                        match app.xc.api(&action_s, format!("&{param_s}={id}"), 30000).await {
+                            Ok(fresh) => {
+                                let fresh = Arc::new(fresh);
+                                {
+                                    let mut m = app.xinfo.lock().unwrap();
+                                    m.insert(key_bg.clone(), (now_ms(), fresh.clone()));
+                                    prune_xinfo(&mut m, XINFO_MAX_ENTRIES, XINFO_EVICT_TARGET);
+                                }
+                                app.xinfo_neg.lock().unwrap().remove(&key_bg);
+                                app.xinfo_dirty.store(true, Ordering::SeqCst);
+                                Some(fresh)
+                            }
+                            Err(_) => {
+                                app.xinfo_neg.lock().unwrap().insert(key_bg.clone(), now_ms());
+                                None
+                            }
+                        }
+                    })
+                    .await;
+                let mut m = app.xinfo_inflight.lock().await;
+                if m.get(&key_bg).is_some_and(|cur| Arc::ptr_eq(cur, &cell)) {
+                    m.remove(&key_bg);
+                }
+            });
+            return (**v).clone();
+        }
+        if let Some(&failed_at) = self.xinfo_neg.lock().unwrap().get(&key) {
+            if now_ms() - failed_at < 30_000 {
+                return Value::Null;
             }
         }
         let cell = {
@@ -241,12 +331,19 @@ impl App {
                 match self.xc.api(action, format!("&{param}={id}"), 30000).await {
                     Ok(v) => {
                         let v = Arc::new(v);
-                        let mut m = self.xinfo.lock().unwrap();
-                        m.insert(key.clone(), (now_ms(), v.clone()));
-                        prune_xinfo(&mut m, XINFO_MAX_ENTRIES, XINFO_EVICT_TARGET);
+                        {
+                            let mut m = self.xinfo.lock().unwrap();
+                            m.insert(key.clone(), (now_ms(), v.clone()));
+                            prune_xinfo(&mut m, XINFO_MAX_ENTRIES, XINFO_EVICT_TARGET);
+                        }
+                        self.xinfo_neg.lock().unwrap().remove(&key);
+                        self.xinfo_dirty.store(true, Ordering::SeqCst);
                         Some(v)
                     }
-                    Err(_) => None,
+                    Err(_) => {
+                        self.xinfo_neg.lock().unwrap().insert(key.clone(), now_ms());
+                        None
+                    }
                 }
             })
             .await
@@ -271,19 +368,56 @@ impl App {
     }
 }
 
+pub fn fnv1a_etag(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("\"{h:016x}-{}\"", bytes.len())
+}
+
+pub fn gzip_fast(bytes: &[u8]) -> bytes::Bytes {
+    if bytes.len() < 1024 {
+        return bytes::Bytes::new();
+    }
+    let mut enc = flate2::write::GzEncoder::new(
+        Vec::with_capacity(bytes.len() / 3),
+        flate2::Compression::fast(),
+    );
+    if enc.write_all(bytes).is_ok() {
+        if let Ok(out) = enc.finish() {
+            if out.len() + 64 < bytes.len() {
+                return out.into();
+            }
+        }
+    }
+    bytes::Bytes::new()
+}
+
 #[derive(Clone)]
 pub struct MemoEntry {
     pub val: Arc<Value>,
     pub bytes: bytes::Bytes,
+    pub gzip: bytes::Bytes,
+    pub etag: String,
 }
 
 impl MemoEntry {
-    pub fn new(v: Value) -> Arc<Self> {
-        let bytes: bytes::Bytes = serde_json::to_vec(&v).unwrap_or_default().into();
+    pub fn from_arc(val: Arc<Value>) -> Arc<Self> {
+        let bytes: bytes::Bytes = serde_json::to_vec(&*val).unwrap_or_default().into();
+        let etag = fnv1a_etag(&bytes);
+        let gzip = gzip_fast(&bytes);
         Arc::new(Self {
-            val: Arc::new(v),
+            val,
             bytes,
+            gzip,
+            etag,
         })
+    }
+
+    pub fn new(v: Value) -> Arc<Self> {
+        Self::from_arc(Arc::new(v))
     }
 }
 
@@ -374,8 +508,7 @@ impl Memo {
     fn insert_if_version(&self, key: &str, ver0: u64, v: Arc<Value>) -> bool {
         let mut st = self.state.lock().unwrap();
         if st.version(key) == ver0 {
-            let bytes: bytes::Bytes = serde_json::to_vec(&*v).unwrap_or_default().into();
-            st.map.insert(key.to_string(), (now_ms(), Arc::new(MemoEntry { val: v, bytes })));
+            st.map.insert(key.to_string(), (now_ms(), MemoEntry::from_arc(v)));
             true
         } else {
             false
@@ -529,5 +662,20 @@ mod tests {
         assert!(!hero_entry.1.bytes.is_empty());
         assert_eq!(*hero_entry.1.val, json!([{ "id": 42, "title": "Cached Hero" }]));
         assert!(st.map.contains_key("home-shared"));
+    }
+
+    #[test]
+    fn memo_entry_precomputes_etag_and_gzip() {
+        let small = MemoEntry::new(json!({ "ok": true }));
+        assert!(small.etag.starts_with('"') && small.etag.ends_with('"'));
+        assert!(small.gzip.is_empty(), "tiny payloads stay uncompressed");
+
+        let large_items: Vec<Value> = (0..120)
+            .map(|i| json!({ "id": i, "title": format!("Cinema Title Number {i}"), "overview": "Repeated metadata text for gzip compression test." }))
+            .collect();
+        let large = MemoEntry::new(json!(large_items));
+        assert!(!large.gzip.is_empty(), "large payloads pre-compress with gzip");
+        assert!(large.gzip.len() < large.bytes.len(), "gzip smaller than raw JSON");
+        assert_eq!(large.etag, fnv1a_etag(&large.bytes));
     }
 }

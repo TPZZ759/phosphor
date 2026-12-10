@@ -35,8 +35,13 @@ const PERSIST_API_URLS = new Set([
   '/api/status', '/api/hero', '/api/home', '/api/movies', '/api/series',
   '/api/anime', '/api/docs', '/api/showcase', '/api/sports', '/api/live/groups',
   '/api/genres', '/api/settings',
+  '/api/browse?kind=movies', '/api/browse?kind=series', '/api/browse?kind=anime',
 ]);
-const BOOT_LS_URLS = new Set(['/api/status', '/api/hero', '/api/home']);
+const BOOT_LS_URLS = new Set([
+  '/api/status', '/api/hero', '/api/home', '/api/movies', '/api/series',
+  '/api/anime', '/api/showcase',
+  '/api/browse?kind=movies', '/api/browse?kind=series', '/api/browse?kind=anime',
+]);
 
 function readBootCache(url) {
   if (!BOOT_LS_URLS.has(url)) return undefined;
@@ -2597,6 +2602,7 @@ async function route() {
   window.scrollTo(0, SCROLL.get(location.hash) || 0);
   if (tab === 'home' && !route.prefetched) {
     route.prefetched = true;
+    if (!window.__SHELL_PREFS_P) window.__SHELL_PREFS_P = api('/api/prefs').catch(() => null);
     setTimeout(() => {
       if (!$('#player').hidden) return;
       apiCached('/api/movies', 120000).catch(() => {});
@@ -2723,7 +2729,7 @@ for (const navRoot of [$('.tabs', navEl), $('#hubsMenu')]) {
       if (sig === lastSig && now - lastAt < 30000) return;
       lastSig = sig; lastAt = now;
       post('/api/prewarm-play', payload).catch(() => {});
-    }, 350);
+    }, 100);
   }, { capture: true, passive: true });
   document.addEventListener('pointerleave', (e) => {
     const btn = e.target.closest?.('[data-play], #dPlay, .play-btn');
@@ -3338,6 +3344,14 @@ async function openDetail(it) {
     dp.dataset.prewarm = JSON.stringify({ kind: 'movie', id: variant, ext: v.ext || '' });
   };
   setMoviePrewarm();
+  if (!isSeries && !REMOTE_CLIENT && $('#player').hidden) {
+    setTimeout(() => {
+      if (!modal.hidden && myModal === modalGen && $('#player').hidden) {
+        const v = (d.variants || []).find((x) => x.id === variant) || {};
+        post('/api/prewarm-play', { kind: 'movie', id: variant, ext: v.ext || '' }).catch(() => {});
+      }
+    }, 120);
+  }
   const loadLens = async (force = false) => {
     const box = $('#dLens', modal); if (!box) return;
     if (force) box.innerHTML = `<div class="ml-hd"><div class="ml-hd-l"><span class="ml-title">🧠 Mind Lens · Pre-Watch Briefing</span><span class="muted">Refreshing analysis…</span></div></div><div class="skel" style="height:52px;border-radius:10px"></div>`;
@@ -3502,7 +3516,15 @@ async function openDetail(it) {
     if ($('#seasonSel')) { $('#seasonSel').value = startSeason; $('#seasonSel').onchange = (e) => drawEps(e.target.value); }
     drawEps(startSeason);
     if (nu && $('#dPlay')) {
-      $('#dPlay').dataset.prewarm = JSON.stringify({ kind: 'series', id: nu.id, ext: nu.ext || '', sid: d.id, season: nu.season, n: nu.rawN ?? nu.n });
+      const nuPayload = { kind: 'series', id: nu.id, ext: nu.ext || '', sid: d.id, season: nu.season, n: nu.rawN ?? nu.n };
+      $('#dPlay').dataset.prewarm = JSON.stringify(nuPayload);
+      if (!REMOTE_CLIENT && $('#player').hidden) {
+        setTimeout(() => {
+          if (!modal.hidden && myModal === modalGen && $('#player').hidden) {
+            post('/api/prewarm-play', nuPayload).catch(() => {});
+          }
+        }, 120);
+      }
     }
     $('#dPlay').onclick = () => nu ? playEpisode(d, flat, nu, nu.progress < 0.94 ? nu.resume : 0) : toast('No episodes available');
     if ($('#dStartOver')) $('#dStartOver').onclick = () => nu ? playEpisode(d, flat, nu, 0) : toast('No episodes available');
@@ -3836,30 +3858,141 @@ const Player = (() => {
   }
   async function resolveShellUrl() {
     const a = cur();
+    const resolveAlts = !o.live && !o.catchup && o.kind === 'series' && o.sid && o.season != null && o.epn != null && !o._altsResolved;
     const ss = await post('/api/shell/stream', {
       kind: o.live ? 'live' : (o.catchup ? 'catchup' : o.kind),
       id: a.id,
       ext: a.ext || o.ext || '',
+      sid: o.sid || undefined,
+      season: o.season,
+      epn: o.rawN ?? o.epn,
+      resolveAlts,
       dur: duration || 0,
       ts: o.catchup ? (o.start || 0) : 0,
       catchupDur: o.catchup ? (o.dur || 0) : 0,
     }).catch(() => null);
-    if (ss?.ok && ss.url) return { url: ss.url, isDirectCopy: !!ss.isDirectCopy };
+    if (ss?.ok && ss.url) {
+      return {
+        url: ss.url,
+        isDirectCopy: !!ss.isDirectCopy,
+        bestAlt: ss.bestAlt || null,
+        alts: Array.isArray(ss.alts) ? ss.alts : null,
+        cachedProbe: ss.cachedProbe || null,
+        cachedSub: ss.cachedSub || null,
+        cachedSubAss: ss.cachedSubAss || null,
+      };
+    }
     return { url: new URL(src({ t: offset }), location.origin).href, isDirectCopy: false };
+  }
+  function applyVodProbeMeta(p0, me) {
+    if (!o || o !== me || !p0) return;
+    const slang = (o.kind === 'series' && o.sid) ? getSeriesLang(o.sid) : null;
+    const subMode = slang?.subMode || (slang?.sub === 'off' ? 'off' : slang?.sub === 'ext' ? 'ext' : slang?.subForced ? 'forced' : null);
+    const cachedSub = p0.cachedSub || null;
+    probe = p0;
+    if (cachedSub?.cached && cachedSub.vttUrl && subMode !== 'off') {
+      o.extSub = cachedSub.vttUrl;
+      o.extSubAss = cachedSub.assUrl || p0?.cachedSubAss || null;
+      o.extSubIsAi = !!cachedSub.isAi;
+      o.extSubLabel = cachedSub.isAi ? 'English (AI · Local GPU)' : 'English (Cached)';
+    } else if (p0?.cachedSubAss && subMode !== 'off') {
+      o.extSubAss = p0.cachedSubAss;
+    }
+    if (probe?.duration) duration = probe.duration;
+    const hasEmbEn = !!(probe?.subs || []).some((s) => /^en/i.test(s.lang || ''));
+    const autoAttachCached = !!(cachedSub?.cached && cachedSub.vttUrl && subMode !== 'off' && (subMode === 'ext' || subMode === 'ai' || !hasEmbEn));
+    applyTracks(null, autoAttachCached ? 'ext' : null);
+    const curAudNow = probe?.audio?.[audio];
+    const hasJpAudio = (probe?.audio || []).some((a) => /^ja|^jpn/i.test(a.lang || ''));
+    const activeJpAudio = /^ja|^jpn/i.test(curAudNow?.lang || '') || (probe?.hasEnAudio === false && hasJpAudio);
+    if (!hasEmbEn && !o.extSub && (subMode === 'ext' || subMode === 'ai' || (o.isAnime && activeJpAudio && subMode !== 'off'))) {
+      const itemKey = o.key || o.progressKey || `${o.kind}:${o.id}`;
+      post('/api/extsubs/auto', {
+        key: itemKey,
+        mt: o.kind === 'series' ? 'tv' : 'movie',
+        tmdb: o.tmdb ? String(o.tmdb) : '',
+        imdb: o.imdb || '',
+        season: o.season,
+        ep: o.epNum ?? o.epn,
+        title: o.seriesTitle || o.title || '',
+        fps: probe?.pic?.fps || o.fps || undefined,
+      }).then((r) => {
+        if (!o || o !== me || !r) return;
+        if (r.ok && r.vttUrl) {
+          o.extSub = r.vttUrl;
+          o.extSubAss = r.assUrl || null;
+          o.extSubIsAi = !!r.isAi;
+          o.extSubLabel = r.isAi ? 'English (AI · Local GPU)' : 'English (Auto)';
+          applyTracks(null, 'ext');
+          setSubs(-3, { auto: true });
+          if ($('#pSubs', el)) $('#pSubs', el).value = '-3';
+          if (shellActive && SHELL?.send && (o.extSubAss || o.extSub)) {
+            const subPath = o.extSubAss || o.extSub;
+            SHELL.send({ cmd: 'subAdd', url: subPath.startsWith('http') ? subPath : new URL(subPath, location.origin).href });
+          }
+          toast(r.isAi ? '✨ Loaded AI English subtitles' : 'Loaded English subtitles automatically');
+          if (isDockOpen() && dockTab === 'stream') renderDockBody();
+          setTimeout(() => { if (o === me) checkSync(); }, 3500);
+        } else if (r.whisperAvailable && !aiSubBusy && (subMode === 'ai' || (o.isAnime && !o.aiTried))) {
+          o.aiTried = true;
+          generateAiSubs({ auto: true });
+        }
+      }).catch(() => {});
+    }
+    SKIPS = (probe?.skips || []).map((x) => ({ ...x }));
+    if (!SKIPS.length && Array.isArray(probe?.intro)) {
+      SKIPS.push({ s: Math.max(0, probe.intro[0]), e: probe.intro[1], title: 'Intro', kind: 'intro', auto: true });
+    }
+    if (!SKIPS.length && Array.isArray(probe?.recap)) {
+      SKIPS.unshift({ s: Math.max(0, probe.recap[0]), e: probe.recap[1], title: 'Recap', kind: 'recap', auto: !o.isAnime });
+    }
+    credits = typeof probe?.credits === 'number' ? probe.credits : null;
+    creditsEnd = typeof probe?.creditsEnd === 'number' ? probe.creditsEnd : null;
+    creditsMixed = !!probe?.creditsMixed;
+    hasPostCredits = !!probe?.hasPostCredits;
+    if (/scene|rust-gpu/i.test(probe?.skipSource || '')) gpuSceneExact = true;
+    renderSeekMarkers();
+    if (!$('#pSub .qbadge')) {
+      const ql = qLabel(probe?.pic, probe?.audio);
+      if (ql) $('#pSub').insertAdjacentHTML('beforeend', ` <span class="qbadge">${esc(ql)}</span>`);
+    }
+    matchDisplay(probe?.pic?.fps, !!probe?.pic?.hdr);
+    renderSources();
   }
   async function loadShell(why) {
     if (!o || !SHELL?.send || !shellActive) return;
     const me = o; const lg = ++loadGen;
     started = false; showMsg(null); spin(true, why || 'Loading…');
     loadT = performance.now(); reportedStart = false; stallAt = 0; clearTimeout(stallTimer2);
-    if (!shellPrefsCache) shellPrefsCache = await api('/api/prefs').catch(() => ({}));
+    if (!shellPrefsCache) {
+      shellPrefsCache = await (window.__SHELL_PREFS_P || api('/api/prefs').catch(() => ({}))) || {};
+    }
     const resolved = await resolveShellUrl();
     if (o !== me || loadGen !== lg || !shellActive) return;
+    if (resolved.bestAlt) {
+      const best = resolved.bestAlt;
+      o.id = best.id; o.ext = best.ext || o.ext; o.label = best.label; o.cat = best.cat || ''; o.catId = best.catId || ''; o.subMarket = !!best.subMarket;
+      o.uhd = !!best.uhd; o.dv = !!best.dv; o.hdr = !!best.hdr;
+      o.alternates = resolved.alts || [];
+      o._altsResolved = true;
+      attempts = buildAttempts(); ai = 0;
+      renderSources(); setMediaSession();
+    }
+    if (resolved.cachedSub?.cached && resolved.cachedSub.vttUrl) {
+      o.extSub = resolved.cachedSub.vttUrl;
+      o.extSubAss = resolved.cachedSub.assUrl || resolved.cachedSubAss || null;
+      o.extSubIsAi = !!resolved.cachedSub.isAi;
+    } else if (resolved.cachedSubAss) {
+      o.extSubAss = resolved.cachedSubAss;
+    }
+    if (resolved.cachedProbe) {
+      applyVodProbeMeta({ ...resolved.cachedProbe, cachedSub: resolved.cachedSub, cachedSubAss: resolved.cachedSubAss }, me);
+    }
     const fullUrl = resolved.url.startsWith('http') ? resolved.url : new URL(resolved.url, location.origin).href;
     const startSec = (o.live || !resolved.isDirectCopy) ? 0 : Math.max(0, offset || 0);
     const savedVol = Math.max(0, Math.min(1, +localGet('vol', 1)));
     const savedMuted = localGet('muted', '0') === '1';
-    const subUrl = subSel === -3 ? (o.extSubAss || o.extSub || '') : '';
+    const subUrl = (subSel === -3 || (!subSel && o.extSub)) ? (o.extSubAss || o.extSub || '') : '';
     const shaders = buildShellShaderList(shellPrefsCache);
     shellState = { pos: startSec, dur: duration || 0, paused: false, eof: false, cacheDur: 0, tracks: [], hwdec: '', vCodec: '', hdr: '' };
     setShellVideoMode(true);
@@ -3885,6 +4018,32 @@ const Player = (() => {
     requestAnimationFrame(() => sendShellRect());
     clearTimeout(stallTimer);
     stallTimer = setTimeout(() => { if (o === me && shellActive && !started) fail('timeout'); }, o.live ? 20000 : 30000);
+    // Background non-blocking metadata hydration on local RAM spool (zero wait before mpv start!)
+    if (!o.live && !o.catchup && !o._bgProbeSent) {
+      o._bgProbeSent = true;
+      const pq = new URLSearchParams();
+      if (o.ext) pq.set('ext', o.ext);
+      if (o.kind === 'series' && o.sid) {
+        pq.set('sid', o.sid); pq.set('s', o.season); pq.set('n', o.epn);
+        if (o.abs) pq.set('abs', o.abs);
+        if (o.tmdb) pq.set('tmdb', o.tmdb);
+        if (o.imdb) pq.set('imdb', o.imdb);
+        if (o.isAnime) pq.set('anime', '1');
+      }
+      api(`/api/probe/${o.kind}/${o.id}?${pq}`).then((p0) => {
+        if (!o || o !== me || !shellActive || !p0) return;
+        applyVodProbeMeta(p0, me);
+        if (!o.isAnime && cur().subMarket && p0?.audio?.length > 0 && p0?.hasEnAudio === false) {
+          let nx = attempts.findIndex((a, idx) => idx > ai && !a.tx && !a.alt && !a.subMarket && is4kVariant(a));
+          if (nx < 0) nx = attempts.findIndex((a, idx) => idx > ai && !a.tx && !a.alt && !a.subMarket);
+          if (nx >= 0) {
+            toast('No English audio on international 4K copy — switching to English version');
+            SHELL.send({ cmd: 'stop' });
+            useAttempt(nx);
+          }
+        }
+      }).catch(() => {});
+    }
   }
   function showOsd(text, iconHtml = '') {
     const box = ui.osdCenter || (ui.osdCenter = $('.p-osd-center', el)); if (!box) return;
@@ -5175,7 +5334,37 @@ const Player = (() => {
         o.manualOverride = !is4kVariant(attempts[i]);
         useAttempt(i);
       }
+      if (!o.live && !o.catchup && shellActive) {
+      if (Array.isArray(o._alts) && o._alts.length) {
+        const best = o._alts[0];
+        o.id = best.id; o.ext = best.ext || o.ext; o.label = best.label; o.cat = best.cat; o.catId = best.catId || ''; o.subMarket = !!best.subMarket;
+        o.uhd = !!best.uhd; o.dv = !!best.dv; o.hdr = !!best.hdr;
+        o.alternates = o._alts.slice(1);
+        o._altsResolved = true;
+        attempts = buildAttempts(); ai = 0;
+      }
+      if (offset > 5) toast(`Resuming from ${fmtTime(offset)}`);
+      renderSources(); setMediaSession();
+      if (loadGen === openLoadGen) load({ target: offset });
+      if (o.kind === 'series' && !o.live && !o.catchup) scheduleScenePoll(opts);
+      saveTimer = setInterval(save, 10000);
       if (!o.live && !o.catchup) {
+        const pollVodSpool = () => {
+          if (!o || o.live || pro || casting) return;
+          api('/api/streamstats').then((st) => {
+            if (!o || !st?.spool) return;
+            spoolEof = !!st.spool.eof;
+            spoolAheadSecs = st.spool.aheadSecs >= 0 ? st.spool.aheadSecs : 0;
+            if (!el.classList.contains('idle') || miniFloat || isDockOpen()) updateBufferedBar();
+            maybeTriggerPrespool();
+          }).catch(() => {});
+        };
+        setTimeout(pollVodSpool, 1500);
+        vodPollTimer = setInterval(pollVodSpool, 4000);
+      }
+      return;
+    }
+    if (!o.live && !o.catchup) {
         const v = list.find((x) => x.id === id);
         if (o.kind === 'series' && o.sid) {
           if (v?.catId || v?.cat) post('/api/pick', { key: 's:' + o.sid, catId: v?.catId || '', cat: v?.cat || '' }).catch(() => {});
@@ -7992,6 +8181,36 @@ const Player = (() => {
     const openLoadGen = loadGen;
     spin(true, 'Loading…');
     if (!o || o !== opts) return;
+    if (!o.live && !o.catchup && shellActive) {
+      if (Array.isArray(o._alts) && o._alts.length) {
+        const best = o._alts[0];
+        o.id = best.id; o.ext = best.ext || o.ext; o.label = best.label; o.cat = best.cat; o.catId = best.catId || ''; o.subMarket = !!best.subMarket;
+        o.uhd = !!best.uhd; o.dv = !!best.dv; o.hdr = !!best.hdr;
+        o.alternates = o._alts.slice(1);
+        o._altsResolved = true;
+        attempts = buildAttempts(); ai = 0;
+      }
+      if (offset > 5) toast(`Resuming from ${fmtTime(offset)}`);
+      renderSources(); setMediaSession();
+      if (loadGen === openLoadGen) load({ target: offset });
+      if (o.kind === 'series' && !o.live && !o.catchup) scheduleScenePoll(opts);
+      saveTimer = setInterval(save, 10000);
+      if (!o.live && !o.catchup) {
+        const pollVodSpool = () => {
+          if (!o || o.live || pro || casting) return;
+          api('/api/streamstats').then((st) => {
+            if (!o || !st?.spool) return;
+            spoolEof = !!st.spool.eof;
+            spoolAheadSecs = st.spool.aheadSecs >= 0 ? st.spool.aheadSecs : 0;
+            if (!el.classList.contains('idle') || miniFloat || isDockOpen()) updateBufferedBar();
+            maybeTriggerPrespool();
+          }).catch(() => {});
+        };
+        setTimeout(pollVodSpool, 1500);
+        vodPollTimer = setInterval(pollVodSpool, 4000);
+      }
+      return;
+    }
     if (!o.live && !o.catchup) {
       // Series: resolve ranked/picked version BEFORE probing so we open directly on the best copy
       if (o.kind === 'series' && o.sid && o.season != null && o.epn != null) {
@@ -8161,6 +8380,36 @@ const Player = (() => {
     if (loadGen === openLoadGen) load({ target: offset });
     if (o.kind === 'series' && !o.live && !o.catchup) scheduleScenePoll(opts);
     saveTimer = setInterval(save, 10000);
+    if (!o.live && !o.catchup && shellActive) {
+      if (Array.isArray(o._alts) && o._alts.length) {
+        const best = o._alts[0];
+        o.id = best.id; o.ext = best.ext || o.ext; o.label = best.label; o.cat = best.cat; o.catId = best.catId || ''; o.subMarket = !!best.subMarket;
+        o.uhd = !!best.uhd; o.dv = !!best.dv; o.hdr = !!best.hdr;
+        o.alternates = o._alts.slice(1);
+        o._altsResolved = true;
+        attempts = buildAttempts(); ai = 0;
+      }
+      if (offset > 5) toast(`Resuming from ${fmtTime(offset)}`);
+      renderSources(); setMediaSession();
+      if (loadGen === openLoadGen) load({ target: offset });
+      if (o.kind === 'series' && !o.live && !o.catchup) scheduleScenePoll(opts);
+      saveTimer = setInterval(save, 10000);
+      if (!o.live && !o.catchup) {
+        const pollVodSpool = () => {
+          if (!o || o.live || pro || casting) return;
+          api('/api/streamstats').then((st) => {
+            if (!o || !st?.spool) return;
+            spoolEof = !!st.spool.eof;
+            spoolAheadSecs = st.spool.aheadSecs >= 0 ? st.spool.aheadSecs : 0;
+            if (!el.classList.contains('idle') || miniFloat || isDockOpen()) updateBufferedBar();
+            maybeTriggerPrespool();
+          }).catch(() => {});
+        };
+        setTimeout(pollVodSpool, 1500);
+        vodPollTimer = setInterval(pollVodSpool, 4000);
+      }
+      return;
+    }
     if (!o.live && !o.catchup) {
       const pollVodSpool = () => {
         if (!o || o.live || pro || casting) return;

@@ -45,7 +45,9 @@ use webview2_com::{
     NavigationCompletedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, E_FAIL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
@@ -69,18 +71,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindowVisible, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA, HCURSOR, HTCLIENT,
-    HWND_TOP, IDC_ARROW, MSG, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, IsIconic,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowLongW,
+    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
+    GWL_STYLE, GWLP_USERDATA, HCURSOR, HICON, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, LR_SHARED, MSG, SIZE_MINIMIZED,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WINDOWPLACEMENT,
     WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONDBLCLK,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_DISABLED, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const WM_APP_NAV_RETRY: usize = 1;
@@ -121,6 +125,46 @@ struct ShellState {
     tracking_mouse_leave: Cell<bool>,
     nav_retries: Cell<u32>,
     fullscreen: RefCell<FullscreenState>,
+}
+
+fn load_app_icons(hinstance: HMODULE, dir: &Path) -> (HICON, HICON) {
+    let ico_path = dir.join("phosphor.ico");
+    let ico_wide = ico_path
+        .is_file()
+        .then(|| HSTRING::from(ico_path.to_string_lossy().as_ref()));
+    let load_size = |cx_metric, cy_metric| -> HICON {
+        unsafe {
+            let cx = GetSystemMetrics(cx_metric).max(16);
+            let cy = GetSystemMetrics(cy_metric).max(16);
+            if let Ok(h) = LoadImageW(
+                Some(hinstance.into()),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_SHARED,
+            ) {
+                return HICON(h.0);
+            }
+            if let Some(ref p) = ico_wide {
+                if let Ok(h) = LoadImageW(
+                    None,
+                    p,
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                ) {
+                    return HICON(h.0);
+                }
+            }
+            HICON::default()
+        }
+    };
+    (
+        load_size(SM_CXICON, SM_CYICON),
+        load_size(SM_CXSMICON, SM_CYSMICON),
+    )
 }
 
 fn app_dir() -> PathBuf {
@@ -395,6 +439,12 @@ fn init_webview2(state_rc: Rc<ShellState>) {
                         }
 
                         let webview = unsafe { ctrl.CoreWebView2()? };
+                        if let Ok(settings) = unsafe { webview.Settings() } {
+                            unsafe {
+                                let _ = settings.SetIsStatusBarEnabled(false);
+                                let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                            }
+                        }
 
                         let init_script =
                             HSTRING::from(build_init_script(state_for_ctrl.mpv.is_available()));
@@ -831,6 +881,12 @@ unsafe extern "system" fn child_wnd_proc(
 
 fn main() -> windows::core::Result<()> {
     std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--enable-gpu-rasterization --enable-zero-copy --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling",
+        );
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -841,6 +897,7 @@ fn main() -> windows::core::Result<()> {
     ensure_local_server(&dir, port);
 
     let hinstance = unsafe { GetModuleHandleW(None)? };
+    let (icon_big, icon_small) = load_app_icons(hinstance, &dir);
     let class_name = w!("PhosphorTvShellWindow");
     let child_class_name = w!("PhosphorTvShellVideoHost");
     let overlay_class_name = w!("PhosphorTvShellOverlay");
@@ -850,6 +907,8 @@ fn main() -> windows::core::Result<()> {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: icon_big,
+        hIconSm: icon_small,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
         hbrBackground: black_brush,
         lpszClassName: class_name,
@@ -869,6 +928,8 @@ fn main() -> windows::core::Result<()> {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(overlay_wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: icon_big,
+        hIconSm: icon_small,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
         hbrBackground: HBRUSH::default(),
         lpszClassName: overlay_class_name,
@@ -948,6 +1009,34 @@ fn main() -> windows::core::Result<()> {
         cyBottomHeight: -1,
     };
     unsafe {
+        if !icon_big.is_invalid() {
+            let _ = SendMessageW(
+                main_hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon_big.0 as isize)),
+            );
+            let _ = SendMessageW(
+                overlay_hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon_big.0 as isize)),
+            );
+        }
+        if !icon_small.is_invalid() {
+            let _ = SendMessageW(
+                main_hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon_small.0 as isize)),
+            );
+            let _ = SendMessageW(
+                overlay_hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon_small.0 as isize)),
+            );
+        }
         let _ = DwmExtendFrameIntoClientArea(overlay_hwnd, &margins);
     }
 

@@ -2824,6 +2824,8 @@ Wireless LAN adapter Wi-Fi:
             events_raw: Default::default(),
             net_idx: Default::default(),
             xinfo: Default::default(),
+            xinfo_neg: Default::default(),
+            xinfo_dirty: Default::default(),
             xinfo_inflight: Default::default(),
             tri: Default::default(),
             skips: crate::intro::Skips::new(&data),
