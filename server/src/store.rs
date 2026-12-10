@@ -143,11 +143,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 
     let tmp = unique_tmp_path(path);
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
         let _ = f.sync_all();
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
 
     if is_critical_file(path) && path.exists() && looks_like_valid_backup_source(path) {
@@ -169,6 +174,34 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(e)
         }
     }
+}
+
+/// Remove orphaned `.tmp` files left behind by interrupted atomic writes (older than 5 minutes).
+pub fn sweep_stale_atomic_temps(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if !s.starts_with('.') || !s.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .map(|m| m <= cutoff)
+            .unwrap_or(false);
+        if is_stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn read_json_object(path: &Path) -> Result<Value, String> {
@@ -562,6 +595,30 @@ mod tests {
         // Tiny/empty files rejected
         std::fs::write(&meta_path, b"{").unwrap();
         assert!(!looks_like_valid_backup_source(&meta_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_stale_atomic_temps_removes_only_stale_tmp_files() {
+        let dir = temp_dir("sweep_tmp");
+        let keep_normal = dir.join("tmdb-cache.json");
+        let fresh_tmp = dir.join(".tmdb-cache.json.1.1.tmp");
+        let stale_tmp = dir.join(".tmdb-cache.json.1.2.tmp");
+        std::fs::write(&keep_normal, b"{}").unwrap();
+        std::fs::write(&fresh_tmp, b"").unwrap();
+        std::fs::write(&stale_tmp, b"").unwrap();
+
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let f = std::fs::File::options().write(true).open(&stale_tmp).unwrap();
+        f.set_modified(old_time).unwrap();
+        drop(f);
+
+        let removed = sweep_stale_atomic_temps(&dir);
+        assert_eq!(removed, 1);
+        assert!(keep_normal.exists());
+        assert!(fresh_tmp.exists());
+        assert!(!stale_tmp.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

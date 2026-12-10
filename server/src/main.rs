@@ -531,7 +531,7 @@ async fn shutdown_route(State(app): A) -> Response {
     let _ = tokio::task::spawn_blocking(move || {
         extsubs::kill_active_whisper();
         a.state.flush();
-        a.tmdb.flush();
+        a.tmdb.flush_force();
         a.skipdb.save_if_dirty(true);
         a.stream.flush_probes();
         a.omdb.flush();
@@ -734,15 +734,15 @@ async fn prewarm(app: Arc<App>) {
 fn spawn_loops(app: Arc<App>) {
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(1)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || b.state.flush()).await; } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(10)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || { b.tmdb.flush(); b.skipdb.save_if_dirty(false); b.stream.flush_probes(); b.omdb.flush_if_dirty(); b.flush_xinfo(); }).await; } });
-    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await; if !a.stream.is_active() && !mpv::running(&a) && !livebuf::is_active() && !spool::is_connected() { let _ = a.xc.benchmark_servers().await; } } });
-    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(600)).await; if !a.stream.is_active() && !mpv::running(&a) && !livebuf::is_active() && !spool::is_connected() { prewarm(a.clone()).await; } } });
+    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await; if !a.stream.is_active() && !mpv::running(&a) && !a.is_shell_playing() && !livebuf::is_active() && !spool::is_connected() { let _ = a.xc.benchmark_servers().await; } } });
+    let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(600)).await; if !a.stream.is_active() && !mpv::running(&a) && !a.is_shell_playing() && !livebuf::is_active() && !spool::is_connected() { prewarm(a.clone()).await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(60)).await; if a.ready() { fixtures::alerts(&a).await; } } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(30)).await; reminders_tick(&a); } });
     let a = app.clone(); tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_secs(20)).await; loop { if a.ready() { extras::check_episodes(a.clone()).await; } tokio::time::sleep(std::time::Duration::from_secs(7200)).await; } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(3 * 3600)).await; let b = a.clone(); let _ = tokio::task::spawn_blocking(move || sports::load_epg(&b)).await; } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(12 * 3600)).await; extra_guide(a.clone()).await; } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(a.cfg.get("catalogRefreshHours").as_u64().unwrap_or(12) * 3600)).await;
-        for _ in 0..240 { if !a.stream.is_active() && !mpv::running(&a) && !livebuf::is_active() && !spool::is_connected() && !livebuf::is_recording() { break; } tokio::time::sleep(std::time::Duration::from_secs(60)).await; } // not mid-film
+        for _ in 0..240 { if !a.stream.is_active() && !mpv::running(&a) && !a.is_shell_playing() && !livebuf::is_active() && !spool::is_connected() && !livebuf::is_recording() { break; } tokio::time::sleep(std::time::Duration::from_secs(60)).await; } // not mid-film
         sync(a.clone()).await; } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(12 * 3600)).await; meta::build(a.clone()).await; } });
     let a = app.clone(); tokio::spawn(async move { loop { tokio::time::sleep(std::time::Duration::from_secs(3600)).await; expiry_reminder(&a).await; } });

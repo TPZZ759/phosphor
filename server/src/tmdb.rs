@@ -6,13 +6,14 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const API: &str = "https://api.themoviedb.org/3";
 const MAX_CACHE_ENTRIES: usize = 10_000;
 const MAX_CACHE_AGE_MS: i64 = 30 * TTL_D;
+const FLUSH_ERR_COOLDOWN_MS: i64 = 5 * 60_000;
 
 #[derive(Debug)]
 pub enum FetchRes {
@@ -31,6 +32,7 @@ pub struct Tmdb {
     cache: Mutex<HashMap<String, CacheEntry>>,
     dirty_gen: AtomicU64,
     flushed_gen: AtomicU64,
+    last_flush_err_at: AtomicI64,
     pub last_error: Mutex<Option<String>>,
     inflight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<Arc<Value>>>>>>,
 }
@@ -105,6 +107,7 @@ impl Tmdb {
             cache: Mutex::new(cache),
             dirty_gen: AtomicU64::new(if pruned { 1 } else { 0 }),
             flushed_gen: AtomicU64::new(0),
+            last_flush_err_at: AtomicI64::new(0),
             last_error: Mutex::new(None),
             inflight: Default::default(),
         }
@@ -274,9 +277,23 @@ impl Tmdb {
     }
 
     pub fn flush(&self) {
+        self.flush_if_ready(false);
+    }
+
+    pub fn flush_force(&self) {
+        self.flush_if_ready(true);
+    }
+
+    pub fn flush_if_ready(&self, force: bool) {
         let gen = self.dirty_gen.load(Ordering::SeqCst);
         if gen == self.flushed_gen.load(Ordering::SeqCst) {
             return;
+        }
+        if !force {
+            let err_at = self.last_flush_err_at.load(Ordering::Relaxed);
+            if err_at > 0 && now_ms() - err_at < FLUSH_ERR_COOLDOWN_MS {
+                return;
+            }
         }
         // Snapshot only Arc handles under lock (zero Value deep clones!) and enforce TTL + LRU 10,000-entry cap.
         let snap: Vec<(String, i64, Arc<Value>)> = {
@@ -287,16 +304,19 @@ impl Tmdb {
         let bytes = match serde_json::to_vec(&CacheSnapRef(&snap)) {
             Ok(b) => b,
             Err(e) => {
+                self.last_flush_err_at.store(now_ms(), Ordering::Relaxed);
                 eprintln!("[tmdb] ERROR: failed to serialize cache: {e}");
                 return;
             }
         };
         match crate::store::atomic_write(&self.file, &bytes) {
             Ok(()) => {
+                self.last_flush_err_at.store(0, Ordering::Relaxed);
                 self.flushed_gen.fetch_max(gen, Ordering::SeqCst);
             }
             Err(e) => {
-                eprintln!("[tmdb] ERROR: failed to save {}: {e}", self.file.display());
+                self.last_flush_err_at.store(now_ms(), Ordering::Relaxed);
+                eprintln!("[tmdb] ERROR: failed to save {} (backing off 5m): {e}", self.file.display());
             }
         }
     }

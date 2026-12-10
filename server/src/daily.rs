@@ -315,6 +315,7 @@ fn lens_cache_key(kind: &str, id: &str) -> String {
 
 fn is_playback_idle(app: &App) -> bool {
     !app.stream.is_active()
+        && !app.is_shell_playing()
         && !crate::spool::is_connected()
         && !crate::mpv::running(app)
         && !crate::livebuf::is_active()
@@ -364,6 +365,7 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
     let app_root = app.data.parent().map(|p| p.to_path_buf());
     let step_a = tokio::task::spawn_blocking(move || {
         crate::extsubs::sweep_stale_temps(&data_dir);
+        crate::store::sweep_stale_atomic_temps(&data_dir);
 
         let ext_subs_mb = bytes_to_mb(dir_or_file_bytes(&data_dir.join("ext-subs")));
         let lens_bytes = dir_or_file_bytes(&data_dir.join("lens-cache.json"))
