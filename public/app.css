@@ -228,11 +228,16 @@ select.sel { height: 36px; border-radius: 8px; background: var(--bg-3); color: v
 /* ---------- player */
 .player [hidden] { display: none !important; }
 .player { position: fixed; inset: 0; z-index: 80; background: #000; cursor: default; outline: none; user-select: none; overflow: hidden; }
-.player.has-dock { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.22) #000; }
-.player.has-dock::-webkit-scrollbar { width: 8px; }
-.player.has-dock::-webkit-scrollbar-track { background: #000; }
-.player.has-dock::-webkit-scrollbar-thumb { background: rgba(255,255,255,.2); border-radius: 4px; }
-.player.has-dock::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,.35); }
+.player.has-dock { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: none; }
+.player.has-dock::-webkit-scrollbar,
+.player::-webkit-scrollbar,
+html:fullscreen::-webkit-scrollbar,
+body:fullscreen::-webkit-scrollbar,
+#player:fullscreen::-webkit-scrollbar,
+html.shell-video::-webkit-scrollbar,
+body.shell-video::-webkit-scrollbar,
+body.playing::-webkit-scrollbar { display: none; width: 0; height: 0; }
+html:fullscreen, body:fullscreen, #player:fullscreen, html.shell-video, body.shell-video, body.playing { scrollbar-width: none; }
 .p-stage { position: relative; width: 100%; height: 100vh; height: 100dvh; background: #000; overflow: hidden; }
 .p-video-shell { position: relative; width: 100%; height: 100%; background: #000; }
 .player video { width: 100%; height: 100%; object-fit: contain; background: #000; transition: transform .2s ease; display: block; }
