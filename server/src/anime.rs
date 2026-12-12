@@ -1147,7 +1147,7 @@ fn is_playback_idle_flags(
 
 fn is_playback_idle(app: &Arc<App>) -> bool {
     is_playback_idle_flags(
-        app.stream.is_active(),
+        app.stream.is_active() || app.is_shell_playing(),
         crate::mpv::running(app),
         crate::livebuf::is_active(),
         crate::livebuf::is_recording(),
@@ -1209,6 +1209,8 @@ pub async fn check_dub_watches(app: &Arc<App>) {
                 app.state.with(|st| { if let Some(m) = st["dubWatch"].as_object_mut() { m.remove(&key); } });
                 app.state.save();
                 app.memo.expire_prefix("anime");
+                app.memo.remove_prefix("radar");
+                crate::discover::check_wanted(app);
                 println!("[anime-dub-watch] DUB ARRIVED: {label}");
             } else {
                 app.state.with(|st| { if let Some(ent) = st["dubWatch"].get_mut(&key) { ent["lastCheck"] = json!(now_ms()); } });

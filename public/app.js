@@ -1518,19 +1518,122 @@ async function pageFights(qs) {
 
 // ---------------------------------------------------------------- Release Radar & Calendar (#/radar)
 let radarTab = 'all';
-async function pageRadar() {
+let gapFilter = 'all';
+async function pageRadar(qs) {
   const my = routeGen;
+  const qTab = qs ? new URLSearchParams(qs).get('tab') : null;
+  if (qTab && ['all', 'gaps', 'episodes', 'ufc', 'movies', 'upgrades'].includes(qTab)) radarTab = qTab;
   if (!SWR.get('/api/radar')?.data) {
-    view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">Release Radar</h1></div><div class="empty">Scanning your followed shows, digital drops &amp; UFC schedule…</div></div>';
+    view.innerHTML = '<div class="page-pad"><div class="page-head"><h1 class="page-title">Release Radar</h1></div><div class="empty">Scanning your followed shows, missing titles, dubs &amp; UFC schedule…</div></div>';
   }
-  const d = await apiCached('/api/radar', 120000).catch(() => null);
+  let [d, gd] = await Promise.all([
+    apiCached('/api/radar', 120000).catch(() => null),
+    apiCached('/api/radar/gaps', 120000).catch(() => null),
+  ]);
   if (my !== routeGen) return;
   if (!d) { view.innerHTML = '<div class="page-pad"><div class="empty">Couldn’t load Release Radar.</div></div>'; return; }
+  gd = gd || { activeWatches: [], arrived: [], gaps: [], counts: {} };
   const cnt = d.counts || {};
   const fmtDays = (n) => n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n > 1 ? `In ${n} days` : n === -1 ? 'Yesterday' : `${Math.abs(n)}d ago`;
+  const targetBadge = (t, sn) => {
+    if (t === '4k') return ['uhd', '4K Upgrade'];
+    if (t === 'dub') return ['dub', 'EN Dub'];
+    if (t === 'season' && sn) return ['season', `Season ${sn}`];
+    return ['missing', 'Missing / Clean HD'];
+  };
+  const watchCtaLabel = (g) => {
+    if (g.isWatching) return g.watchTarget === 'dub' ? '✓ Watching EN Dub' : g.watchTarget === '4k' ? '✓ Watching for 4K' : g.missingSeason ? `✓ Watching S${g.missingSeason}` : '✓ Watching';
+    if (g.watchTarget === 'season' && g.missingSeason) return `🔔 Watch Season ${g.missingSeason}`;
+    if (g.watchTarget === 'dub') return '🔔 Watch for EN Dub';
+    if (g.watchTarget === '4k') return '🔔 Watch for 4K';
+    return '🔔 Watch for Drop';
+  };
+  const renderWatchCard = (w, idx) => {
+    const [bCls, bLbl] = targetBadge(w.target, w.season);
+    const k = w.inLibrary && w.id ? remember({ k: w.k || 's', id: w.id, tmdb: w.tmdb, title: w.title, poster: w.poster }) : '';
+    const sub = [w.sub, w.statusText].filter(Boolean).join(' · ');
+    return `<div class="radar-card" ${k ? `data-open="${k}" tabindex="0" role="button" style="cursor:pointer"` : ''}>
+      <div class="radar-thumb">${w.poster ? `<img src="${esc(w.poster)}" alt="" loading="lazy" decoding="async">` : ''}</div>
+      <div>
+        <div class="radar-kicker"><span class="rcd-pill ${bCls}">${esc(bLbl)}</span>${w.year ? `<span class="muted" style="font-size:12px">${w.year}</span>` : ''}</div>
+        <div class="radar-title">${esc(w.title || 'Watched Title')}</div>
+        <div class="radar-sub">${esc(sub)}</div>
+        <div class="radar-acts">
+          ${k ? `<button class="btn btn-primary btn-sm" data-open="${k}">Open</button>` : ''}
+          <button class="btn btn-ghost btn-sm" data-gap-unwatch="${idx}">Remove Watch</button>
+        </div>
+      </div></div>`;
+  };
+  const renderGapCard = (g, idx) => {
+    const cls = g.gapType === 'season_gap' ? 'season' : g.gapType === 'no_dub' ? 'dub' : g.camOnly ? 'cam' : g.gapType === 'no_4k' ? 'uhd' : 'missing';
+    const k = g.inLibrary && g.id ? remember({ k: g.k, id: g.id, tmdb: g.tmdb, title: g.title, year: g.year, poster: g.poster, backdrop: g.backdrop }) : '';
+    return `<div class="radar-card" ${k ? `data-open="${k}" tabindex="0" role="button" style="cursor:pointer"` : ''}>
+      <div class="radar-thumb">${g.poster ? `<img src="${esc(g.poster)}" alt="" loading="lazy" decoding="async">` : ''}</div>
+      <div>
+        <div class="radar-kicker">
+          <span class="rcd-pill ${cls}">${esc(g.gapLabel)}</span>
+          ${g.rating ? `<span class="muted" style="font-size:12px">★ ${(+g.rating).toFixed(1)}</span>` : ''}
+        </div>
+        <div class="radar-title">${esc(g.title)}${g.year ? ` <span class="muted">(${g.year})</span>` : ''}</div>
+        ${g.overview ? `<div class="radar-sub" style="-webkit-line-clamp:2;display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden">${esc(g.overview)}</div>` : ''}
+        <div class="radar-acts">
+          ${k ? `<button class="btn btn-primary btn-sm" data-open="${k}">Open</button>` : ''}
+          <button class="btn btn-ghost btn-sm ${g.isWatching ? 'on' : ''}" data-gap-watch="${idx}">${watchCtaLabel(g)}</button>
+        </div>
+      </div></div>`;
+  };
   const draw = () => {
+    const gCnt = gd.counts || {};
     const show = (t) => radarTab === 'all' || radarTab === t;
     let body = '';
+    if (radarTab === 'gaps') {
+      const watches = gd.activeWatches || [];
+      const arrived = gd.arrived || [];
+      const allGaps = gd.gaps || [];
+      const shownGaps = gapFilter === 'all' ? allGaps : allGaps.filter((x) => x.gapType === gapFilter);
+      body += `<div class="gap-toolbar">
+        <div class="gap-kpis">
+          <div class="gap-kpi"><b>${gCnt.watching || 0}</b><span>Active Watches</span></div>
+          <div class="gap-kpi ok"><b>${gCnt.arrived || 0}</b><span>Just Arrived / Upgraded</span></div>
+          <div class="gap-kpi"><b>${gCnt.missing || 0}</b><span>Missing Trending</span></div>
+          <div class="gap-kpi"><b>${gCnt.seasonGap || 0}</b><span>Missing Seasons</span></div>
+          <div class="gap-kpi"><b>${gCnt.no4k || 0}</b><span>HD → 4K Gaps</span></div>
+          <div class="gap-kpi"><b>${gCnt.noDub || 0}</b><span>Anime EN Dub Gaps</span></div>
+        </div>
+        <button class="btn btn-accent btn-sm" id="gapScanBtn">↻ Scan Library Now</button>
+      </div>`;
+      body += `<div class="section-label">Your Active Watchlist &amp; Dub Alerts · ${watches.length}</div>`;
+      body += watches.length ? `<div class="radar-grid">${watches.map(renderWatchCard).join('')}</div>`
+        : '<div class="empty" style="padding:14px var(--gutter)">No active watches yet — click <b>🔔 Watch</b> on any missing title, season, 4K upgrade, or sub-only anime below.</div>';
+      if (arrived.length) {
+        body += `<div class="section-label">Recently Arrived &amp; Upgraded · ${arrived.length}</div>`;
+        body += `<div class="radar-grid">${arrived.slice(0, 12).map((a) => {
+          const k = a.id ? remember({ k: a.k || 'm', id: a.id, title: a.title, poster: a.poster }) : '';
+          return `<div class="radar-card" ${k ? `data-open="${k}" tabindex="0" role="button" style="cursor:pointer"` : ''}>
+            <div class="radar-thumb">${a.poster ? `<img src="${esc(a.poster)}" alt="" loading="lazy" decoding="async">` : ''}</div>
+            <div>
+              <div class="radar-kicker"><span class="rcd-pill ok">${esc(a.badge || 'Arrived')}</span></div>
+              <div class="radar-title">${esc(a.title)}</div>
+              <div class="radar-acts">${k ? `<button class="btn btn-primary btn-sm" data-open="${k}">Open</button>` : ''}</div>
+            </div></div>`;
+        }).join('')}</div>`;
+      }
+      body += `<div class="section-label">In-Demand Content Gaps (Strong 8K vs. TMDB Trending) · ${shownGaps.length}</div>
+        <div class="chips gap-subchips" style="padding:0 var(--gutter) 14px">
+          ${[['all', 'All Gaps', gCnt.totalGaps || 0],
+             ['missing', 'Missing Titles', gCnt.missing || 0],
+             ['season_gap', 'Missing Seasons', gCnt.seasonGap || 0],
+             ['no_4k', 'HD → 4K Upgrades', gCnt.no4k || 0],
+             ['no_dub', 'Anime EN Dubs', gCnt.noDub || 0]].map(([k, l, n]) => `<button class="chip ${gapFilter === k ? 'on' : ''}" data-gfilt="${k}">${l} <span class="chip-cnt">${n}</span></button>`).join('')}
+        </div>`;
+      body += shownGaps.length ? `<div class="radar-grid">${shownGaps.map((g) => renderGapCard(g, allGaps.indexOf(g))).join('')}</div>`
+        : '<div class="empty" style="padding:18px var(--gutter)">No gaps found in this category (add a TMDB key in Settings to scan trending gaps).</div>';
+    }
+    if (radarTab === 'all' && ((gd.activeWatches?.length || 0) > 0 || (gd.arrived?.length || 0) > 0)) {
+      const watches = (gd.activeWatches || []).slice(0, 6);
+      body += `<div class="section-label" style="display:flex;align-items:center;gap:12px"><span>Your Active Watches &amp; Dub Alerts · ${gd.activeWatches?.length || 0}</span><button class="btn btn-ghost btn-sm" data-rtab="gaps">Open Full Missing &amp; Dub Radar →</button></div>`;
+      body += watches.length ? `<div class="radar-grid">${watches.map(renderWatchCard).join('')}</div>` : '';
+    }
     if (show('episodes')) {
       const eps = d.episodes || [];
       body += `<div class="section-label">Upcoming &amp; Recent Episodes (Shows You Watch) · ${eps.length}</div>`;
@@ -1592,10 +1695,12 @@ async function pageRadar() {
       body += ups.length ? `<div class="grid" style="padding:0 var(--gutter)">${ups.map(poster).join('')}</div>`
         : '<div class="empty" style="padding:18px var(--gutter)">Quality baseline recorded — as your provider upgrades titles from CAM → HD or HD → 4K DV on future syncs, they’ll appear here automatically!</div>';
     }
+    const gapsChipCnt = (gCnt.totalGaps || 0) + (gCnt.watching || 0);
     view.innerHTML = `<div class="page-pad"><div class="page-head">
       <h1 class="page-title">Release Radar</h1>
       <div class="chips">
         ${[['all', 'Everything', (cnt.episodes || 0) + (cnt.ufc || 0) + (cnt.movies || 0)],
+           ['gaps', 'Missing & Dubs', gapsChipCnt],
            ['episodes', 'Episodes', cnt.episodes || 0],
            ['ufc', 'Upcoming UFC', cnt.ufc || 0],
            ['movies', 'Digital Drops', cnt.movies || 0],
@@ -1604,6 +1709,49 @@ async function pageRadar() {
       <a class="chip" href="#/4k?tier=cam" style="margin-left:auto">CAM-Only Watch (${cnt.camWatch || 0}) →</a>
     </div>${body}</div>`;
     $$('[data-rtab]').forEach((b) => (b.onclick = () => { radarTab = b.dataset.rtab; draw(); }));
+    $$('[data-gfilt]').forEach((b) => (b.onclick = () => { gapFilter = b.dataset.gfilt; draw(); }));
+    $('#gapScanBtn')?.addEventListener('click', async () => {
+      const btn = $('#gapScanBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Scanning…'; }
+      const fresh = await post('/api/radar/gaps/scan', {}).catch(() => null);
+      if (fresh) {
+        gd = fresh;
+        invalidateCache('/api/radar', '/api/radar/gaps');
+        d = await apiCached('/api/radar', 120000).catch(() => d);
+        toast(`Scan complete — ${gd.counts?.watching || 0} active watches · ${gd.counts?.totalGaps || 0} gaps`);
+        draw();
+      } else if (btn) {
+        btn.disabled = false; btn.textContent = '↻ Scan Library Now';
+      }
+    });
+    $$('[data-gap-unwatch]').forEach((b) => (b.onclick = async (ev) => {
+      ev.stopPropagation();
+      const w = (gd.activeWatches || [])[+b.dataset.gapUnwatch]; if (!w) return;
+      if (w.watchKind === 'dubWatch') {
+        await post('/api/anime/dub-watch', { kind: w.k === 'm' ? 'movie' : 'series', id: w.epId || w.id, sid: w.sid, on: false }).catch(() => {});
+      } else {
+        await post('/api/wanted', { mt: w.mt, tmdb: w.tmdb, on: false, title: w.title }).catch(() => {});
+      }
+      invalidateCache('/api/radar', '/api/radar/gaps');
+      gd = await api('/api/radar/gaps').catch(() => gd);
+      toast(`Removed watch for ${w.title}`);
+      draw();
+    }));
+    $$('[data-gap-watch]').forEach((b) => (b.onclick = async (ev) => {
+      ev.stopPropagation();
+      const g = (gd.gaps || [])[+b.dataset.gapWatch]; if (!g) return;
+      const nextOn = !g.isWatching;
+      await post('/api/wanted', {
+        mt: g.mt, tmdb: g.tmdb, on: nextOn,
+        target: g.watchTarget || 'clean',
+        season: g.missingSeason || undefined,
+        title: g.title, poster: g.poster || '', year: g.year || null,
+      }).catch(() => {});
+      invalidateCache('/api/radar', '/api/radar/gaps');
+      gd = await api('/api/radar/gaps').catch(() => gd);
+      toast(nextOn ? `Watching ${g.title} for ${g.gapLabel}` : `Stopped watching ${g.title}`);
+      draw();
+    }));
     $$('[data-radar-ufc]').forEach((b) => (b.onclick = (ev) => {
       ev.stopPropagation();
       const u = (d.ufc || [])[+b.dataset.radarUfc]; if (!u) return;
@@ -2592,7 +2740,7 @@ async function route() {
   const pages = {
     browse: () => pageBrowseAll(qs), person: () => pagePerson(p.split('/')[1]), home: pageHome,
     series: () => pageBrowse('series'), movies: () => pageBrowse('movies'), docs: pageDocs, anime: pageAnime,
-    '4k': () => pageShowcase(qs), fights: () => pageFights(qs), radar: pageRadar,
+    '4k': () => pageShowcase(qs), fights: () => pageFights(qs), radar: () => pageRadar(qs),
     marathons: () => pageMarathons(p.split('/')[1], qs), dna: pageDna, specials: () => pageSpecials(qs),
     sports: pageSports, live: pageLive, guide: pageGuide, tonight: pageTonight, mylist: pageMyList,
     search: () => pageSearch(new URLSearchParams(qs).get('q') || ''),
@@ -2916,7 +3064,7 @@ const Cmdk = (() => {
     { id: 'go-sports', icon: '⚽', title: 'Live Sports', sub: 'Live games, scores & team feeds', tag: 'Jump', kw: 'sports live games scores', run: () => { location.hash = '#/sports'; } },
     { id: 'go-live', icon: '📡', title: 'Live TV', sub: 'Browse live channels by region & group', tag: 'Jump', kw: 'live tv channels', run: () => { location.hash = '#/live'; } },
     { id: 'go-guide', icon: '🗓', title: 'TV Guide', sub: 'Programme grid & catch-up', tag: 'Jump', kw: 'guide epg catchup schedule', run: () => { location.hash = '#/guide'; } },
-    { id: 'go-radar', icon: '📅', title: 'Release Radar', sub: 'Upcoming episodes, digital drops & UFC schedule', tag: 'Jump', kw: 'radar upcoming calendar', run: () => { location.hash = '#/radar'; } },
+    { id: 'go-radar', icon: '📅', title: 'Release Radar', sub: 'Upcoming episodes, missing & dub radar, digital drops & UFC', tag: 'Jump', kw: 'radar upcoming calendar missing dub 4k gaps', run: () => { location.hash = '#/radar'; } },
     { id: 'go-marathons', icon: '🎞', title: 'Marathons & Watch Order', sub: 'Franchise binge guides in story or release order', tag: 'Jump', kw: 'marathons franchises watch order', run: () => { location.hash = '#/marathons'; } },
     { id: 'go-dna', icon: '🧬', title: 'Cinema DNA', sub: 'Your watch stats & favorite filmmakers', tag: 'Jump', kw: 'dna stats taste profile', run: () => { location.hash = '#/dna'; } },
     { id: 'go-specials', icon: '🎤', title: 'Stand-Up, Concerts & Prestige', sub: 'Comedy specials, concerts, IMDb 250 & World Cinema', tag: 'Jump', kw: 'standup comedy concerts imdb prestige', run: () => { location.hash = '#/specials'; } },
@@ -3301,7 +3449,8 @@ async function openDetail(it) {
     const latest = a.nextEp ? `Next: Ep ${a.nextEp}${a.nextTitle ? ` “${a.nextTitle}”` : ''}${a.nextDate ? ` (${a.nextDate})` : ''}`
       : a.lastEp ? `Latest: Ep ${a.lastEp}${a.lastTitle ? ` “${a.lastTitle}”` : ''}${a.lastDate ? ` (${a.lastDate})` : ''}` : '';
     const head = a.airedEps > 0 ? `${a.name} is airing now (${a.airedEps} eps aired)` : `${a.name} is airing now`;
-    return `<div class="airing-banner"><span><b>${esc(head)}</b>${latest ? ` · ${esc(latest)}` : ''} — not yet added to English catalogue.</span>${!d.following ? '<button class="btn btn-accent btn-sm" id="dAirFollow">🔔 Follow for new episodes</button>' : '<span class="muted">✓ Following for alerts</span>'}</div>`;
+    const seasonWatch = d.wanted?.target === 'season' && d.wanted?.season === a.season;
+    return `<div class="airing-banner"><span><b>${esc(head)}</b>${latest ? ` · ${esc(latest)}` : ''} — not yet added to English catalogue.</span><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${d.tmdb ? `<button class="btn btn-ghost btn-sm ${seasonWatch ? 'on' : ''}" id="dSeasonWatch" ${seasonWatch ? 'disabled' : ''}>${seasonWatch ? `✓ Watching for Season ${a.season}` : `🔔 Notify when Season ${a.season} drops`}</button>` : ''}${!d.following ? '<button class="btn btn-accent btn-sm" id="dAirFollow">🔔 Follow for new episodes</button>' : '<span class="muted">✓ Following for alerts</span>'}</div></div>`;
   })() : '';
 
   openModal(`<div class="sheet">
@@ -3317,6 +3466,7 @@ async function openDetail(it) {
         ${isSeries ? `<button class="btn btn-round ${d.following ? 'on' : ''}" id="dFollow" title="${d.following ? 'Following: you get new-episode alerts' : 'Follow for new-episode alerts'}" aria-label="Follow">${d.following ? I.bellOn : I.bell}</button>` : ''}</div></div></div>
     <div class="sheet-body"><div>
         <div class="meta">${meta}</div>
+        ${!d.uhd && !d.camOnly && d.tmdb ? `<div class="detail-watch-bar"><button type="button" class="btn btn-ghost btn-sm ${d.wanted?.target === '4k' ? 'on' : ''}" id="dWatch4k">${d.wanted?.target === '4k' ? '✓ Watching for 4K upgrade' : '🔔 Notify when 4K drops'}</button></div>` : ''}
         ${d.camOnly ? `<div class="cam-banner"><span><b>CAM / Telesync Rip:</b> Only a lower-quality theatre rip is currently available.</span>${d.tmdb ? '<button class="btn btn-accent btn-sm" id="dCamWatch">🔔 Notify when clean HD / 4K drops</button>' : ''}</div>` : ''}
         ${d.scores ? `<div class="scores">${d.scores.imdb ? `<span class="score imdb" title="${esc(d.scores.votes)} votes"><b>IMDb</b> ${esc(d.scores.imdb)}</span>` : ''}${d.scores.rt ? `<span class="score rt"><b>${parseInt(d.scores.rt) >= 60 ? '🍅' : '🤢'}</b> ${esc(d.scores.rt)}</span>` : ''}${d.scores.mc ? `<span class="score mc"><b>MC</b> ${esc(d.scores.mc)}</span>` : ''}${d.scores.awards && /won|win/i.test(d.scores.awards) ? `<span class="score aw">🏆 ${esc(d.scores.awards.split('.')[0])}</span>` : ''}</div>` : ''}
         ${d.tagline ? `<p class="tagline">${esc(d.tagline)}</p>` : ''}
@@ -3398,6 +3548,25 @@ async function openDetail(it) {
     toast(d.following ? `Following ${d.title}. You'll get an alert when new episodes land` : 'Stopped following');
   };
   if ($('#dAirFollow')) $('#dAirFollow').onclick = () => $('#dFollow')?.click();
+  if ($('#dSeasonWatch') && d.airingSeason?.season) $('#dSeasonWatch').onclick = async () => {
+    const sn = d.airingSeason.season;
+    await post('/api/wanted', { mt: 'tv', tmdb: d.tmdb, on: true, target: 'season', season: sn, title: d.title, poster: d.poster || '', year: d.year || null }).catch(() => {});
+    d.wanted = { target: 'season', season: sn };
+    $('#dSeasonWatch').textContent = `✓ Watching for Season ${sn}`;
+    $('#dSeasonWatch').classList.add('on');
+    $('#dSeasonWatch').disabled = true;
+    invalidateCache('/api/radar', '/api/radar/gaps');
+    toast(`Watching ${d.title} — we'll alert you the moment Season ${sn} drops`);
+  };
+  if ($('#dWatch4k')) $('#dWatch4k').onclick = async () => {
+    const nextOn = d.wanted?.target !== '4k';
+    await post('/api/wanted', { mt: isSeries ? 'tv' : 'movie', tmdb: d.tmdb, on: nextOn, target: '4k', title: d.title, poster: d.poster || '', year: d.year || null }).catch(() => {});
+    d.wanted = nextOn ? { target: '4k' } : null;
+    $('#dWatch4k').textContent = nextOn ? '✓ Watching for 4K upgrade' : '🔔 Notify when 4K drops';
+    $('#dWatch4k').classList.toggle('on', nextOn);
+    invalidateCache('/api/radar', '/api/radar/gaps');
+    toast(nextOn ? `Watching ${d.title} for 4K upgrade` : `Removed 4K watch for ${d.title}`);
+  };
   // Muted trailer plays in the header after a moment (Trailer button = with sound).
   clearTimeout(detailTrailerT);
   if (d.trailer) detailTrailerT = setTimeout(() => {

@@ -1,8 +1,10 @@
 // Release Radar & Digital-Drop Calendar + Spoiler-Free UFC Fight Card Lineup Fetcher.
 // Uses ONLY local catalog/state + free public APIs (TMDB via cached `app.tmdb` and ESPN's public
 // MMA UFC scoreboard API cached locally). Never touches the IPTV provider.
+use crate::anime::{is_anime_item, movie_dub_status, series_dub_summary};
 use crate::app::App;
 use crate::catalog::Item;
+use crate::discover::{cached_max_season_for_series, hidden_by, hide_prefs};
 use crate::fights::{collect_fights_cached, parse_fight, CanonicalFight};
 use crate::rec::{hidden_ratings, sp};
 use crate::showcase::{best_tier, is_cam_only, recent_upgrades, QualityTier};
@@ -2275,6 +2277,418 @@ pub async fn fight_card(app: Arc<App>, id: i64) -> Value {
 // 5. Combined Release Radar endpoint payload
 // ---------------------------------------------------------------------------
 
+/// Pure gap classification helper for in-demand content auditing.
+#[allow(clippy::too_many_arguments)]
+fn classify_gap_kind(
+    in_library: bool,
+    cam_only: bool,
+    is_series: bool,
+    is_anime_ja: bool,
+    prov_max_season: i64,
+    tmdb_seasons: i64,
+    dub_status: &str,
+    has_4k: bool,
+) -> Option<(&'static str, String, &'static str, i64)> {
+    if !in_library {
+        return Some(("missing", "Missing from library".into(), "clean", 0));
+    }
+    if cam_only {
+        return Some(("no_4k", "CAM Rip Only".into(), "clean", 0));
+    }
+    if is_series && prov_max_season > 0 && tmdb_seasons > prov_max_season {
+        let next_s = prov_max_season + 1;
+        return Some((
+            "season_gap",
+            format!("Season {next_s} Missing (S1–S{prov_max_season} in library)"),
+            "season",
+            next_s,
+        ));
+    }
+    if is_series && is_anime_ja && (dub_status == "no" || dub_status == "unknown") {
+        let label = if dub_status == "no" {
+            "Sub-Only · No EN Dub"
+        } else {
+            "Anime · Dub Unverified"
+        };
+        return Some(("no_dub", label.into(), "dub", 0));
+    }
+    if !has_4k {
+        return Some(("no_4k", "HD Only · No 4K".into(), "4k", 0));
+    }
+    None
+}
+
+/// Supercharged Missing & Dub Radar payload (`GET /api/radar/gaps`):
+/// active Wanted + dubWatch monitors, recent arrivals/upgrades, and zero-IPTV-stream
+/// TMDB trending/anime content-gap cross-references.
+pub async fn gaps_radar(app: Arc<App>) -> Value {
+    let hide_ratings = hidden_ratings(&app);
+    let hide = hide_prefs(&app);
+    let empty_su: HashSet<i64> = HashSet::new();
+    let today = local_today();
+    let max_release_horizon = today
+        .checked_add_days(Days::new(30))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "9999-12-31".to_string());
+
+    // Fetch trending movies/TV and top Japanese animation concurrently via cached TMDB client (0 IPTV connections).
+    let (mov_tr, tv_tr, anime_tr) = if app.tmdb.enabled() {
+        tokio::join!(
+            app.tmdb.pages("/trending/movie/week", 2, NO, 6 * TTL_H),
+            app.tmdb.pages("/trending/tv/week", 2, NO, 6 * TTL_H),
+            app.tmdb.pages(
+                "/discover/tv",
+                2,
+                [
+                    sp("with_genres", "16"),
+                    sp("with_original_language", "ja"),
+                    sp("sort_by", "popularity.desc"),
+                    sp("vote_count.gte", "120"),
+                ],
+                6 * TTL_H,
+            ),
+        )
+    } else {
+        (vec![], vec![], vec![])
+    };
+
+    let cat = app.catalog();
+    let mut active_watches: Vec<Value> = Vec::new();
+    let mut watching_tmdb_keys: HashSet<String> = HashSet::new();
+    let mut watching_sids: HashSet<i64> = HashSet::new();
+    let mut arrived_list: Vec<Value> = Vec::new();
+    let mut arrived_seen: HashSet<(String, i64)> = HashSet::new();
+
+    app.state.read(|st| {
+        for (k, w) in st["wanted"].as_object().into_iter().flatten() {
+            let Some((mt, tmdb)) = k.split_once(':') else { continue };
+            watching_tmdb_keys.insert(k.clone());
+            let target = {
+                let raw = s(&w["target"]).trim().to_ascii_lowercase();
+                if raw.is_empty() { "clean".to_string() } else { raw }
+            };
+            let want_season = w["season"].as_i64().unwrap_or(0);
+            let lib_it = cat.by_tmdb(mt, tmdb);
+            let cam_only = lib_it.is_some_and(|it| is_cam_only(&app, it));
+            let hd_avail = lib_it.is_some() && !cam_only;
+            let status_txt = if cam_only {
+                "CAM rip only — waiting for clean HD".to_string()
+            } else if lib_it.is_some() {
+                match target.as_str() {
+                    "4k" => "HD in library — waiting for 4K".to_string(),
+                    "dub" => "Sub-only — waiting for EN dub".to_string(),
+                    "season" if want_season > 0 => format!("Waiting for Season {want_season}"),
+                    _ => "In library".to_string(),
+                }
+            } else if target == "season" && want_season > 0 {
+                format!("Waiting for Season {want_season}")
+            } else {
+                "Not yet in library".to_string()
+            };
+            let poster = {
+                let p = s(&w["poster"]);
+                if !p.is_empty() {
+                    p
+                } else {
+                    lib_it.map(|it| it.poster.replace("/t/p/w600_and_h900_bestv2/", "/t/p/w342/")).unwrap_or_default()
+                }
+            };
+            let title = {
+                let t = s(&w["title"]);
+                if !t.is_empty() { t } else { lib_it.map(|it| it.title.clone()).unwrap_or_default() }
+            };
+            active_watches.push(json!({
+                "watchKind": "wanted",
+                "key": k,
+                "mt": mt,
+                "k": if mt == "tv" { "s" } else { "m" },
+                "id": lib_it.map(|it| it.id),
+                "tmdb": tmdb,
+                "title": title,
+                "poster": poster,
+                "year": w["year"].clone(),
+                "target": target,
+                "season": if want_season > 0 { json!(want_season) } else { Value::Null },
+                "inLibrary": lib_it.is_some(),
+                "camOnly": cam_only,
+                "hdAvailable": hd_avail,
+                "statusText": status_txt,
+                "t": w["t"].as_i64().unwrap_or(0),
+            }));
+        }
+
+        for (key, w) in st["dubWatch"].as_object().into_iter().flatten() {
+            let sid = w["sid"].as_i64().unwrap_or(0);
+            if sid > 0 {
+                watching_sids.insert(sid);
+            }
+            let eid = w["id"].as_i64().unwrap_or(0);
+            let kind = s(&w["kind"]);
+            let lib_it = if sid > 0 {
+                cat.series_item(sid)
+            } else if kind == "movie" && eid > 0 {
+                cat.movie(eid)
+            } else {
+                None
+            };
+            let poster = lib_it
+                .map(|it| it.poster.replace("/t/p/w600_and_h900_bestv2/", "/t/p/w342/"))
+                .unwrap_or_default();
+            active_watches.push(json!({
+                "watchKind": "dubWatch",
+                "key": if !s(&w["key"]).is_empty() { s(&w["key"]) } else { key.clone() },
+                "id": if sid > 0 { json!(sid) } else { json!(eid) },
+                "epId": eid,
+                "sid": if sid > 0 { json!(sid) } else { Value::Null },
+                "k": if kind == "movie" { "m" } else { "s" },
+                "mt": if kind == "movie" { "movie" } else { "tv" },
+                "tmdb": lib_it.and_then(|it| it.tmdb.clone()),
+                "title": s(&w["title"]),
+                "sub": s(&w["sub"]),
+                "poster": poster,
+                "target": "dub",
+                "inLibrary": lib_it.is_some(),
+                "statusText": "Auto-probing daily while idle for EN dub",
+                "lastCheck": w["lastCheck"].as_i64().unwrap_or(0),
+                "t": w["addedAt"].as_i64().unwrap_or_else(|| w["t"].as_i64().unwrap_or(0)),
+            }));
+        }
+
+        for (_k, a) in st["arrived"].as_object().into_iter().flatten() {
+            let ek = s(&a["k"]);
+            let eid = a["id"].as_i64().unwrap_or(0);
+            let target = s(&a["target"]);
+            let sn = a["season"].as_i64().unwrap_or(0);
+            let label = match target.as_str() {
+                "4k" => "Upgraded to 4K".to_string(),
+                "dub" => "English Dub Arrived".to_string(),
+                "season" if sn > 0 => format!("Season {sn} Dropped"),
+                _ => "Now Available (Clean)".to_string(),
+            };
+            if eid > 0 {
+                arrived_seen.insert((ek.clone(), eid));
+            }
+            arrived_list.push(json!({
+                "k": ek,
+                "id": eid,
+                "title": s(&a["title"]),
+                "poster": s(&a["poster"]),
+                "target": target,
+                "season": if sn > 0 { json!(sn) } else { Value::Null },
+                "badge": label,
+                "t": a["t"].as_i64().unwrap_or(0),
+            }));
+        }
+    });
+
+    active_watches.sort_by(|a, b| {
+        b["t"].as_i64().unwrap_or(0).cmp(&a["t"].as_i64().unwrap_or(0))
+            .then_with(|| s(&a["title"]).cmp(&s(&b["title"])))
+    });
+
+    for u in recent_upgrades(&app) {
+        let ek = s(&u["k"]);
+        let eid = u["id"].as_i64().unwrap_or(0);
+        if eid > 0 && !arrived_seen.insert((ek.clone(), eid)) {
+            continue;
+        }
+        let mut obj = u.clone();
+        if obj.get("badge").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+            let ql = s(&obj["qualityLabel"]);
+            obj["badge"] = json!(if !ql.is_empty() { ql } else { "Upgraded".to_string() });
+        }
+        arrived_list.push(obj);
+    }
+    arrived_list.sort_by(|a, b| b["t"].as_i64().unwrap_or(0).cmp(&a["t"].as_i64().unwrap_or(0)));
+    arrived_list.truncate(36);
+
+    // Deduplicate and classify TMDB candidates against the local catalog.
+    let mut seen_tmdb: HashSet<(String, String)> = HashSet::new();
+    let mut gap_candidates: Vec<(i32, f64, Value)> = Vec::new();
+    let mut count_missing = 0usize;
+    let mut count_season = 0usize;
+    let mut count_no4k = 0usize;
+    let mut count_nodub = 0usize;
+
+    let mut consider = |raw: &Value, mt: &str, force_anime_hint: bool| {
+        let tmdb = raw["id"]
+            .as_i64()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| s(&raw["id"]));
+        if tmdb.is_empty() || tmdb == "0" {
+            return;
+        }
+        if !seen_tmdb.insert((mt.to_string(), tmdb.clone())) {
+            return;
+        }
+        if hide_ratings.contains(&format!("{mt}:{tmdb}")) {
+            return;
+        }
+        let poster_path = s(&raw["poster_path"]);
+        if poster_path.is_empty() {
+            return;
+        }
+        let genres: Vec<i64> = raw["genre_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_i64())
+            .collect();
+        let lang = s(&raw["original_language"]);
+        if !hide.is_empty() && hidden_by(&hide, &genres, &lang, "", &[], &empty_su) {
+            return;
+        }
+
+        let date_str = if mt == "movie" {
+            s(&raw["release_date"])
+        } else {
+            s(&raw["first_air_date"])
+        };
+        let year = date_str.get(0..4).and_then(|y| y.parse::<i32>().ok());
+        let title = if mt == "movie" {
+            s(&raw["title"])
+        } else {
+            s(&raw["name"])
+        };
+        if title.is_empty() {
+            return;
+        }
+        let popularity = raw["popularity"].as_f64().unwrap_or(0.0);
+        let rating = (raw["vote_average"].as_f64().unwrap_or(0.0) * 10.0).round() / 10.0;
+        let is_series = mt == "tv";
+        let lib_it = cat.by_tmdb(mt, &tmdb);
+
+        // Skip unreleased far-future announcements (>30d out) if missing from catalog
+        if lib_it.is_none() && !date_str.is_empty() && date_str > max_release_horizon {
+            return;
+        }
+
+        let is_anime_ja = force_anime_hint
+            || (is_series && genres.contains(&16) && lang == "ja")
+            || lib_it.is_some_and(|it| is_anime_item(&app, it));
+        let cam_only = lib_it.is_some_and(|it| is_cam_only(&app, it));
+        let has_4k = lib_it.is_some_and(|it| best_tier(&app, it) >= QualityTier::Uhd4k);
+        let prov_max = if is_series {
+            lib_it.map(|it| cached_max_season_for_series(&app, it)).unwrap_or(0)
+        } else {
+            0
+        };
+        let tmdb_seasons = lib_it
+            .and_then(|it| app.meta_of(it))
+            .map(|m| m.ns)
+            .unwrap_or(0);
+        let dub_status = match (is_series, lib_it) {
+            (true, Some(it)) if is_anime_ja => series_dub_summary(&app, it.id).0,
+            (false, Some(it)) if is_anime_ja => movie_dub_status(&app, it),
+            _ => "yes",
+        };
+
+        let Some((gap_type, gap_label, watch_target, missing_season)) = classify_gap_kind(
+            lib_it.is_some(),
+            cam_only,
+            is_series,
+            is_anime_ja,
+            prov_max,
+            tmdb_seasons,
+            dub_status,
+            has_4k,
+        ) else {
+            return;
+        };
+
+        match gap_type {
+            "missing" => count_missing += 1,
+            "season_gap" => count_season += 1,
+            "no_4k" => count_no4k += 1,
+            "no_dub" => count_nodub += 1,
+            _ => {}
+        }
+
+        let priority = match gap_type {
+            "season_gap" => 0,
+            "missing" => 1,
+            "no_dub" if dub_status == "no" => 2,
+            "no_dub" => 3,
+            "no_4k" if cam_only => 4,
+            _ => 5,
+        };
+        let is_watching = watching_tmdb_keys.contains(&format!("{mt}:{tmdb}"))
+            || lib_it.is_some_and(|it| watching_sids.contains(&it.id));
+
+        gap_candidates.push((
+            priority,
+            popularity,
+            json!({
+                "gapType": gap_type,
+                "gapLabel": gap_label,
+                "watchTarget": watch_target,
+                "missingSeason": if missing_season > 0 { json!(missing_season) } else { Value::Null },
+                "mt": mt,
+                "k": if is_series { "s" } else { "m" },
+                "id": lib_it.map(|it| it.id),
+                "tmdb": tmdb,
+                "title": title,
+                "year": year,
+                "poster": tmdb_img(&poster_path, "w342"),
+                "backdrop": tmdb_img(&s(&raw["backdrop_path"]), "w1280"),
+                "overview": s(&raw["overview"]),
+                "rating": rating,
+                "popularity": popularity,
+                "inLibrary": lib_it.is_some(),
+                "camOnly": cam_only,
+                "has4k": has_4k,
+                "isAnime": is_anime_ja,
+                "dubStatus": if is_anime_ja { json!(dub_status) } else { Value::Null },
+                "isWatching": is_watching,
+            }),
+        ));
+    };
+
+    for m in &mov_tr {
+        consider(m, "movie", false);
+    }
+    for t in &tv_tr {
+        consider(t, "tv", false);
+    }
+    for a in &anime_tr {
+        consider(a, "tv", true);
+    }
+
+    gap_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+
+    // Keep balanced representation across buckets up to 96 cards.
+    let mut bucket_counts: HashMap<String, usize> = HashMap::new();
+    let mut gaps: Vec<Value> = Vec::with_capacity(96);
+    for (_, _, item) in gap_candidates {
+        let gt = s(&item["gapType"]);
+        let n = bucket_counts.entry(gt).or_insert(0);
+        if *n >= 28 {
+            continue;
+        }
+        *n += 1;
+        gaps.push(item);
+        if gaps.len() >= 96 {
+            break;
+        }
+    }
+
+    json!({
+        "activeWatches": active_watches,
+        "arrived": arrived_list,
+        "gaps": gaps,
+        "counts": {
+            "watching": active_watches.len(),
+            "arrived": arrived_list.len(),
+            "missing": count_missing,
+            "seasonGap": count_season,
+            "no4k": count_no4k,
+            "noDub": count_nodub,
+            "totalGaps": count_missing + count_season + count_no4k + count_nodub,
+        },
+        "scannedAt": now_ms(),
+    })
+}
+
 /// Combined Release Radar & Digital-Drop Calendar payload:
 /// upcoming episodes, upcoming/digital-drop movies, spoiler-free UFC schedule,
 /// recent 4K/clean quality upgrades, and summary counts.
@@ -2286,11 +2700,11 @@ pub async fn radar(app: Arc<App>) -> Value {
     );
     let upgrades = recent_upgrades(&app);
 
-    let wanted_count = app.state.read(|st| {
-        st["wanted"]
-            .as_object()
-            .map(|m| m.len())
-            .unwrap_or(0)
+    let (wanted_count, dub_watch_count) = app.state.read(|st| {
+        (
+            st["wanted"].as_object().map(|m| m.len()).unwrap_or(0),
+            st["dubWatch"].as_object().map(|m| m.len()).unwrap_or(0),
+        )
     });
     let cam_watch = movies
         .iter()
@@ -2309,6 +2723,8 @@ pub async fn radar(app: Arc<App>) -> Value {
             "ufc": ufc.len(),
             "upgrades": upgrades.len(),
             "wanted": wanted_count,
+            "dubWatch": dub_watch_count,
+            "watching": wanted_count + dub_watch_count,
             "camWatch": cam_watch
         }
     })
@@ -2751,5 +3167,30 @@ mod tests {
         let safe = sanitize_event_for_spoiler_free(&stale_cached);
         assert_eq!(safe.bouts[1].fighter_a, "Adam Loser");
         assert_eq!(safe.bouts[1].fighter_b, "Zed Winner");
+    }
+
+    #[test]
+    fn classify_gap_kind_detects_missing_cam_season_dub_and_4k() {
+        assert_eq!(
+            classify_gap_kind(false, false, false, false, 0, 0, "yes", false).map(|x| (x.0, x.2, x.3)),
+            Some(("missing", "clean", 0))
+        );
+        assert_eq!(
+            classify_gap_kind(true, true, false, false, 0, 0, "yes", false).map(|x| (x.0, x.2, x.3)),
+            Some(("no_4k", "clean", 0))
+        );
+        assert_eq!(
+            classify_gap_kind(true, false, true, true, 1, 2, "yes", false).map(|x| (x.0, x.2, x.3)),
+            Some(("season_gap", "season", 2))
+        );
+        assert_eq!(
+            classify_gap_kind(true, false, true, true, 2, 2, "no", false).map(|x| (x.0, x.2, x.3)),
+            Some(("no_dub", "dub", 0))
+        );
+        assert_eq!(
+            classify_gap_kind(true, false, false, false, 0, 0, "yes", false).map(|x| (x.0, x.2, x.3)),
+            Some(("no_4k", "4k", 0))
+        );
+        assert_eq!(classify_gap_kind(true, false, false, false, 0, 0, "yes", true), None);
     }
 }

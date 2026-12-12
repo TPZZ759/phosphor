@@ -471,6 +471,8 @@ fn build_app_router(app: Arc<App>) -> Router {
         .route("/api/fights", get(fights_page)).route("/api/fights/browse", get(fights_browse)).route("/api/fights/card/{id}", get(fights_card))
         .route("/api/showcase", get(showcase_page)).route("/api/showcase/browse", get(showcase_browse)).route("/api/showcase/upgrades", get(showcase_upgrades))
         .route("/api/radar", get(radar_page))
+        .route("/api/radar/gaps", get(radar_gaps_page))
+        .route("/api/radar/gaps/scan", post(radar_gaps_scan))
         .route("/api/dna", get(dna_page)).route("/api/specials", get(specials_page)).route("/api/specials/browse", get(specials_browse))
         .route("/api/marathons", get(marathons_page)).route("/api/marathons/{slug}", get(marathons_detail)).route("/api/marathons/{slug}/order", post(marathons_set_order))
         .route("/api/extsubs/search", get(extsubs_search)).route("/api/extsubs/fetch", post(extsubs_fetch)).route("/api/extsubs/file/{name}", get(extsubs_file)).route("/api/extsubs/sync/{key}", get(extsubs_sync))
@@ -609,6 +611,7 @@ async fn after_catalog(app: Arc<App>) {
             json!({ "k": u["k"], "id": u["id"], "title": u["title"], "label": "View title" }));
     }
     discover::check_wanted(&app);
+    discover::check_wanted_seasons(&app).await;
     for ev in fights::check_new_ufc(&app) {
         let title = s(&ev["title"]);
         let body = if !s(&ev["matchup"]).is_empty() { s(&ev["matchup"]) } else { "New UFC replay available".into() };
@@ -1139,6 +1142,19 @@ async fn radar_page(State(app): A) -> Response {
     let b = app.memo_bytes("radar", 15 * 60_000, radar::radar).await;
     ja_bytes(b)
 }
+async fn radar_gaps_page(State(app): A) -> Response {
+    if let Some(r) = not_ready(&app) { return r; }
+    let b = app.memo_bytes("radar:gaps", 15 * 60_000, radar::gaps_radar).await;
+    ja_bytes(b)
+}
+async fn radar_gaps_scan(State(app): A) -> Response {
+    if let Some(r) = not_ready(&app) { return r; }
+    discover::check_wanted(&app);
+    discover::check_wanted_seasons(&app).await;
+    app.memo.remove_prefix("radar");
+    let v = radar::gaps_radar(app).await;
+    j(v)
+}
 async fn dna_page(State(app): A) -> Response {
     if let Some(r) = not_ready(&app) { return r; }
     let b = app.memo_bytes("dna", 10 * 60_000, dna::profile).await;
@@ -1202,7 +1218,11 @@ async fn anime_check_series(State(app): A, Path(id): Path<i64>, body: Option<Jso
     }
 }
 async fn anime_dub_watch_get(State(app): A) -> Response { j(anime::dub_watch_list(&app)) }
-async fn anime_dub_watch_post(State(app): A, Json(b): Json<Value>) -> Response { j(anime::dub_watch_set(&app, &b)) }
+async fn anime_dub_watch_post(State(app): A, Json(b): Json<Value>) -> Response {
+    let res = anime::dub_watch_set(&app, &b);
+    app.memo.remove_prefix("radar");
+    j(res)
+}
 async fn extsubs_search(State(app): A, Query(q): Q) -> Response {
     let mt = q.get("mt").map(|x| x.as_str()).unwrap_or("movie");
     let tmdb = q.get("tmdb").map(|x| x.as_str()).unwrap_or("");
@@ -1633,9 +1653,14 @@ async fn wanted(State(app): A, Json(b): Json<Value>) -> Response {
     let k = format!("{}:{}", s(&b["mt"]), s(&b["tmdb"]));
     let target = {
         let raw = s(&b["target"]).trim().to_ascii_lowercase();
-        if matches!(raw.as_str(), "clean" | "4k" | "dub") { raw } else { "clean".to_string() }
+        if matches!(raw.as_str(), "clean" | "4k" | "dub" | "season") { raw } else { "clean".to_string() }
     };
-    app.state.with(|st| if b["on"].as_bool().unwrap_or(false) { st["wanted"][&k] = json!({ "title": b["title"], "poster": b["poster"], "year": b["year"], "target": target, "t": now_ms() }); } else if let Some(m) = st["wanted"].as_object_mut() { m.remove(&k); });
+    let season = b["season"].as_i64().filter(|&n| n > 0);
+    app.state.with(|st| if b["on"].as_bool().unwrap_or(false) {
+        let mut entry = json!({ "title": b["title"], "poster": b["poster"], "year": b["year"], "target": target, "t": now_ms() });
+        if let Some(sn) = season { entry["season"] = json!(sn); }
+        st["wanted"][&k] = entry;
+    } else if let Some(m) = st["wanted"].as_object_mut() { m.remove(&k); });
     sync::push(&app, if b["on"].as_bool().unwrap_or(false) { "watchlist" } else { "unwatchlist" }, sync::ids_body(&s(&b["mt"]), &s(&b["tmdb"])));
     app.state.save(); app.memo.remove_prefix("radar"); app.memo.remove_prefix("showcase"); j(json!({ "ok": true }))
 }
@@ -2449,6 +2474,8 @@ async fn movie_detail(State(app): A, Path(id): Path<i64>) -> Response {
     ));
     let movie_cat_name = cat.cat_name("movie", &it.cat);
     apply_ufc_spoiler_mask(&mut out, &it.title, &movie_cat_name, ufc_spoiler_free);
+    let wanted_entry = it.tmdb.as_deref().and_then(|t| app.state.read(|st| st["wanted"].get(format!("movie:{t}")).cloned())).unwrap_or(Value::Null);
+    out["wanted"] = wanted_entry;
     out["watched"] = json!(watched); out["inList"] = json!(in_list); out["tmdb"] = json!(it.tmdb); out["imdb"] = json!(imdb); out["myRating"] = json!(my); out["resume"] = json!(resume); out["similar"] = json!(similar);
     out["extSub"] = json!(extsubs::cached_vtt(&app, &format!("m:{}", it.id)));
     let m_meta = app.meta_of(&it);
@@ -2788,7 +2815,14 @@ async fn series_detail(State(app): A, Path(id): Path<i64>) -> Response {
     out["status"] = json!(s(&dd["status"])); out["network"] = json!(s(&dd["networks"][0]["name"]));
     out["seasons"] = json!(seasons); out["nextUp"] = next_up; out["castIds"] = cast_ids(&dd);
     out["scores"] = if !imdb.is_empty() && imdb != meta_imdb { extras::Omdb::ratings(&app, &imdb).await } else { pre_scores };
-    let (watched, in_list, my, following) = app.state.read(|st| (st["watched"].get(format!("tv:{}", tm.clone().unwrap_or_default())).is_some(), st["list"].get(format!("s:{}", it.id)).is_some(), tm.as_ref().and_then(|t| st["ratings"][format!("tv:{t}")]["v"].as_i64()).unwrap_or(0), st["follows"].get(&sid).is_some()));
+    let (watched, in_list, my, following, wanted_entry) = app.state.read(|st| (
+        st["watched"].get(format!("tv:{}", tm.clone().unwrap_or_default())).is_some(),
+        st["list"].get(format!("s:{}", it.id)).is_some(),
+        tm.as_ref().and_then(|t| st["ratings"][format!("tv:{t}")]["v"].as_i64()).unwrap_or(0),
+        st["follows"].get(&sid).is_some(),
+        it.tmdb.as_deref().and_then(|t| st["wanted"].get(format!("tv:{t}")).cloned()).unwrap_or(Value::Null),
+    ));
+    out["wanted"] = wanted_entry;
     out["watched"] = json!(watched); out["inList"] = json!(in_list); out["tmdb"] = json!(it.tmdb); out["imdb"] = json!(imdb); out["myRating"] = json!(my); out["following"] = json!(following); out["newCount"] = json!(new_ids.len()); out["similar"] = json!(similar);
     let m_meta = app.meta_of(&it);
     let plats = cat.item_platforms(&it);

@@ -1881,3 +1881,24 @@ html.shell-video:not(.shell-mini) #mobileNav { visibility: hidden !important; po
   .pd-body { padding: 14px 14px calc(28px + env(safe-area-inset-bottom)); }
   .player.mini-float .p-video-shell { bottom: calc(74px + env(safe-area-inset-bottom)); }
 }
+
+/* Missing & Dub Radar */
+.gap-toolbar {
+  display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+  padding: 0 var(--gutter) 14px;
+}
+.gap-kpis { display: flex; flex-wrap: wrap; gap: 10px; }
+.gap-kpi {
+  min-width: 118px; padding: 10px 14px; border-radius: 10px;
+  background: var(--bg-2); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.gap-kpi b { font-size: 18px; font-weight: 800; line-height: 1.1; color: var(--text); }
+.gap-kpi.ok b { color: #7af2be; }
+.gap-kpi span { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.rcd-pill.missing { background: rgba(255, 77, 94, .16); color: #ff9ca6; border-color: rgba(255, 77, 94, .35); }
+.rcd-pill.season { background: rgba(255, 181, 71, .16); color: #ffd085; border-color: rgba(255, 181, 71, .35); }
+.rcd-pill.uhd { background: rgba(110, 175, 255, .16); color: #a7d0ff; border-color: rgba(110, 175, 255, .35); }
+.rcd-pill.dub { background: rgba(182, 134, 255, .16); color: #d8beff; border-color: rgba(182, 134, 255, .38); }
+.btn-sm.on { background: rgba(61, 220, 151, .16); border-color: rgba(61, 220, 151, .38); color: #7af2be; }
+.detail-watch-bar { margin: 8px 0 6px; display: flex; gap: 8px; flex-wrap: wrap; }

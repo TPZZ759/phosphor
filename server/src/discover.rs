@@ -1466,18 +1466,44 @@ pub async fn deep_search(app: Arc<App>, q: &HashMap<String, String>) -> Value {
 }
 
 // ---------- wanted list
-fn wanted_satisfied(target: &str, cam_only: bool, has_4k: bool, has_dub: bool) -> bool {
+pub(crate) fn cached_max_season_for_series(app: &App, it: &Item) -> i64 {
+    let mut sids = vec![it.id];
+    for v in &it.variants {
+        if !v.cam && !sids.contains(&v.id) {
+            sids.push(v.id);
+        }
+    }
+    let g = app.xinfo.lock().unwrap();
+    let mut max_sn = 0i64;
+    for sid in sids {
+        if let Some((_, info)) = g.get(&format!("get_series_info:{sid}")) {
+            if let Some(m) = info["episodes"].as_object() {
+                for (k, arr) in m {
+                    if let Ok(sn) = k.parse::<i64>() {
+                        if sn > max_sn && arr.as_array().is_some_and(|a| !a.is_empty()) {
+                            max_sn = sn;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    max_sn
+}
+
+fn wanted_satisfied(target: &str, cam_only: bool, has_4k: bool, has_dub: bool, has_season: bool) -> bool {
     if cam_only { return false; }
     match target {
         "4k" => has_4k,
         "dub" => has_dub,
+        "season" => has_season,
         _ => true, // "clean" (default): any non-CAM release satisfies
     }
 }
 
 pub fn check_wanted(app: &App) {
     let cat = app.catalog();
-    let mut alerts: Vec<(&'static str, i64, String, String)> = vec![];
+    let mut alerts: Vec<(&'static str, i64, String, String, i64)> = vec![];
     let mut dirty = false;
     app.state.with(|st| {
         let keys: Vec<String> = st["wanted"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
@@ -1488,6 +1514,7 @@ pub fn check_wanted(app: &App) {
                 let raw = s(&st["wanted"][&k]["target"]).trim().to_lowercase();
                 if raw.is_empty() { "clean".to_string() } else { raw }
             };
+            let want_season = st["wanted"][&k]["season"].as_i64().unwrap_or(0);
             let cam_only = crate::showcase::is_cam_only(app, it);
             if cam_only {
                 // Keep in Wanted! Flag `camOnly: true` instead of firing a bogus "Now available" toast.
@@ -1503,7 +1530,11 @@ pub fn check_wanted(app: &App) {
             } else {
                 crate::anime::movie_dub_status(app, it) == "yes"
             };
-            if !wanted_satisfied(&target, false, has_4k, has_dub) {
+            let has_season = target == "season"
+                && want_season > 0
+                && it.k == "s"
+                && cached_max_season_for_series(app, it) >= want_season;
+            if !wanted_satisfied(&target, false, has_4k, has_dub, has_season) {
                 if st["wanted"][&k]["camOnly"].as_bool() == Some(true) {
                     st["wanted"][&k]["camOnly"] = json!(false);
                     dirty = true;
@@ -1515,10 +1546,12 @@ pub fn check_wanted(app: &App) {
                 continue;
             }
             let poster = { let p = s(&st["wanted"][&k]["poster"]); if p.is_empty() { it.poster.clone() } else { p } };
-            st["arrived"][&k] = json!({ "k": it.k, "id": it.id, "title": it.title, "poster": poster, "target": target, "t": now_ms() });
+            let mut arrived = json!({ "k": it.k, "id": it.id, "title": it.title, "poster": poster, "target": target, "t": now_ms() });
+            if want_season > 0 { arrived["season"] = json!(want_season); }
+            st["arrived"][&k] = arrived;
             st["wanted"].as_object_mut().unwrap().remove(&k);
             dirty = true;
-            alerts.push((it.k, it.id, it.title.clone(), target));
+            alerts.push((it.k, it.id, it.title.clone(), target, want_season));
         }
         let now = now_ms();
         if let Some(m) = st["arrived"].as_object_mut() {
@@ -1529,15 +1562,52 @@ pub fn check_wanted(app: &App) {
     });
     if dirty { app.state.save(); }
     let link = format!("http://localhost:{}/", app_port(app));
-    for (k, id, t, target) in alerts {
+    for (k, id, t, target, want_season) in alerts {
         let heading = match target.as_str() {
             "4k" => format!("Now in 4K: {t}"),
             "dub" => format!("English dub ready: {t}"),
+            "season" if want_season > 0 => format!("Season {want_season} is out: {t}"),
             _ => format!("Now available: {t}"),
         };
         crate::notify_all(app, "wanted", &heading, "From your Wanted list", &link,
             json!({ "k": k, "id": id, "title": t, "label": "View title" }));
     }
+}
+
+/// Refreshes lightweight `get_series_info` metadata for `target == "season"` watches
+/// so newly added seasons trigger alerts without touching any stream slot.
+pub async fn check_wanted_seasons(app: &Arc<App>) -> usize {
+    let targets: Vec<i64> = {
+        let cat = app.catalog();
+        app.state.read(|st| {
+            let mut ids = Vec::new();
+            for (k, v) in st["wanted"].as_object().into_iter().flatten() {
+                if s(&v["target"]).eq_ignore_ascii_case("season") && v["season"].as_i64().unwrap_or(0) > 0 {
+                    if let Some((mt, tmdb)) = k.split_once(':') {
+                        if let Some(it) = cat.by_tmdb(mt, tmdb).filter(|x| x.k == "s") {
+                            ids.push(it.id);
+                            for vr in it.variants.iter().filter(|x| !x.cam).take(2) {
+                                ids.push(vr.id);
+                            }
+                        }
+                    }
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
+    };
+    if targets.is_empty() {
+        return 0;
+    }
+    let checked = targets.len().min(12);
+    for sid in targets.into_iter().take(12) {
+        let _ = app.xc_info("get_series_info", "series_id", sid, 6 * 3_600_000).await;
+    }
+    check_wanted(app);
+    app.memo.remove_prefix("radar");
+    checked
 }
 
 pub async fn coming_soon(app: &Arc<App>) -> Vec<Value> {
@@ -1974,19 +2044,23 @@ mod tests {
     #[test]
     fn wanted_target_blocks_cam_and_honors_4k_and_dub() {
         // CAM-only NEVER satisfies any target!
-        assert!(!wanted_satisfied("clean", true, false, false));
-        assert!(!wanted_satisfied("4k", true, true, false));
-        assert!(!wanted_satisfied("dub", true, false, true));
+        assert!(!wanted_satisfied("clean", true, false, false, false));
+        assert!(!wanted_satisfied("4k", true, true, false, false));
+        assert!(!wanted_satisfied("dub", true, false, true, false));
+        assert!(!wanted_satisfied("season", true, false, false, true));
 
-        // Clean HD release satisfies "clean", not "4k" or "dub"
-        assert!(wanted_satisfied("clean", false, false, false));
-        assert!(!wanted_satisfied("4k", false, false, false));
-        assert!(!wanted_satisfied("dub", false, false, false));
+        // Clean HD release satisfies "clean", not "4k", "dub", or "season"
+        assert!(wanted_satisfied("clean", false, false, false, false));
+        assert!(!wanted_satisfied("4k", false, false, false, false));
+        assert!(!wanted_satisfied("dub", false, false, false, false));
+        assert!(!wanted_satisfied("season", false, false, false, false));
 
-        // Clean 4K satisfies "clean" and "4k"
-        assert!(wanted_satisfied("4k", false, true, false));
+        // Clean 4K satisfies "4k"
+        assert!(wanted_satisfied("4k", false, true, false, false));
         // Clean English dub satisfies "dub"
-        assert!(wanted_satisfied("dub", false, false, true));
+        assert!(wanted_satisfied("dub", false, false, true, false));
+        // Season drop satisfies "season"
+        assert!(wanted_satisfied("season", false, false, false, true));
     }
 
     #[test]
