@@ -286,6 +286,13 @@ impl MpvController {
                 "--vo=gpu-next",
                 "--gpu-api=d3d11",
                 "--target-colorspace-hint=yes",
+                "--target-contrast=inf",
+                "--cscale=bilinear",
+                "--dscale=bilinear",
+                "--tone-mapping=bt.2390",
+                "--gamut-mapping-mode=perceptual",
+                "--hdr-contrast-recovery=0",
+                "--deband=no",
                 "--hwdec=auto-safe",
                 "--vd-lavc-threads=0",
                 "--demuxer-lavf-probesize=1048576",
@@ -519,6 +526,39 @@ impl MpvController {
                 } else {
                     self.set_property("force-media-title", json!(""));
                 }
+
+                let oled_peak_owned = msg.get("oledPeak").and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
+                let oled_peak = oled_peak_owned.as_deref().unwrap_or("auto");
+                let mpv_vsr = msg.get("mpvVsr").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mpv_anime_sharp = msg
+                    .get("mpvAnimeSharp")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let is_anime = msg.get("isAnime").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_native_4k = msg
+                    .get("isNative4k")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let deint = msg.get("deint").and_then(|v| v.as_bool()).unwrap_or(false);
+                let hdr = msg.get("hdr").and_then(|v| v.as_bool()).unwrap_or(false);
+                let hdr_now = msg.get("hdrNow").and_then(|v| v.as_bool()).unwrap_or(false);
+                let dv = msg.get("dv").and_then(|v| v.as_i64()).unwrap_or(0);
+
+                let resolved_peak = resolve_oled_peak(oled_peak, hdr_now, dv);
+                let target_trc = resolve_target_trc(hdr_now);
+                let scale = resolve_scale(is_native_4k);
+                let sharpen = resolve_sharpen(is_anime, mpv_anime_sharp, is_native_4k, mpv_vsr);
+                let vf = resolve_video_filter(mpv_vsr, deint, is_native_4k, hdr);
+
+                self.set_property("target-peak", json!(resolved_peak));
+                self.set_property("target-trc", json!(target_trc));
+                self.set_property("scale", json!(scale));
+                self.set_property("sharpen", json!(sharpen));
+                self.set_property("vf", json!(vf));
 
                 self.set_property("pause", json!(false));
                 self.send_cmd(json!({ "command": ["loadfile", url, "replace"] }));
@@ -803,6 +843,67 @@ fn as_i32(v: &Value) -> Option<i32> {
         .or_else(|| v.as_f64().map(|n| n.round() as i32))
 }
 
+pub fn resolve_oled_peak(oled_peak: &str, hdr_now: bool, dv: i64) -> &'static str {
+    if !hdr_now || dv == 5 {
+        return "auto";
+    }
+    match oled_peak.trim() {
+        "400" => "400",
+        "600" => "600",
+        "800" => "800",
+        "1000" => "1000",
+        _ => "auto",
+    }
+}
+
+pub fn resolve_target_trc(hdr_now: bool) -> &'static str {
+    if hdr_now {
+        "auto"
+    } else {
+        "gamma2.2"
+    }
+}
+
+pub fn resolve_scale(is_native_4k: bool) -> &'static str {
+    if is_native_4k {
+        "bilinear"
+    } else {
+        "ewa_lanczossharp"
+    }
+}
+
+pub fn resolve_sharpen(
+    is_anime: bool,
+    mpv_anime_sharp: bool,
+    is_native_4k: bool,
+    mpv_vsr: bool,
+) -> f64 {
+    if is_anime && mpv_anime_sharp && !is_native_4k && !mpv_vsr {
+        0.15
+    } else {
+        0.0
+    }
+}
+
+pub fn resolve_video_filter(
+    mpv_vsr: bool,
+    deint: bool,
+    is_native_4k: bool,
+    hdr: bool,
+) -> &'static str {
+    if mpv_vsr && !is_native_4k && !hdr {
+        if deint {
+            "d3d11vpp=deint=yes:mode=bob:scale=2:scaling-mode=nvidia"
+        } else {
+            "d3d11vpp=scale=2:scaling-mode=nvidia"
+        }
+    } else if deint && !mpv_vsr {
+        "bwdif"
+    } else {
+        ""
+    }
+}
+
 fn connect_pipe(pipe_name: &str, stop_flag: &AtomicBool) -> Option<File> {
     for _ in 0..130 {
         if stop_flag.load(Ordering::Relaxed) {
@@ -1021,4 +1122,67 @@ fn ipc_worker(
         }
     }
     actively_playing.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        resolve_oled_peak, resolve_scale, resolve_sharpen, resolve_target_trc,
+        resolve_video_filter,
+    };
+
+    #[test]
+    fn resolve_oled_peak_numeric_and_auto() {
+        assert_eq!(resolve_oled_peak("auto", true, 0), "auto");
+        assert_eq!(resolve_oled_peak("400", true, 0), "400");
+        assert_eq!(resolve_oled_peak("600", true, 0), "600");
+        assert_eq!(resolve_oled_peak("800", true, 0), "800");
+        assert_eq!(resolve_oled_peak("1000", true, 0), "1000");
+        assert_eq!(resolve_oled_peak(" 800 ", true, 0), "800");
+        assert_eq!(resolve_oled_peak("750", true, 0), "auto");
+        assert_eq!(resolve_oled_peak("", true, 0), "auto");
+    }
+
+    #[test]
+    fn resolve_oled_peak_dv5_and_sdr_safety() {
+        // Dolby Vision Profile 5 must never clamp target-peak
+        assert_eq!(resolve_oled_peak("400", true, 5), "auto");
+        assert_eq!(resolve_oled_peak("1000", true, 5), "auto");
+        // Non-Profile-5 DV (e.g. Profile 8) allows numeric peak when HDR is active
+        assert_eq!(resolve_oled_peak("800", true, 8), "800");
+        // SDR display output always uses auto peak
+        assert_eq!(resolve_oled_peak("1000", false, 0), "auto");
+    }
+
+    #[test]
+    fn resolve_video_filter_selection() {
+        assert_eq!(
+            resolve_video_filter(true, true, false, false),
+            "d3d11vpp=deint=yes:mode=bob:scale=2:scaling-mode=nvidia"
+        );
+        assert_eq!(
+            resolve_video_filter(true, false, false, false),
+            "d3d11vpp=scale=2:scaling-mode=nvidia"
+        );
+        assert_eq!(resolve_video_filter(false, true, false, false), "bwdif");
+        assert_eq!(resolve_video_filter(false, true, true, true), "bwdif");
+        assert_eq!(resolve_video_filter(true, true, true, false), "");
+        assert_eq!(resolve_video_filter(true, true, false, true), "");
+        assert_eq!(resolve_video_filter(false, false, false, false), "");
+    }
+
+    #[test]
+    fn resolve_trc_scale_and_sharpen() {
+        assert_eq!(resolve_target_trc(true), "auto");
+        assert_eq!(resolve_target_trc(false), "gamma2.2");
+
+        assert_eq!(resolve_scale(true), "bilinear");
+        assert_eq!(resolve_scale(false), "ewa_lanczossharp");
+
+        assert_eq!(resolve_sharpen(true, true, false, false), 0.15);
+        assert_eq!(resolve_sharpen(true, true, true, false), 0.0);
+        assert_eq!(resolve_sharpen(true, true, false, true), 0.0);
+        assert_eq!(resolve_sharpen(false, true, false, false), 0.0);
+        assert_eq!(resolve_sharpen(true, false, false, false), 0.0);
+    }
 }

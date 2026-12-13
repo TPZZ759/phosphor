@@ -1,5 +1,5 @@
 // Personal streaming front-end for an Xtream Codes subscription — Rust server.
-mod slot; mod subsync; mod fmp4; mod intro; mod skipdb; mod remote; mod guide; mod sync; mod cast; mod epgx; mod display; mod mpv; mod spool; mod livebuf; mod scene; mod lens; mod daily; mod anime; mod docs; mod extsubs; mod filler; mod fights; mod showcase; mod radar; mod dna; mod marathons; mod app; mod catalog; mod discover; mod extras; mod fixtures; mod meta; mod rec; mod sports; mod store; mod stream; mod tmdb; mod util; mod xc;
+mod slot; mod subsync; mod fmp4; mod intro; mod skipdb; mod remote; mod guide; mod sync; mod cast; mod epgx; mod display; mod mpv; mod spool; mod disk_spool; mod cache_db; mod livebuf; mod scene; mod lens; mod daily; mod anime; mod docs; mod extsubs; mod filler; mod fights; mod showcase; mod radar; mod dna; mod marathons; mod app; mod catalog; mod discover; mod extras; mod fixtures; mod meta; mod rec; mod sports; mod store; mod stream; mod tmdb; mod util; mod xc;
 pub use extras::notify;
 
 pub fn notify_all(app: &App, kind: &str, title: &str, body: &str, link: &str, action: Value) {
@@ -405,6 +405,7 @@ async fn main() {
     if args.len() == 4 && args[1] == "--subsync" { println!("{}", subsync::sync(std::path::Path::new(&args[2]), std::path::Path::new(&args[3]))); return; }
     let root = util::env_any(&["PHOSPHOR_ROOT", "TV_ROOT"]).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap());
     let data = root.join("data"); let _ = std::fs::create_dir_all(data.join("raw"));
+    disk_spool::init(None);
     let cfg = Arc::new(store::Config::load(root.join("config.json")));
     let http = reqwest::Client::builder()
         .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))

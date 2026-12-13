@@ -4186,6 +4186,9 @@ const Player = (() => {
     startShellObs();
     startShellHeartbeat();
     sendShellRect();
+    const isNative4k = !!(o.uhd || ((probe?.pic?.h || 0) >= 1800) || ((probe?.pic?.w || 0) >= 3600));
+    const hdrNow = typeof matchMedia === 'function' ? matchMedia('(dynamic-range: high)').matches : false;
+    const dvProfile = probe?.pic?.dv || (o.dv ? 8 : 0);
     SHELL.send({
       cmd: 'play',
       url: fullUrl,
@@ -4202,6 +4205,14 @@ const Player = (() => {
       passthrough: !!(shellPrefsCache?.mpvPassthrough),
       title: o.title || '',
       hdr: !!(probe?.pic?.hdr),
+      oledPeak: shellPrefsCache?.oledPeak || 'auto',
+      mpvVsr: !!(shellPrefsCache?.mpvVsr),
+      mpvAnimeSharp: shellPrefsCache?.mpvAnimeSharp !== false,
+      isAnime: !!(o.isAnime),
+      isNative4k,
+      deint: !!(o.live && localGet('di.' + o.id, '0') === '1'),
+      hdrNow,
+      dv: dvProfile,
     });
     requestAnimationFrame(() => sendShellRect());
     clearTimeout(stallTimer);
@@ -9769,6 +9780,15 @@ const Player = (() => {
   window.addEventListener('phosphor-shell-state', (ev) => {
     if (!o || !shellActive) return;
     const st = ev.detail || {};
+    if (st.type === 'media-key') {
+      if (st.action === 'play_pause') cmd('toggle');
+      else if (st.action === 'play') cmd('play');
+      else if (st.action === 'pause') cmd('pause');
+      else if (st.action === 'stop') cmd('close');
+      else if (st.action === 'next') { if (o.next?.go) cmd('next'); else cmd('chapter_next'); }
+      else if (st.action === 'prev') cmd('chapter_prev');
+      return;
+    }
     const stPos = Number.isFinite(st.pos) ? st.pos : (Number.isFinite(st.timePos) ? st.timePos : null);
     const stDur = Number.isFinite(st.dur) ? st.dur : (Number.isFinite(st.duration) ? st.duration : null);
     const stPaused = typeof st.paused === 'boolean' ? st.paused : (typeof st.pause === 'boolean' ? st.pause : null);

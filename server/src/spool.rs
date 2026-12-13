@@ -374,10 +374,24 @@ impl St {
         None
     }
 
-    fn store(&mut self, mut pos: u64, data: &[u8]) {
+    fn store(&mut self, pos: u64, data: &[u8]) {
+        let _ = self.store_inner(pos, data, false);
+    }
+
+    fn store_upstream(&mut self, pos: u64, data: &[u8]) -> Vec<(u64, Bytes)> {
+        self.store_inner(pos, data, true)
+    }
+
+    fn store_inner(&mut self, mut pos: u64, data: &[u8], collect_completed: bool) -> Vec<(u64, Bytes)> {
+        let mut completed = Vec::new();
         if data.is_empty() {
-            return;
+            return completed;
         }
+        let is_complete = |tot: Option<u64>, idx: u64, len: usize| -> bool {
+            len as u64 == BLOCK
+                || tot.is_some_and(|t| t > 0 && idx * BLOCK + len as u64 == t)
+        };
+        let total = self.total;
         let start_blk = pos / BLOCK;
         let mut i = 0;
         while i < data.len() {
@@ -389,17 +403,25 @@ impl St {
                     .blocks
                     .entry(idx)
                     .or_insert_with(|| Vec::with_capacity(BLOCK as usize));
+                let was_complete = is_complete(total, idx, b.len());
                 if b.len() < room {
                     let existing = b.len();
                     b.extend_from_slice(&data[i + existing..i + room]);
                     self.mem += (room - existing) as u64;
                 }
+                if collect_completed && !was_complete && is_complete(total, idx, b.len()) {
+                    completed.push((idx, Bytes::copy_from_slice(b)));
+                }
             } else if let Some(b) = self.blocks.get_mut(&idx) {
+                let was_complete = is_complete(total, idx, b.len());
                 if b.len() >= off && b.len() < off + room {
                     let skip = b.len() - off;
                     let add = room - skip;
                     b.extend_from_slice(&data[i + skip..i + room]);
                     self.mem += add as u64;
+                }
+                if collect_completed && !was_complete && is_complete(total, idx, b.len()) {
+                    completed.push((idx, Bytes::copy_from_slice(b)));
                 }
             }
             // (already have these bytes, or a gap before them: skip without inserting an empty ghost block)
@@ -408,6 +430,7 @@ impl St {
         }
         let end_blk = pos.saturating_sub(1) / BLOCK;
         self.evict_protecting(Some((start_blk, end_blk)));
+        completed
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -489,6 +512,7 @@ fn target_jumped(st: &mut St) -> bool {
 pub struct Spool {
     pub gen: u64,
     pub url: String,
+    disk_key: String,
     ua: String,
     st: Mutex<St>,
     data: Notify,
@@ -503,6 +527,73 @@ pub struct Spool {
 }
 
 impl Spool {
+    fn new(
+        url: &str,
+        ua: &str,
+        prime_bytes: u64,
+        is_pre: bool,
+        speculative: bool,
+        http: reqwest::Client,
+    ) -> Arc<Self> {
+        let disk_key = crate::disk_spool::key_for_url(url);
+        let total = crate::disk_spool::known_total(&disk_key).filter(|&t| t > 0);
+        Arc::new(Self {
+            gen: GEN.fetch_add(1, SeqCst) + 1,
+            url: url.to_string(),
+            disk_key,
+            ua: ua.to_string(),
+            st: Mutex::new(St {
+                total,
+                prime: true,
+                prime_bytes,
+                refilling: true,
+                ..Default::default()
+            }),
+            data: Notify::new(),
+            demand: Notify::new(),
+            close_notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            is_pre: AtomicBool::new(is_pre),
+            speculative: AtomicBool::new(speculative),
+            speculative_at: AtomicI64::new(if speculative { now_ms() } else { 0 }),
+            ever_read: AtomicBool::new(false),
+            http,
+        })
+    }
+
+    fn update_prime_flags(&self, st: &mut St) {
+        if !st.tail_primed
+            && (self.is_pre.load(SeqCst) || self.speculative.load(SeqCst))
+            && st.total.is_some_and(|t| t > (8 << 20))
+            && st.blocks.get(&0).is_some_and(|b| b.len() >= 128 * 1024)
+        {
+            if let Some(b0) = st.blocks.get(&0) {
+                if mp4_needs_tail_moov(b0) {
+                    st.want_tail_prime = true;
+                    st.prime = false;
+                } else {
+                    st.tail_primed = true;
+                }
+            }
+        }
+        if st.want_tail_prime {
+            if let Some(tot) = st.total.filter(|&t| t > (8 << 20)) {
+                let tail_start = ((tot.saturating_sub(4 << 20)) / BLOCK) * BLOCK;
+                if st.frontier(tail_start) >= tot {
+                    st.want_tail_prime = false;
+                    st.tail_primed = true;
+                }
+            }
+        }
+        if st.prime {
+            let goal_base = if st.prime_bytes > 0 { st.prime_bytes } else { PRIME_BYTES };
+            let goal = st.total.map_or(goal_base, |tot| goal_base.min(tot));
+            if st.frontier(0) >= goal {
+                st.prime = false;
+            }
+        }
+    }
+
     fn local_url(&self) -> String {
         format!("http://127.0.0.1:{}/spool/{}", PORT.load(SeqCst), self.gen)
     }
@@ -697,6 +788,27 @@ impl Spool {
                 if let Some(l) = lease.take() {
                     l.release();
                 }
+                let target_blk = t / BLOCK;
+                let missing_in_ram = !self.st.lock().unwrap().blocks.contains_key(&target_blk);
+                if missing_in_ram && crate::disk_spool::is_enabled() {
+                    let key = self.disk_key.clone();
+                    if let Ok(Some(disk_bytes)) =
+                        tokio::task::spawn_blocking(move || crate::disk_spool::read_block(&key, target_blk))
+                            .await
+                    {
+                        if !disk_bytes.is_empty() {
+                            {
+                                let mut st = self.st.lock().unwrap();
+                                if !st.blocks.contains_key(&target_blk) {
+                                    st.store(target_blk * BLOCK, &disk_bytes);
+                                }
+                                self.update_prime_flags(&mut st);
+                            }
+                            self.data.notify_waiters();
+                            continue;
+                        }
+                    }
+                }
                 let start = {
                     let mut st = self.st.lock().unwrap();
                     let blk = t / BLOCK;
@@ -889,41 +1001,16 @@ impl Spool {
                         let mbps = (conn_bytes as f64 / (1024.0 * 1024.0)) / elapsed_s;
                         notify_stream_speed(&self.url, mbps, conn_ttfb_ms);
                     }
-                    {
+                    let (completed, known_total) = {
                         let mut st = self.st.lock().unwrap();
                         let p = st.upstream_pos;
-                        st.store(p, &chunk);
+                        let completed = st.store_upstream(p, &chunk);
                         st.upstream_pos += chunk.len() as u64;
-                        if !st.tail_primed
-                            && (self.is_pre.load(SeqCst) || self.speculative.load(SeqCst))
-                            && st.total.is_some_and(|t| t > (8 << 20))
-                            && st.blocks.get(&0).is_some_and(|b| b.len() >= 128 * 1024)
-                        {
-                            if let Some(b0) = st.blocks.get(&0) {
-                                if mp4_needs_tail_moov(b0) {
-                                    st.want_tail_prime = true;
-                                    st.prime = false;
-                                } else {
-                                    st.tail_primed = true;
-                                }
-                            }
-                        }
-                        if st.want_tail_prime {
-                            if let Some(tot) = st.total.filter(|&t| t > (8 << 20)) {
-                                let tail_start = ((tot.saturating_sub(4 << 20)) / BLOCK) * BLOCK;
-                                if st.frontier(tail_start) >= tot {
-                                    st.want_tail_prime = false;
-                                    st.tail_primed = true;
-                                }
-                            }
-                        }
-                        if st.prime {
-                            let goal_base = if st.prime_bytes > 0 { st.prime_bytes } else { PRIME_BYTES };
-                            let goal = st.total.map_or(goal_base, |tot| goal_base.min(tot));
-                            if st.frontier(0) >= goal {
-                                st.prime = false;
-                            }
-                        }
+                        self.update_prime_flags(&mut st);
+                        (completed, st.total)
+                    };
+                    for (idx, data) in completed {
+                        crate::disk_spool::write_block(self.disk_key.clone(), idx, known_total, data);
                     }
                     self.data.notify_waiters();
                 }
@@ -1208,26 +1295,7 @@ async fn attach_inner(url: &str, ua: &str, speculative: bool) -> Option<String> 
     }
 
     let http = build_http_client()?;
-    let sp = Arc::new(Spool {
-        gen: GEN.fetch_add(1, SeqCst) + 1,
-        url: url.to_string(),
-        ua: ua.to_string(),
-        st: Mutex::new(St {
-            prime: true,
-            prime_bytes: PRIME_BYTES,
-            refilling: true,
-            ..Default::default()
-        }),
-        data: Notify::new(),
-        demand: Notify::new(),
-        close_notify: Notify::new(),
-        closed: AtomicBool::new(false),
-        is_pre: AtomicBool::new(false),
-        speculative: AtomicBool::new(speculative),
-        speculative_at: AtomicI64::new(if speculative { now_ms() } else { 0 }),
-        ever_read: AtomicBool::new(false),
-        http,
-    });
+    let sp = Spool::new(url, ua, PRIME_BYTES, false, speculative, http);
 
     // Atomic replacement under CUR lock prevents TOCTOU leak of superseded spools
     let (reuse, old_cur) = {
@@ -1382,26 +1450,7 @@ pub async fn pre_spool_next(url: &str, ua: &str) -> bool {
     let Some(http) = build_http_client() else {
         return false;
     };
-    let sp = Arc::new(Spool {
-        gen: GEN.fetch_add(1, SeqCst) + 1,
-        url: url.to_string(),
-        ua: ua.to_string(),
-        st: Mutex::new(St {
-            prime: true,
-            prime_bytes: PRE_PRIME_BYTES,
-            refilling: true,
-            ..Default::default()
-        }),
-        data: Notify::new(),
-        demand: Notify::new(),
-        close_notify: Notify::new(),
-        closed: AtomicBool::new(false),
-        is_pre: AtomicBool::new(true),
-        speculative: AtomicBool::new(false),
-        speculative_at: AtomicI64::new(0),
-        ever_read: AtomicBool::new(false),
-        http,
-    });
+    let sp = Spool::new(url, ua, PRE_PRIME_BYTES, true, false, http);
     let old_pre = {
         let mut pre_g = PRE.lock().unwrap();
         if pre_g
@@ -1456,6 +1505,7 @@ pub fn is_connected() -> bool {
 }
 
 /// True when `url` is spooled and every byte from the active playhead through EOF is in memory.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_eof(url: &str) -> bool {
     let Some(s) = find_active_by_url(url) else {
         return false;
@@ -1491,6 +1541,7 @@ pub fn has_pre() -> bool {
 }
 
 /// Metadata snapshot of the currently active spool: `(gen, local_url, total_bytes, is_eof)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn active_meta() -> Option<(u64, String, u64, bool)> {
     let s = CUR.lock().unwrap().clone().filter(|s| !s.closed.load(SeqCst))?;
     let st = s.st.lock().unwrap();
@@ -1584,7 +1635,22 @@ pub fn stats() -> serde_json::Value {
         "memMB": mem >> 20,
         "eof": eof,
         "preSpooled": pre_ready,
+        "diskCache": crate::disk_spool::stats(),
     })
+}
+
+fn try_serve_from_ram(st: &mut St, reader_id: u64, pos: u64, end: u64) -> Option<Bytes> {
+    let (b, off) = st.have(pos)?;
+    let n = (b.len() - off)
+        .min((end - pos + 1) as usize)
+        .min(BLOCK as usize);
+    let chunk = Bytes::copy_from_slice(&b[off..off + n]);
+    if let Some(r) = st.readers.get_mut(&reader_id) {
+        r.pos = pos + n as u64;
+        r.served += n as u64;
+        r.waiting = None;
+    }
+    Some(chunk)
 }
 
 /// GET /spool/{gen}: the cached file with Range support (127.0.0.1 only, like the rest of the API).
@@ -1675,21 +1741,48 @@ pub async fn serve(Path(gen): Path<u64>, headers: HeaderMap) -> Response {
             let notified = sp.data.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let (ram_hit, missing_blk) = {
+                let mut st = sp.st.lock().unwrap();
+                if let Some(chunk) = try_serve_from_ram(&mut st, g.1, pos, end) {
+                    (Some(chunk), None)
+                } else {
+                    let idx = pos / BLOCK;
+                    let try_disk = !st.blocks.contains_key(&idx) && crate::disk_spool::is_enabled();
+                    (None, if try_disk { Some(idx) } else { None })
+                }
+            };
+            if let Some(chunk) = ram_hit {
+                let next_pos = pos + chunk.len() as u64;
+                sp.demand.notify_one();
+                return Some((Ok(chunk), (g, next_pos)));
+            }
+            if let Some(idx) = missing_blk {
+                let key = sp.disk_key.clone();
+                if let Ok(Some(disk_bytes)) =
+                    tokio::task::spawn_blocking(move || crate::disk_spool::read_block(&key, idx))
+                        .await
+                {
+                    if !disk_bytes.is_empty() {
+                        let mut st = sp.st.lock().unwrap();
+                        if !st.blocks.contains_key(&idx) {
+                            st.store(idx * BLOCK, &disk_bytes);
+                        }
+                        if let Some(chunk) = try_serve_from_ram(&mut st, g.1, pos, end) {
+                            let next_pos = pos + chunk.len() as u64;
+                            drop(st);
+                            sp.demand.notify_one();
+                            return Some((Ok(chunk), (g, next_pos)));
+                        }
+                    }
+                }
+            }
             {
                 let mut st = sp.st.lock().unwrap();
-                if let Some((b, off)) = st.have(pos) {
-                    let n = (b.len() - off)
-                        .min((end - pos + 1) as usize)
-                        .min(BLOCK as usize);
-                    let chunk = Bytes::copy_from_slice(&b[off..off + n]);
-                    if let Some(r) = st.readers.get_mut(&g.1) {
-                        r.pos = pos + n as u64;
-                        r.served += n as u64;
-                        r.waiting = None;
-                    }
+                if let Some(chunk) = try_serve_from_ram(&mut st, g.1, pos, end) {
+                    let next_pos = pos + chunk.len() as u64;
                     drop(st);
                     sp.demand.notify_one();
-                    return Some((Ok(chunk), (g, pos + n as u64)));
+                    return Some((Ok(chunk), (g, next_pos)));
                 }
                 if let Some(r) = st.readers.get_mut(&g.1) {
                     r.pos = pos;
@@ -1945,6 +2038,7 @@ mod tests {
             Arc::new(Spool {
                 gen: GEN.fetch_add(1, SeqCst) + 1,
                 url: u.to_string(),
+                disk_key: crate::disk_spool::key_for_url(u),
                 ua: "test".into(),
                 st: Mutex::new(St {
                     total: Some(64 << 20),
@@ -2030,6 +2124,7 @@ mod tests {
             Arc::new(Spool {
                 gen: GEN.fetch_add(1, SeqCst) + 1,
                 url: "http://example.invalid/spec.mkv".into(),
+                disk_key: crate::disk_spool::key_for_url("http://example.invalid/spec.mkv"),
                 ua: "test".into(),
                 st: Mutex::new(St {
                     total: Some(16 << 20),
@@ -2061,5 +2156,30 @@ mod tests {
 
         detach();
         assert!(!is_busy());
+    }
+
+    #[test]
+    fn store_upstream_emits_only_completed_blocks() {
+        let mut st = St {
+            total: Some(2 * BLOCK + 512),
+            ..Default::default()
+        };
+        let half = (BLOCK / 2) as usize;
+        // First half of block 0 -> incomplete, nothing emitted
+        assert!(st.store_upstream(0, &vec![0x11u8; half]).is_empty());
+        // Second half of block 0 + 100 bytes into block 1 -> emits block 0 only
+        let mut cross = vec![0x22u8; half + 100];
+        let done = st.store_upstream(half as u64, &cross);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, 0);
+        assert_eq!(done[0].1.len(), BLOCK as usize);
+        // Complete block 1 + final 512-byte EOF block 2 -> emits block 1 and block 2
+        cross.resize((BLOCK as usize - 100) + 512, 0x33u8);
+        let done2 = st.store_upstream(BLOCK + 100, &cross);
+        assert_eq!(done2.len(), 2);
+        assert_eq!(done2[0].0, 1);
+        assert_eq!(done2[0].1.len(), BLOCK as usize);
+        assert_eq!(done2[1].0, 2);
+        assert_eq!(done2[1].1.len(), 512);
     }
 }

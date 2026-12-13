@@ -25,6 +25,8 @@ percent-encoding = "2"
 unicode-normalization = "0.1"
 alass-core = "2.0"
 webrtc-vad = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+bincode = "1"
 
 [profile.release]
 opt-level = 3

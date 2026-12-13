@@ -1,6 +1,6 @@
 // Catalogue: load the provider's lists, classify English/sports, de-duplicate by TMDB id, search.
 use crate::re;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use std::collections::HashMap;
 use std::fmt;
@@ -10,8 +10,46 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 pub const RAW: [&str; 6] = ["get_live_categories", "get_vod_categories", "get_series_categories", "get_live_streams", "get_vod_streams", "get_series"];
+const CATALOG_SNAPSHOT_VERSION: u32 = 1;
+type StaticStr = &'static str;
 
-#[derive(Clone, Debug, Default)]
+mod serde_item_kind {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &&'static str, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(v)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(match s.as_str() {
+            "m" => "m",
+            "s" => "s",
+            "l" => "l",
+            _ => "",
+        })
+    }
+}
+
+mod serde_cat_kind {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &&'static str, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(v)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(match s.as_str() {
+            "movie" => "movie",
+            "series" => "series",
+            "live" => "live",
+            _ => "",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Variant {
     pub id: i64,
     pub uhd: bool,
@@ -25,9 +63,10 @@ pub struct Variant {
     pub sub_market: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Item {
-    pub k: &'static str, // "m" | "s" | "l"
+    #[serde(with = "serde_item_kind")]
+    pub k: StaticStr, // "m" | "s" | "l"
     pub id: i64,
     pub title: String,
     pub year: Option<i32>,
@@ -66,8 +105,120 @@ pub fn compute_item_cache(it: &mut Item) {
     it.title_compact = it.title_norm.chars().filter(|c| !c.is_whitespace()).collect();
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Cat { pub id: String, pub kind: &'static str, pub name: String, pub en: bool, pub sport: bool, pub uhd: bool, pub count: usize }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Cat {
+    pub id: String,
+    #[serde(with = "serde_cat_kind")]
+    pub kind: StaticStr,
+    pub name: String,
+    pub en: bool,
+    pub sport: bool,
+    pub uhd: bool,
+    pub count: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CatalogSnapshot {
+    version: u32,
+    fingerprint: Vec<(String, u64, i64)>,
+    cats: HashMap<String, Cat>,
+    movies: Vec<Item>,
+    series: Vec<Item>,
+    live: Vec<Item>,
+    movie_raw: HashMap<i64, Item>,
+    series_raw: HashMap<i64, Item>,
+    loaded_at: i64,
+}
+
+#[derive(Serialize)]
+struct CatalogSnapshotRef<'a> {
+    version: u32,
+    fingerprint: &'a [(String, u64, i64)],
+    cats: &'a HashMap<String, Cat>,
+    movies: &'a [Item],
+    series: &'a [Item],
+    live: &'a [Item],
+    movie_raw: &'a HashMap<i64, Item>,
+    series_raw: &'a HashMap<i64, Item>,
+    loaded_at: i64,
+}
+
+fn raw_fingerprint(data: &Path) -> Vec<(String, u64, i64)> {
+    let dir = Catalog::raw_dir(data);
+    RAW.iter()
+        .map(|&name| {
+            let path = dir.join(format!("{name}.json"));
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    let len = meta.len();
+                    let mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    (name.to_string(), len, mtime_ms)
+                }
+                Err(_) => (name.to_string(), 0, 0),
+            }
+        })
+        .collect()
+}
+
+fn rebuild_indexes(c: &mut Catalog) {
+    c.en_movies = c.movies.iter().enumerate().filter_map(|(ix, it)| it.en.then_some(ix)).collect();
+    c.en_series = c.series.iter().enumerate().filter_map(|(ix, it)| it.en.then_some(ix)).collect();
+
+    c.movie_by_tmdb.clear();
+    c.movie_by_id.clear();
+    c.movie_by_id.reserve(c.movies.len());
+    for (ix, it) in c.movies.iter().enumerate() {
+        if !it.en {
+            c.movie_by_id.entry(it.id).or_insert(ix);
+        }
+    }
+    for (ix, it) in c.movies.iter().enumerate() {
+        if it.en {
+            if let Some(ref t) = it.tmdb {
+                c.movie_by_tmdb.entry(t.clone()).or_insert(ix);
+            }
+            c.movie_by_id.insert(it.id, ix);
+        }
+    }
+    for (ix, it) in c.movies.iter().enumerate() {
+        for v in &it.variants {
+            c.movie_by_id.insert(v.id, ix);
+        }
+    }
+
+    c.series_by_tmdb.clear();
+    c.series_by_id.clear();
+    c.series_by_id.reserve(c.series.len());
+    for (ix, it) in c.series.iter().enumerate() {
+        if !it.en {
+            c.series_by_id.entry(it.id).or_insert(ix);
+        }
+    }
+    for (ix, it) in c.series.iter().enumerate() {
+        if it.en {
+            if let Some(ref t) = it.tmdb {
+                c.series_by_tmdb.entry(t.clone()).or_insert(ix);
+            }
+            c.series_by_id.insert(it.id, ix);
+        }
+    }
+    for (ix, it) in c.series.iter().enumerate() {
+        for v in &it.variants {
+            c.series_by_id.insert(v.id, ix);
+        }
+    }
+
+    c.live_by_id.clear();
+    c.live_by_id.reserve(c.live.len());
+    for (ix, it) in c.live.iter().enumerate() {
+        c.live_by_id.insert(it.id, ix);
+    }
+}
 
 #[derive(Default)]
 pub struct Catalog {
@@ -602,6 +753,32 @@ impl Catalog {
 
     pub fn load(data: &Path) -> Catalog {
         let t0 = std::time::Instant::now();
+        let current_fp = raw_fingerprint(data);
+        let bin_path = data.join("catalog.bin");
+        if let Ok(bytes) = std::fs::read(&bin_path) {
+            if let Ok(snap) = bincode::deserialize::<CatalogSnapshot>(&bytes) {
+                if snap.version == CATALOG_SNAPSHOT_VERSION && snap.fingerprint == current_fp {
+                    let mut c = Catalog {
+                        cats: snap.cats,
+                        movies: snap.movies,
+                        series: snap.series,
+                        live: snap.live,
+                        movie_raw: snap.movie_raw,
+                        series_raw: snap.series_raw,
+                        loaded_at: snap.loaded_at,
+                        ..Default::default()
+                    };
+                    rebuild_indexes(&mut c);
+                    println!(
+                        "[catalog] loaded binary snapshot: {} movies ({} EN), {} series ({} EN), {} channels in {}ms",
+                        c.movies.len(), c.en_movies.len(),
+                        c.series.len(), c.en_series.len(),
+                        c.live.len(), t0.elapsed().as_millis()
+                    );
+                    return c;
+                }
+            }
+        }
         let dir = Self::raw_dir(data);
         let mut c = Catalog::default();
         let mut raw_cats: HashMap<String, String> = HashMap::new();
@@ -894,9 +1071,22 @@ impl Catalog {
             c.live_by_id.insert(it.id, c.live.len());
             c.live.push(it);
         });
-        c.en_movies = c.movies.iter().enumerate().filter_map(|(ix, it)| it.en.then_some(ix)).collect();
-        c.en_series = c.series.iter().enumerate().filter_map(|(ix, it)| it.en.then_some(ix)).collect();
+        rebuild_indexes(&mut c);
         c.loaded_at = crate::util::now_ms();
+        let snap = CatalogSnapshotRef {
+            version: CATALOG_SNAPSHOT_VERSION,
+            fingerprint: &current_fp,
+            cats: &c.cats,
+            movies: &c.movies,
+            series: &c.series,
+            live: &c.live,
+            movie_raw: &c.movie_raw,
+            series_raw: &c.series_raw,
+            loaded_at: c.loaded_at,
+        };
+        if let Ok(encoded) = bincode::serialize(&snap) {
+            let _ = crate::store::atomic_write(&bin_path, &encoded);
+        }
         println!(
             "[catalog] {} movies ({} EN, +{} cross-market 4K/HDR/Dolby), {} series ({} EN, +{} cross-market 4K/Dolby), {} channels in {}ms",
             c.movies.len(), c.en_movies.len(), attached_movie_4k,
@@ -1521,5 +1711,56 @@ mod tests {
         assert_eq!(m_fz.first().map(|x| x.id), Some(1));
         let (_, s_orig, _) = cat.search("shingeki", false, 5);
         assert_eq!(s_orig.first().map(|x| x.id), Some(10));
+    }
+
+    #[test]
+    fn binary_snapshot_saves_reloads_and_rebuilds_on_fingerprint_change() {
+        let tmp = std::env::temp_dir().join(format!("tv_cat_snap_test_{}_{}", std::process::id(), crate::util::now_ms()));
+        let raw = tmp.join("raw");
+        std::fs::create_dir_all(&raw).unwrap();
+
+        std::fs::write(raw.join("get_live_categories.json"), r#"[{"category_id":"1","category_name":"UK| SPORTS"}]"#).unwrap();
+        std::fs::write(raw.join("get_vod_categories.json"), r#"[
+            {"category_id":"10","category_name":"EN - ACTION"},
+            {"category_id":"12","category_name":"NORDIC FILM 4K"}
+        ]"#).unwrap();
+        std::fs::write(raw.join("get_series_categories.json"), r#"[{"category_id":"20","category_name":"ENGLISH SERIES"}]"#).unwrap();
+        std::fs::write(raw.join("get_vod_streams.json"), r#"[
+            {"stream_id":101,"category_id":"10","name":"EN - Superman (2025)","tmdb":"1061474","rating":"8.2","added":2000,"container_extension":"mkv"},
+            {"stream_id":102,"category_id":"12","name":"NO - Superman (2025)","tmdb":"1061474","rating":"8.2","added":2500,"container_extension":"mkv"}
+        ]"#).unwrap();
+        std::fs::write(raw.join("get_series.json"), r#"[
+            {"series_id":203,"category_id":"20","name":"EN - Doctor Who (2005)","tmdb":"57243","releaseDate":"2005-03-26","rating":"8.6","last_modified":200}
+        ]"#).unwrap();
+        std::fs::write(raw.join("get_live_streams.json"), r#"[
+            {"stream_id":300,"category_id":"1","name":"UK| SKY SPORTS","epg_channel_id":"sky.uk","added":100,"tv_archive":0,"tv_archive_duration":0}
+        ]"#).unwrap();
+
+        let cat1 = Catalog::load(&tmp);
+        assert!(tmp.join("catalog.bin").exists(), "catalog.bin should be saved after JSON load");
+        assert_eq!(cat1.movie(102).map(|m| m.id), Some(101));
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let cat2 = Catalog::load(&tmp);
+        assert_eq!(cat2.loaded_at, cat1.loaded_at, "matching fingerprint should load directly from catalog.bin");
+        assert_eq!(cat2.movie(102).map(|m| m.id), Some(101));
+        assert_eq!(cat2.by_tmdb("movie", "1061474").map(|m| m.id), Some(101));
+        assert_eq!(cat2.by_tmdb("tv", "57243").map(|s| s.id), Some(203));
+        assert_eq!(cat2.live_item(300).map(|l| l.id), Some(300));
+        assert_eq!(cat2.en_movies.len(), 1);
+        assert_eq!(cat2.en_series.len(), 1);
+
+        // Mutate a raw JSON file -> fingerprint mismatch must trigger rebuild
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(raw.join("get_vod_streams.json"), r#"[
+            {"stream_id":101,"category_id":"10","name":"EN - Superman (2025)","tmdb":"1061474","rating":"8.2","added":2000,"container_extension":"mkv"},
+            {"stream_id":102,"category_id":"12","name":"NO - Superman (2025)","tmdb":"1061474","rating":"8.2","added":2500,"container_extension":"mkv"},
+            {"stream_id":103,"category_id":"10","name":"EN - Dune (2021)","tmdb":"438631","rating":"8.1","added":3000,"container_extension":"mp4"}
+        ]"#).unwrap();
+        let cat3 = Catalog::load(&tmp);
+        assert!(cat3.loaded_at > cat1.loaded_at, "fingerprint mismatch must rebuild catalog");
+        assert_eq!(cat3.movie(103).map(|m| m.title.as_str()), Some("Dune"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

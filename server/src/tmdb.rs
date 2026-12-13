@@ -5,7 +5,7 @@ use crate::util::now_ms;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +14,7 @@ const API: &str = "https://api.themoviedb.org/3";
 const MAX_CACHE_ENTRIES: usize = 10_000;
 const MAX_CACHE_AGE_MS: i64 = 30 * TTL_D;
 const FLUSH_ERR_COOLDOWN_MS: i64 = 5 * 60_000;
+pub const HOT_CACHE_CAP: usize = 512;
 
 #[derive(Debug)]
 pub enum FetchRes {
@@ -29,6 +30,7 @@ pub struct Tmdb {
     cfg: Arc<Config>,
     http: reqwest::Client,
     file: PathBuf,
+    db: Option<Arc<crate::cache_db::CacheDb>>,
     cache: Mutex<HashMap<String, CacheEntry>>,
     dirty_gen: AtomicU64,
     flushed_gen: AtomicU64,
@@ -65,6 +67,35 @@ fn prune_cache(map: &mut HashMap<String, CacheEntry>, now: i64) -> bool {
     map.len() != before
 }
 
+fn prune_hot_cache(map: &mut HashMap<String, CacheEntry>, cap: usize) {
+    if map.len() <= cap {
+        return;
+    }
+    let mut by_lru: Vec<(i64, String)> = map
+        .iter()
+        .map(|(k, (_, lru, _))| (*lru, k.clone()))
+        .collect();
+    by_lru.sort_unstable_by_key(|x| x.0);
+    let drop_n = map.len() - cap;
+    for (_, k) in by_lru.into_iter().take(drop_n) {
+        map.remove(&k);
+    }
+}
+
+fn load_legacy_cache(file: &Path) -> Option<HashMap<String, CacheEntry>> {
+    let bytes = std::fs::read(file).ok()?;
+    let Value::Object(m) = serde_json::from_slice::<Value>(&bytes).ok()? else {
+        return None;
+    };
+    let mut map = HashMap::with_capacity(m.len());
+    for (k, v) in m {
+        if let (Some(t), Some(d)) = (v["t"].as_i64(), v.get("d")) {
+            map.insert(k, (t, t, Arc::new(d.clone())));
+        }
+    }
+    Some(map)
+}
+
 struct CacheEntryRef<'a> {
     t: i64,
     d: &'a Value,
@@ -91,21 +122,73 @@ impl Serialize for CacheSnapRef<'_> {
 
 impl Tmdb {
     pub fn new(cfg: Arc<Config>, http: reqwest::Client, file: PathBuf) -> Self {
+        let parent_dir = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let db = crate::cache_db::CacheDb::open(parent_dir)
+            .map(Arc::new)
+            .map_err(|e| eprintln!("[tmdb] warning: failed to open cache.db ({e}), falling back to JSON cache"))
+            .ok();
+
         let mut cache = HashMap::new();
-        if let Some(Value::Object(m)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-            for (k, v) in m {
-                if let (Some(t), Some(d)) = (v["t"].as_i64(), v.get("d")) {
-                    cache.insert(k, (t, t, Arc::new(d.clone())));
+        let mut initial_dirty = false;
+
+        if let Some(ref db) = db {
+            if file.exists() && db.count_ns("tmdb") == 0 {
+                if let Some(mut legacy) = load_legacy_cache(&file) {
+                    prune_cache(&mut legacy, now_ms());
+                    let mut batch: Vec<(String, i64, Vec<u8>)> = Vec::with_capacity(legacy.len().min(1000));
+                    let mut migrate_ok = true;
+                    for (k, (t, _, d)) in &legacy {
+                        if let Ok(bytes) = serde_json::to_vec(&**d) {
+                            batch.push((k.clone(), *t, bytes));
+                            if batch.len() >= 1000 {
+                                if let Err(e) = db.put_batch("tmdb", &batch) {
+                                    eprintln!("[tmdb] legacy cache migration batch error: {e}");
+                                    migrate_ok = false;
+                                    break;
+                                }
+                                batch.clear();
+                            }
+                        }
+                    }
+                    if migrate_ok && !batch.is_empty() {
+                        if let Err(e) = db.put_batch("tmdb", &batch) {
+                            eprintln!("[tmdb] legacy cache migration batch error: {e}");
+                            migrate_ok = false;
+                        }
+                    }
+                    if migrate_ok {
+                        let mut recent: Vec<(i64, String, CacheEntry)> = legacy
+                            .into_iter()
+                            .map(|(k, entry)| (entry.1, k, entry))
+                            .collect();
+                        recent.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                        for (_, k, entry) in recent.into_iter().take(HOT_CACHE_CAP) {
+                            cache.insert(k, entry);
+                        }
+                        let _ = std::fs::remove_file(&file);
+                    } else {
+                        cache = legacy;
+                        prune_hot_cache(&mut cache, HOT_CACHE_CAP);
+                    }
                 }
             }
+        } else {
+            if let Some(legacy) = load_legacy_cache(&file) {
+                cache = legacy;
+            }
+            initial_dirty = prune_cache(&mut cache, now_ms());
         }
-        let pruned = prune_cache(&mut cache, now_ms());
+
         Tmdb {
             cfg,
             http,
             file,
+            db,
             cache: Mutex::new(cache),
-            dirty_gen: AtomicU64::new(if pruned { 1 } else { 0 }),
+            dirty_gen: AtomicU64::new(if initial_dirty { 1 } else { 0 }),
             flushed_gen: AtomicU64::new(0),
             last_flush_err_at: AtomicI64::new(0),
             last_error: Mutex::new(None),
@@ -193,7 +276,7 @@ impl Tmdb {
         if !self.enabled() { return None; }
         let (url, ck, bearer) = self.url(endpoint.as_ref(), params.as_ref());
         let now = now_ms();
-        let hit = {
+        let mut hit = {
             let mut g = self.cache.lock().unwrap();
             if let Some((t, lru, d)) = g.get_mut(&ck) {
                 *lru = now;
@@ -203,6 +286,26 @@ impl Tmdb {
             }
         };
         if let Some((t, d)) = &hit { if now - t < ttl_ms { return Some(d.clone()); } }
+        if hit.as_ref().map_or(true, |(t, _)| now - *t >= ttl_ms) {
+            if let Some(ref db) = self.db {
+                if let Some((t, bytes)) = db.get("tmdb", &ck, now) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        let arc_val = Arc::new(val);
+                        {
+                            let mut g = self.cache.lock().unwrap();
+                            g.insert(ck.clone(), (t, now, arc_val.clone()));
+                            if g.len() > HOT_CACHE_CAP {
+                                prune_hot_cache(&mut g, HOT_CACHE_CAP);
+                            }
+                        }
+                        if now - t < ttl_ms {
+                            return Some(arc_val);
+                        }
+                        hit = Some((t, arc_val));
+                    }
+                }
+            }
+        }
         let cell = {
             let mut m = self.inflight.lock().await;
             m.entry(ck.clone()).or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())).clone()
@@ -210,12 +313,23 @@ impl Tmdb {
         let res = cell.get_or_init(|| async {
             match self.fetch(&url, bearer).await {
                 Some(v) => {
-                    let v = Arc::new(v);
                     let ts = now_ms();
+                    if let Some(ref db) = self.db {
+                        if let Ok(bytes) = serde_json::to_vec(&v) {
+                            if let Err(e) = db.put("tmdb", &ck, ts, &bytes) {
+                                eprintln!("[tmdb] cache.db put error: {e}");
+                            }
+                        }
+                    }
+                    let v = Arc::new(v);
                     {
                         let mut g = self.cache.lock().unwrap();
                         g.insert(ck.clone(), (ts, ts, v.clone()));
-                        if g.len() > MAX_CACHE_ENTRIES + 256 {
+                        if self.db.is_some() {
+                            if g.len() > HOT_CACHE_CAP {
+                                prune_hot_cache(&mut g, HOT_CACHE_CAP);
+                            }
+                        } else if g.len() > MAX_CACHE_ENTRIES + 256 {
                             prune_cache(&mut g, ts);
                         }
                     }
@@ -286,6 +400,20 @@ impl Tmdb {
 
     pub fn flush_if_ready(&self, force: bool) {
         let gen = self.dirty_gen.load(Ordering::SeqCst);
+        if let Some(ref db) = self.db {
+            if !force && gen == self.flushed_gen.load(Ordering::SeqCst) {
+                return;
+            }
+            let cutoff = now_ms() - MAX_CACHE_AGE_MS;
+            db.prune_ns("tmdb", MAX_CACHE_ENTRIES, cutoff);
+            {
+                let mut g = self.cache.lock().unwrap();
+                g.retain(|_, (t, _, _)| *t >= cutoff);
+                prune_hot_cache(&mut g, HOT_CACHE_CAP);
+            }
+            self.flushed_gen.fetch_max(gen, Ordering::SeqCst);
+            return;
+        }
         if gen == self.flushed_gen.load(Ordering::SeqCst) {
             return;
         }
@@ -348,5 +476,55 @@ mod tests {
         assert!(m.contains_key("k0"), "hot recently-used entry should be retained by LRU");
         assert!(!m.contains_key("k1"), "coldest entry should be evicted");
         assert!(m.contains_key(&format!("k{}", MAX_CACHE_ENTRIES + 4)));
+    }
+
+    #[tokio::test]
+    async fn tmdb_migrates_legacy_json_to_sqlite_and_reads_cold_entries_from_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_tmdb_sqlite_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = Arc::new(Config::load(dir.join("config.json")));
+        cfg.set("tmdbKey", serde_json::json!("unit-test-key"));
+        let cache_file = dir.join("tmdb-cache.json");
+        let now = now_ms();
+
+        let mut legacy = serde_json::Map::new();
+        legacy.insert(
+            format!("expired?language={}", crate::util::enc("en-US")),
+            serde_json::json!({ "t": now - MAX_CACHE_AGE_MS - 5_000, "d": { "stale": true } }),
+        );
+        legacy.insert(
+            format!("/movie/1?language={}", crate::util::enc("en-US")),
+            serde_json::json!({ "t": now - 10_000, "d": { "id": 1, "title": "Cold Hit" } }),
+        );
+        for idx in 0..(HOT_CACHE_CAP + 10) {
+            legacy.insert(
+                format!("/movie/{}?language={}", idx + 100, crate::util::enc("en-US")),
+                serde_json::json!({ "t": now - 1_000 + idx as i64, "d": { "id": idx + 100 } }),
+            );
+        }
+        std::fs::write(&cache_file, serde_json::to_vec(&Value::Object(legacy)).unwrap()).unwrap();
+
+        let tmdb = Tmdb::new(cfg, reqwest::Client::new(), cache_file.clone());
+        assert!(!cache_file.exists(), "legacy tmdb-cache.json should be removed after migration");
+        assert!(dir.join("cache.db").exists());
+        assert_eq!(tmdb.db.as_ref().unwrap().count_ns("tmdb"), HOT_CACHE_CAP + 11);
+        assert_eq!(tmdb.cache.lock().unwrap().len(), HOT_CACHE_CAP);
+
+        // Cold entry was evicted from hot RAM cap, so `get` must fetch it from cache.db cleanly
+        let hit = tmdb.get("/movie/1", NO, TTL_D).await.expect("cold SQLite hit");
+        assert_eq!(hit["title"], "Cold Hit");
+        assert!(tmdb.cache.lock().unwrap().len() <= HOT_CACHE_CAP);
+
+        tmdb.flush_force();
+        assert!(!cache_file.exists(), "flush_force must not rewrite legacy JSON file when SQLite is active");
+
+        drop(tmdb);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

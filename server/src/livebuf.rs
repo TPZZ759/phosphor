@@ -56,6 +56,7 @@ fn notify_stream_failed(url: &str) {
         f(url);
     }
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn last_close() -> i64 {
     LAST_CLOSE.load(SeqCst)
 }

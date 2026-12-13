@@ -3,7 +3,8 @@
 mod mpv_ipc;
 
 use mpv_ipc::{read_server_port, MpvController, WM_APP_MPV_STATE};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
 use std::net::{SocketAddr, TcpStream};
@@ -46,7 +47,8 @@ use webview2_com::{
 };
 use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, E_FAIL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, E_FAIL, HANDLE, HMODULE, HWND,
+    LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -55,8 +57,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateSolidBrush, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, HBRUSH,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, CreateSolidBrush, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
+    ScreenToClient, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
@@ -65,6 +67,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -73,26 +76,51 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_F11,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, IsIconic,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, IsIconic,
     IsWindowVisible, KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
-    GWL_STYLE, GWLP_USERDATA, HCURSOR, HICON, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, LR_SHARED, MSG, SIZE_MINIMIZED,
-    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WINDOWPLACEMENT,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONDBLCLK,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_DISABLED, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA, HCURSOR, HICON, HTCLIENT, HWND_TOP, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, LR_SHARED, MSG,
+    SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNA, SW_SHOWNORMAL,
+    WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const WM_APP_NAV_RETRY: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_APPCOMMAND: u32 = 0x0319;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct SingleInstanceMutex(HANDLE);
+
+impl Drop for SingleInstanceMutex {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedWindowState {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    maximized: bool,
+    fullscreen: bool,
+}
 
 struct FullscreenState {
     is_fullscreen: bool,
@@ -241,6 +269,90 @@ fn webview_user_data_dir() -> PathBuf {
         return PathBuf::from(local).join("PhosphorShell").join("WebView2");
     }
     app_dir().join("WebView2")
+}
+
+fn window_state_path() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join("PhosphorShell")
+            .join("window-state.json");
+    }
+    app_dir().join("window-state.json")
+}
+
+fn load_window_state() -> Option<PersistedWindowState> {
+    let raw = std::fs::read_to_string(window_state_path()).ok()?;
+    let ws: PersistedWindowState = serde_json::from_str(&raw).ok()?;
+    if ws.w >= 480 && ws.h >= 320 {
+        Some(ws)
+    } else {
+        None
+    }
+}
+
+fn save_window_state(state: &ShellState) {
+    let fs = state.fullscreen.borrow();
+    let (placement, fullscreen) = if fs.is_fullscreen {
+        (fs.saved_placement, true)
+    } else {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(state.main_hwnd, &mut wp) }.is_err() {
+            return;
+        }
+        (wp, false)
+    };
+    let r = placement.rcNormalPosition;
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w < 480 || h < 320 {
+        return;
+    }
+    let maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+        || (placement.showCmd == SW_SHOWMINIMIZED.0 as u32
+            && (placement.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+    let persisted = PersistedWindowState {
+        x: r.left,
+        y: r.top,
+        w,
+        h,
+        maximized,
+        fullscreen,
+    };
+    let path = window_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json_str) = serde_json::to_string_pretty(&persisted) {
+        let _ = std::fs::write(path, json_str);
+    }
+}
+
+fn handle_appcommand(state: &ShellState, lparam: LPARAM) -> Option<LRESULT> {
+    let cmd = ((lparam.0 >> 16) & 0x0FFF) as u16;
+    let action = match cmd {
+        14 => "play_pause",
+        46 => "play",
+        47 => "pause",
+        13 => "stop",
+        11 => "next",
+        12 => "prev",
+        _ => return None,
+    };
+    if let Some(wv) = state.webview.borrow().as_ref() {
+        let payload = json!({
+            "type": "media-key",
+            "action": action,
+        })
+        .to_string();
+        unsafe {
+            let _ = wv.PostWebMessageAsJson(&HSTRING::from(payload));
+        }
+        return Some(LRESULT(1));
+    }
+    None
 }
 
 fn set_window_fullscreen(state: &ShellState, enable: Option<bool>) {
@@ -689,6 +801,12 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_APPCOMMAND => {
+            if let Some(res) = handle_appcommand(state, lparam) {
+                return res;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_TIMER => {
             if wparam.0 == WM_APP_NAV_RETRY {
                 let _ = KillTimer(Some(hwnd), WM_APP_NAV_RETRY);
@@ -711,6 +829,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            save_window_state(state);
             set_display_wake_lock(state, false);
             state.mpv.shutdown();
             let _ = SetWindowLongPtrW(state.overlay_hwnd, GWLP_USERDATA, 0);
@@ -750,6 +869,12 @@ unsafe extern "system" fn overlay_wnd_proc(
             if wparam.0 == VK_F11.0 as usize {
                 set_window_fullscreen(state, None);
                 return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_APPCOMMAND => {
+            if let Some(res) = handle_appcommand(state, lparam) {
+                return res;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -914,6 +1039,26 @@ unsafe extern "system" fn child_wnd_proc(
 }
 
 fn main() -> windows::core::Result<()> {
+    let instance_mutex =
+        unsafe { CreateMutexW(None, false, w!("Local\\PhosphorTvShellSingleInstance")) }?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if let Ok(existing) = unsafe { FindWindowW(w!("PhosphorTvShellWindow"), None) } {
+            if !existing.is_invalid() && existing != HWND::default() {
+                unsafe {
+                    if IsIconic(existing).as_bool() {
+                        let _ = ShowWindow(existing, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(existing);
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(instance_mutex);
+        }
+        return Ok(());
+    }
+    let _single_instance = SingleInstanceMutex(instance_mutex);
+
     std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         std::env::set_var(
@@ -1107,11 +1252,59 @@ fn main() -> windows::core::Result<()> {
         wake_lock_active: Cell::new(false),
     });
 
+    let persisted_state = load_window_state();
+    let mut show_cmd = SW_SHOW;
+    let mut start_fullscreen = false;
+    let mut start_maximized = false;
+    let mut saved_normal_rect = None;
+    if let Some(ref ws) = persisted_state {
+        let rect = RECT {
+            left: ws.x,
+            top: ws.y,
+            right: ws.x + ws.w,
+            bottom: ws.y + ws.h,
+        };
+        let hmon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+        if !hmon.is_invalid() {
+            unsafe {
+                let _ = SetWindowPos(
+                    main_hwnd,
+                    None,
+                    ws.x,
+                    ws.y,
+                    ws.w,
+                    ws.h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            saved_normal_rect = Some(rect);
+            start_maximized = ws.maximized;
+            start_fullscreen = ws.fullscreen;
+            if ws.maximized && !ws.fullscreen {
+                show_cmd = SW_SHOWMAXIMIZED;
+            }
+        }
+    }
+
     let state_ptr = Rc::as_ptr(&state) as isize;
     unsafe {
         SetWindowLongPtrW(main_hwnd, GWLP_USERDATA, state_ptr);
         SetWindowLongPtrW(overlay_hwnd, GWLP_USERDATA, state_ptr);
-        let _ = ShowWindow(main_hwnd, SW_SHOW);
+    }
+    if start_fullscreen {
+        set_window_fullscreen(&state, Some(true));
+        let mut fs = state.fullscreen.borrow_mut();
+        fs.saved_placement.showCmd = if start_maximized {
+            SW_SHOWMAXIMIZED.0 as u32
+        } else {
+            SW_SHOWNORMAL.0 as u32
+        };
+        if let Some(rect) = saved_normal_rect {
+            fs.saved_placement.rcNormalPosition = rect;
+        }
+    }
+    unsafe {
+        let _ = ShowWindow(main_hwnd, show_cmd);
     }
     sync_overlay_bounds(&state);
 

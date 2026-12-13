@@ -94,6 +94,7 @@ pub struct AudioScan {
     pub start_sec: f64,
     pub step_secs: f64, // 0.25s bins
     pub rms_db: Vec<f32>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub speech_ratio: Vec<f32>,
 }
 

@@ -1232,6 +1232,7 @@ fn merge_and_rank(raw: Vec<SubCand>, target_fps: Option<f64>) -> Vec<SubCand> {
 
 /// Search external English subtitles for a movie or episode.
 /// Resolves `imdb` from local metadata or TMDB `/{mt}/{tmdb}/external_ids` (cached 30d) when missing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn search(
     app: &Arc<App>,
     mt: &str,
@@ -1817,6 +1818,7 @@ fn unpack_bytes_for(bytes: &[u8], ep_hint: Option<(i64, i64)>) -> Result<Vec<u8>
     Ok(bytes.to_vec())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn unpack_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     unpack_bytes_for(bytes, None)
 }

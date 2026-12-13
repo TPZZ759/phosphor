@@ -19,6 +19,7 @@ pub struct Display {
     pub rates: Vec<u32>,
     pub hdr_supported: bool,
     pub hdr_on: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub primary: bool,
     adapter: (u32, i32),
     target: u32,

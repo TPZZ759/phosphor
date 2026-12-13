@@ -922,6 +922,7 @@ pub async fn lan_ip_async() -> Option<String> {
     store_lan_ip_cache(now(), ip)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn url() -> Option<String> {
     lan_ip().map(|ip| format!("http://{ip}:{PORT}"))
 }
@@ -1034,6 +1035,7 @@ fn invalidate_tailscale_cache() {
 }
 
 /// Detect running Tailscale `(ipv4, optional_dns_name)` dynamically at runtime, cached for 30s.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn detect_tailscale() -> Option<(String, Option<String>)> {
     let ts = now();
     {

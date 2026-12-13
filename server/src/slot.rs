@@ -224,6 +224,7 @@ impl SlotArbiter {
         self.inner.bump_released(now_ms());
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn mark_released_at(&self, now: i64) {
         self.inner.bump_released(now);
     }
@@ -236,15 +237,18 @@ impl SlotArbiter {
         self.inner.state.lock().unwrap().owner != Owner::None
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn owner(&self) -> Owner {
         self.inner.state.lock().unwrap().owner
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn current_url(&self) -> Option<String> {
         self.inner.state.lock().unwrap().url.clone()
     }
 
     /// Clone the current owner's cancellation `Notify` for use in `tokio::select!`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_notify(&self) -> Arc<Notify> {
         self.inner.state.lock().unwrap().cancel.clone()
     }
@@ -434,6 +438,7 @@ impl Drop for SlotLease {
 
 static GLOBAL: LazyLock<SlotArbiter> = LazyLock::new(SlotArbiter::new);
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn global() -> &'static SlotArbiter {
     &GLOBAL
 }
@@ -458,14 +463,17 @@ pub fn is_busy() -> bool {
     GLOBAL.is_busy()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn owner() -> Owner {
     GLOBAL.owner()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn current_url() -> Option<String> {
     GLOBAL.current_url()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn cancel_notify() -> Arc<Notify> {
     GLOBAL.cancel_notify()
 }

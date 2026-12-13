@@ -15,8 +15,10 @@ If Not fso.FolderExists(dataDir) Then
 End If
 
 exePath          = dir & "\phosphor-server.exe"
+stagedExePath    = dir & "\phosphor-server.exe.new"
 bakExePath       = dir & "\phosphor-server.exe.bak"
 badExePath       = dir & "\phosphor-server.exe.failed"
+deployingFile    = dataDir & "\deploying"
 logFile          = dataDir & "\server-rs.log"
 logBak           = dataDir & "\server-rs.log.1"
 watchdogLog      = dataDir & "\watchdog.log"
@@ -46,11 +48,61 @@ End Function
 
 Function IsDeploying()
   IsDeploying = False
-  If fso.FileExists(dataDir & "\deploying") Then
+  If fso.FileExists(deployingFile) Then
     On Error Resume Next
-    If DateDiff("n", fso.GetFile(dataDir & "\deploying").DateLastModified, Now) < 10 Then IsDeploying = True
+    If DateDiff("n", fso.GetFile(deployingFile).DateLastModified, Now) < 10 Then IsDeploying = True
     On Error GoTo 0
   End If
+End Function
+
+Function HttpGetJsonText(url, timeoutMs)
+  HttpGetJsonText = ""
+  On Error Resume Next
+  Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+  http.setTimeouts timeoutMs, timeoutMs, timeoutMs, timeoutMs
+  http.open "GET", url, False
+  http.send
+  If Err.Number = 0 Then
+    If http.status = 200 Then HttpGetJsonText = http.responseText
+  End If
+  On Error GoTo 0
+End Function
+
+Function JsonHasFlagTrue(txt, key)
+  JsonHasFlagTrue = False
+  If Len(txt) = 0 Then Exit Function
+  On Error Resume Next
+  Set re = New RegExp
+  re.Pattern = """" & key & """\s*:\s*true\b"
+  re.IgnoreCase = True
+  JsonHasFlagTrue = re.Test(txt)
+  On Error GoTo 0
+End Function
+
+Function IsPlaybackIdle()
+  IsPlaybackIdle = False
+  statusTxt = HttpGetJsonText("http://127.0.0.1:" & port & "/api/status", 3000)
+  If Len(statusTxt) = 0 Then Exit Function
+  statsTxt = HttpGetJsonText("http://127.0.0.1:" & port & "/api/streamstats", 3000)
+  If Len(statsTxt) = 0 Then Exit Function
+
+  If Not JsonHasFlagTrue(statusTxt, "ready") Then Exit Function
+  If JsonHasFlagTrue(statusTxt, "streaming") Then Exit Function
+  If JsonHasFlagTrue(statusTxt, "proPlayer") Then Exit Function
+  If JsonHasFlagTrue(statusTxt, "recording") Then Exit Function
+  If JsonHasFlagTrue(statusTxt, "shellPlaying") Then Exit Function
+
+  If JsonHasFlagTrue(statsTxt, "active") Then Exit Function
+
+  On Error Resume Next
+  Set re = New RegExp
+  re.Pattern = """spool""\s*:\s*null\b"
+  re.IgnoreCase = True
+  spoolNull = re.Test(statsTxt)
+  On Error GoTo 0
+  If Not spoolNull Then Exit Function
+
+  IsPlaybackIdle = True
 End Function
 
 Function IsStartingLocked()
@@ -219,7 +271,7 @@ Sub LaunchDetached(reason)
   End If
 End Sub
 
-Sub TerminateHungTrees(pids)
+Sub KillScopedServerPids(pids)
   On Error Resume Next
   For Each pid In pids
     sh.Run "taskkill /PID " & pid & " /T /F", 0, True
@@ -227,18 +279,110 @@ Sub TerminateHungTrees(pids)
   On Error GoTo 0
 End Sub
 
+Sub TerminateHungTrees(pids)
+  KillScopedServerPids pids
+End Sub
+
+Function PromoteStagedExe()
+  PromoteStagedExe = False
+  If Not fso.FileExists(stagedExePath) Then Exit Function
+  On Error Resume Next
+  stagedSize = fso.GetFile(stagedExePath).Size
+  If Err.Number <> 0 Or stagedSize <= 1000000 Then
+    On Error GoTo 0
+    Exit Function
+  End If
+  On Error GoTo 0
+  If IsDeploying() Then Exit Function
+
+  serverUp = (ServerProcessCount() > 0)
+  If serverUp Then
+    If Not IsPlaybackIdle() Then Exit Function
+  End If
+
+  On Error Resume Next
+  Set depTs = fso.OpenTextFile(deployingFile, 2, True)
+  depTs.WriteLine Now
+  depTs.Close
+  On Error GoTo 0
+
+  If serverUp Then
+    On Error Resume Next
+    Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    http.setTimeouts 5000, 5000, 5000, 5000
+    http.open "POST", "http://127.0.0.1:" & port & "/api/shutdown", False
+    http.send ""
+    On Error GoTo 0
+
+    For i = 1 To 24
+      pids = GetScopedServerPids()
+      If UBound(pids) < LBound(pids) Then Exit For
+      WScript.Sleep 500
+    Next
+    pids = GetScopedServerPids()
+    If UBound(pids) >= LBound(pids) Then
+      KillScopedServerPids pids
+      WScript.Sleep 1000
+    Else
+      WScript.Sleep 300
+    End If
+  End If
+
+  pids = GetScopedServerPids()
+  If UBound(pids) >= LBound(pids) Then
+    On Error Resume Next
+    If fso.FileExists(deployingFile) Then fso.DeleteFile deployingFile, True
+    On Error GoTo 0
+    AppendWatchdogLog "[auto-deploy] aborted promotion: phosphor-server.exe still running after shutdown."
+    Exit Function
+  End If
+
+  On Error Resume Next
+  Err.Clear
+  If fso.FileExists(exePath) Then
+    fso.CopyFile exePath, bakExePath, True
+  End If
+  If Err.Number = 0 Then
+    fso.CopyFile stagedExePath, exePath, True
+  End If
+  If Err.Number = 0 Then
+    fso.DeleteFile stagedExePath, True
+    If fso.FileExists(restartStateFile) Then fso.DeleteFile restartStateFile, True
+    PromoteStagedExe = True
+  Else
+    AppendWatchdogLog "[auto-deploy] promotion failed (" & Err.Description & ")."
+  End If
+  Err.Clear
+  If fso.FileExists(deployingFile) Then fso.DeleteFile deployingFile, True
+  On Error GoTo 0
+
+  If PromoteStagedExe Then
+    If serverUp Then
+      AppendWatchdogLog "[auto-deploy] promoted phosphor-server.exe.new while idle"
+    Else
+      AppendWatchdogLog "[auto-deploy] promoted phosphor-server.exe.new while server was stopped"
+    End If
+  End If
+End Function
+
 If IsDeploying() Then WScript.Quit
 
 ' Cold-start fast-path: if scoped phosphor-server.exe is NOT running at all (fresh boot or crash),
-' launch it immediately (~100ms) without waiting on TCP connection-refused retries.
+' promote any waiting staged binary safely, then launch immediately (~100ms).
 If ServerProcessCount() = 0 Then
   If IsStartingLocked() Then WScript.Quit
+  PromoteStagedExe
   LaunchDetached "Starting phosphor-server.exe (not running)."
   WScript.Quit
 End If
 
 ' Fast-path: scoped server process exists and is answering HTTP (200 ready or 503 loading catalog)
-If Up(1500) Then WScript.Quit
+If Up(1500) Then
+  If PromoteStagedExe() Then
+    LaunchDetached "Starting newly promoted phosphor-server.exe."
+  End If
+  WScript.Quit
+End If
 
 ' Process exists but didn't answer HTTP: wait across 3 checks (~15s) before treating it as hung
 For attempt = 1 To 3

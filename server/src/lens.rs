@@ -731,6 +731,7 @@ pub async fn fetch_wikipedia_context(
 pub struct LensInput {
     pub kind: String,
     pub title: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub original_title: String,
     pub year: Option<i64>,
     pub overview: String,
@@ -743,6 +744,7 @@ pub struct LensInput {
     pub episode_count: Option<i64>,
     pub vote_average: Option<f64>,
     pub vote_count: Option<i64>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub is_anime: bool,
     pub anilist: Option<Value>,
     pub filler_pct: Option<f64>,

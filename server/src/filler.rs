@@ -36,6 +36,7 @@ impl ShowFiller {
     pub fn is_filler(&self, abs_ep: i64) -> bool {
         episode_tag(self, abs_ep) == "filler"
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_mixed(&self, abs_ep: i64) -> bool {
         episode_tag(self, abs_ep) == "mixed"
     }
@@ -52,6 +53,7 @@ impl ShowFiller {
         ((self.filler_count() as f64 / self.total as f64) * 1000.0).round() / 10.0
     }
     /// Next non-filler episode strictly after `from_ep` (within known episode range).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn next_canon(&self, from_ep: i64) -> Option<i64> {
         let max_ep = self.total.max(max_range_end(&self.canon)).max(max_range_end(&self.mixed));
         if max_ep <= 0 {

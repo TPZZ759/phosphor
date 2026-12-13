@@ -1865,6 +1865,7 @@ fn read_ufc_cards_cache(path: &Path) -> UfcCardsCache {
         .unwrap_or_default()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_ufc_cards_cache(path: &Path, cache: &UfcCardsCache) {
     let _g = io_lock().lock().unwrap();
     if let Ok(bytes) = serde_json::to_vec(cache) {

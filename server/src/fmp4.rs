@@ -260,6 +260,7 @@ async fn flush_pending(
 
 /// Streams `r` through, fixing tfdt once the start markers are known (backward-compatible wrapper
 /// with `requested_start = 0.0`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rewrite<R, F>(r: R, starts: F, emit_start: bool) -> mpsc::Receiver<std::io::Result<Bytes>>
 where
     R: AsyncRead + Unpin + Send + 'static,
