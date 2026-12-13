@@ -186,6 +186,11 @@ impl CacheDb {
             .unwrap_or(0);
         count.max(0) as usize
     }
+
+    pub fn checkpoint_truncate(&self) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +286,31 @@ mod tests {
         assert!(db.get("tmdb", "k3", 3000).is_some());
         assert!(db.get("tmdb", "k4", 3000).is_some());
         assert_eq!(db.count_ns("other"), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_truncate_compacts_wal() {
+        let dir = temp_dir("checkpoint_wal");
+        let db = CacheDb::open(&dir).expect("open cache.db");
+
+        let payload = "wal-compact-payload-".repeat(60);
+        let rows: Vec<(String, i64, Vec<u8>)> = (0..120)
+            .map(|i| (format!("k{i}"), 1000 + i, payload.as_bytes().to_vec()))
+            .collect();
+        db.put_batch("tmdb", &rows).unwrap();
+        db.checkpoint_truncate();
+
+        let wal_len = std::fs::metadata(dir.join("cache.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_len, 0, "cache.db-wal should be compacted to 0 bytes");
+
+        let (ts, got) = db.get("tmdb", "k42", 2000).expect("k42 readable after checkpoint");
+        assert_eq!(ts, 1042);
+        assert_eq!(got, payload.as_bytes());
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

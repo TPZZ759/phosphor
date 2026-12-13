@@ -160,6 +160,7 @@ impl Tmdb {
                         }
                     }
                     if migrate_ok {
+                        db.checkpoint_truncate();
                         let mut recent: Vec<(i64, String, CacheEntry)> = legacy
                             .into_iter()
                             .map(|(k, entry)| (entry.1, k, entry))
@@ -398,6 +399,12 @@ impl Tmdb {
         self.flush_if_ready(true);
     }
 
+    pub fn checkpoint_db(&self) {
+        if let Some(ref db) = self.db {
+            db.checkpoint_truncate();
+        }
+    }
+
     pub fn flush_if_ready(&self, force: bool) {
         let gen = self.dirty_gen.load(Ordering::SeqCst);
         if let Some(ref db) = self.db {
@@ -406,6 +413,9 @@ impl Tmdb {
             }
             let cutoff = now_ms() - MAX_CACHE_AGE_MS;
             db.prune_ns("tmdb", MAX_CACHE_ENTRIES, cutoff);
+            if force {
+                db.checkpoint_truncate();
+            }
             {
                 let mut g = self.cache.lock().unwrap();
                 g.retain(|_, (t, _, _)| *t >= cutoff);

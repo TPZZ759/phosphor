@@ -3631,7 +3631,7 @@ pub(crate) async fn stream_route(State(app): A, Path((kind, id)): Path<(String, 
 async fn stream_stats(State(app): A) -> Response {
     livebuf::touch();
     let shell_playing = app.is_shell_playing();
-    j(json!({ "bytes": app.stream.sent(), "active": app.stream.is_active() || shell_playing, "shellPlaying": shell_playing, "slot": slot::status(), "spool": spool::stats(), "livebuf": livebuf::stats(), "dvr": livebuf::record_status() }))
+    j(json!({ "bytes": app.stream.sent(), "active": app.stream.is_active() || shell_playing, "shellPlaying": shell_playing, "slot": slot::status(), "spool": spool::stats(), "diskCache": disk_spool::stats(), "livebuf": livebuf::stats(), "dvr": livebuf::record_status() }))
 }
 /// Casting to a TV uses the same path (TS output) — it benefits from the cache too.
 fn ts_cast_only(_q: &HashMap<String, String>) -> bool { false }

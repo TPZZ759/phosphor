@@ -363,9 +363,11 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
     // Step A: Blocking disk, log, and Whisper hardware hygiene.
     let data_dir = app.data.clone();
     let app_root = app.data.parent().map(|p| p.to_path_buf());
+    let app_for_a = app.clone();
     let step_a = tokio::task::spawn_blocking(move || {
         crate::extsubs::sweep_stale_temps(&data_dir);
         crate::store::sweep_stale_atomic_temps(&data_dir);
+        app_for_a.tmdb.checkpoint_db();
 
         let ext_subs_mb = bytes_to_mb(dir_or_file_bytes(&data_dir.join("ext-subs")));
         let lens_bytes = dir_or_file_bytes(&data_dir.join("lens-cache.json"))
@@ -375,6 +377,10 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
             .saturating_add(dir_or_file_bytes(&data_dir.join("fp")));
         let skipdb_bytes = dir_or_file_bytes(&data_dir.join("skipdb-cache.json"));
         let dubs_bytes = dir_or_file_bytes(&data_dir.join("dub-cache.json"));
+        let cache_db_bytes = dir_or_file_bytes(&data_dir.join("cache.db"))
+            .saturating_add(dir_or_file_bytes(&data_dir.join("cache.db-wal")))
+            .saturating_add(dir_or_file_bytes(&data_dir.join("cache.db-shm")));
+        let catalog_bin_bytes = dir_or_file_bytes(&data_dir.join("catalog.bin"));
 
         let log_tail = read_log_tail(&data_dir);
         let log_health = parse_log_health(&log_tail);
@@ -386,6 +392,8 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
             "scene": bytes_to_mb(scene_bytes),
             "skipdb": bytes_to_mb(skipdb_bytes),
             "dubs": bytes_to_mb(dubs_bytes),
+            "cacheDb": bytes_to_mb(cache_db_bytes),
+            "catalogBin": bytes_to_mb(catalog_bin_bytes),
         });
 
         (ext_subs_mb, caches_mb, log_health, whisper)
@@ -396,7 +404,7 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
         Ok(v) => v,
         Err(_) => (
             0.0,
-            json!({ "lens": 0.0, "scene": 0.0, "skipdb": 0.0, "dubs": 0.0 }),
+            json!({ "lens": 0.0, "scene": 0.0, "skipdb": 0.0, "dubs": 0.0, "cacheDb": 0.0, "catalogBin": 0.0 }),
             parse_log_health(""),
             json!({ "available": false, "cuda": false, "backend": "none", "model": Value::Null }),
         ),
@@ -567,6 +575,7 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
             "extSubsMB": ext_subs_mb,
             "tempSwept": true,
             "cachesMB": caches_mb,
+            "diskSpool": crate::disk_spool::stats(),
         }),
         recommendations,
     };
