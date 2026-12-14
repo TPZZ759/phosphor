@@ -2905,25 +2905,47 @@ impl VibeIndex {
                 return;
             }
 
-            // Fast load from vibe.db (or initial build if missing/stale)
+            // 1. Instant warm-load from vibe.db (even if slightly stale) so Vibe Search is
+            //    immediately ready without competing with startup page prewarming.
             let idx_c = index.clone();
             let app_c = app.clone();
-            let _ = tokio::task::spawn_blocking(move || idx_c.load_or_build(&app_c)).await;
-
-            // If TMDB metadata indexer is currently running, refresh once cleanly after it finishes
-            if app.meta_running.load(Ordering::Relaxed) {
-                for _ in 0..600 {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    if !app.meta_running.load(Ordering::Relaxed) {
-                        while app.stream.is_active() || app.is_shell_playing() {
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                        }
-                        let idx_r = index.clone();
-                        let app_r = app.clone();
-                        let _ = tokio::task::spawn_blocking(move || idx_r.load_or_build(&app_r)).await;
-                        break;
+            let needs_refresh = tokio::task::spawn_blocking(move || {
+                let fp = Self::catalog_fingerprint(&app_c);
+                let t0 = Instant::now();
+                if let Ok(n) = idx_c.load_from_db(None) {
+                    if n > 0 {
+                        let st_fp = idx_c.state.read().unwrap().fingerprint.clone();
+                        let fresh = st_fp == fp;
+                        println!(
+                            "[vibe] loaded {n} vectors from vibe.db in {}ms ({})",
+                            t0.elapsed().as_millis(),
+                            if fresh { "fresh" } else { "warm; refresh deferred" }
+                        );
+                        return !fresh;
                     }
                 }
+                true
+            })
+            .await
+            .unwrap_or(true);
+
+            // 2. Defer any full vector rebuild until startup prewarm settles and playback is idle.
+            if needs_refresh || app.meta_running.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if app.meta_running.load(Ordering::Relaxed) {
+                    for _ in 0..600 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        if !app.meta_running.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                }
+                while app.stream.is_active() || app.is_shell_playing() {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                let idx_r = index.clone();
+                let app_r = app.clone();
+                let _ = tokio::task::spawn_blocking(move || idx_r.load_or_build(&app_r)).await;
             }
         });
     }

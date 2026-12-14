@@ -380,7 +380,12 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
         let cache_db_bytes = dir_or_file_bytes(&data_dir.join("cache.db"))
             .saturating_add(dir_or_file_bytes(&data_dir.join("cache.db-wal")))
             .saturating_add(dir_or_file_bytes(&data_dir.join("cache.db-shm")));
+        let vibe_db_bytes = dir_or_file_bytes(&data_dir.join("vibe.db"))
+            .saturating_add(dir_or_file_bytes(&data_dir.join("vibe.db-wal")))
+            .saturating_add(dir_or_file_bytes(&data_dir.join("vibe.db-shm")));
         let catalog_bin_bytes = dir_or_file_bytes(&data_dir.join("catalog.bin"));
+        let aidub_bytes = dir_or_file_bytes(&data_dir.join("aidub"));
+        let trickplay_bytes = dir_or_file_bytes(&data_dir.join("trickplay"));
 
         let log_tail = read_log_tail(&data_dir);
         let log_health = parse_log_health(&log_tail);
@@ -393,7 +398,10 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
             "skipdb": bytes_to_mb(skipdb_bytes),
             "dubs": bytes_to_mb(dubs_bytes),
             "cacheDb": bytes_to_mb(cache_db_bytes),
+            "vibeDb": bytes_to_mb(vibe_db_bytes),
             "catalogBin": bytes_to_mb(catalog_bin_bytes),
+            "aidub": bytes_to_mb(aidub_bytes),
+            "trickplay": bytes_to_mb(trickplay_bytes),
         });
 
         (ext_subs_mb, caches_mb, log_health, whisper)
@@ -404,7 +412,7 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
         Ok(v) => v,
         Err(_) => (
             0.0,
-            json!({ "lens": 0.0, "scene": 0.0, "skipdb": 0.0, "dubs": 0.0, "cacheDb": 0.0, "catalogBin": 0.0 }),
+            json!({ "lens": 0.0, "scene": 0.0, "skipdb": 0.0, "dubs": 0.0, "cacheDb": 0.0, "vibeDb": 0.0, "catalogBin": 0.0, "aidub": 0.0, "trickplay": 0.0 }),
             parse_log_health(""),
             json!({ "available": false, "cuda": false, "backend": "none", "model": Value::Null }),
         ),
