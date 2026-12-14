@@ -448,7 +448,7 @@ fn build_init_script(mpv_available: bool) -> String {
   window.__PHOSPHOR_SHELL__ = {{
     version: 1,
     mpvAvailable: {mpv_avail},
-    capabilities: ['dcomp', 'mpv-gpu-next', 'dolby-vision', 'atmos', 'libass', 'shaders'],
+    capabilities: ['dcomp', 'mpv-gpu-next', 'dolby-vision', 'atmos', 'libass', 'shaders', 'hdr-mode', 'logo-shield', 'smooth-motion', 'telemetry', 'frame-capture', 'audio-add'],
     send: function(msg) {{
       if (window.chrome && window.chrome.webview) {{
         window.chrome.webview.postMessage(typeof msg === 'string' ? msg : JSON.stringify(msg));
@@ -823,6 +823,10 @@ unsafe extern "system" fn wnd_proc(
             if let Some(wv) = state.webview.borrow().as_ref() {
                 if let Some(json_str) = state.mpv.take_latest_state() {
                     let wide = HSTRING::from(json_str);
+                    let _ = wv.PostWebMessageAsJson(&wide);
+                }
+                for extra_json in state.mpv.take_extra_messages() {
+                    let wide = HSTRING::from(extra_json);
                     let _ = wv.PostWebMessageAsJson(&wide);
                 }
             }

@@ -2145,12 +2145,187 @@ async function pageMyList() {
   view.innerHTML = html + '</div>'; wireRows();
 }
 
-let searchState = { all: false, tab: 'all', sort: 'relevance', rmin: '', decade: '', platform: '', uhd: false };
+let searchState = { all: false, tab: 'all', sort: 'relevance', rmin: '', decade: '', platform: '', uhd: false, vibe: false };
 let searchReqGen = 0;
-async function pageSearch(q) {
+const VIBE_QUICK_CHIPS = [
+  'Rainy neo-noir under 2h',
+  'Hype tournament anime (EN dub)',
+  'Mind-bending 4K sci-fi',
+  'Slow-burn psychological thriller 90s',
+  'Cozy slice-of-life not horror',
+];
+function syncVibeNavUi() {
+  const btn = $('#vibeToggleBtn');
+  const inp = $('#searchInput');
+  if (btn) {
+    btn.classList.toggle('on', !!searchState.vibe);
+    btn.setAttribute('aria-pressed', searchState.vibe ? 'true' : 'false');
+  }
+  if (inp) {
+    inp.placeholder = searchState.vibe
+      ? 'Describe a vibe, mood, runtime, decade…'
+      : 'Titles, topics, people, channels';
+  }
+}
+function renderVibeCard(r, mode) {
+  const kKind = r.k || (r.kind === 'series' ? 's' : 'm');
+  const mapped = {
+    k: kKind,
+    id: r.id,
+    tmdb: r.tmdb || null,
+    title: r.title,
+    year: r.year || null,
+    poster: r.poster || '',
+    rating: r.rating || 0,
+    runtime: r.runtimeMin || 0,
+    uhd: !!(r.is4k || r.uhd),
+    isAnime: !!r.isAnime,
+    dubStatus: r.hasDub ? 'yes' : '',
+    overview: r.overview || '',
+  };
+  const key = remember(mapped);
+  const img = mapped.poster ? `<img src="${esc(mapped.poster)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : '';
+  const pct = Math.max(1, Math.min(99, Math.round(r.matchPct || 0)));
+  const reasons = Array.isArray(r.reasons) ? r.reasons.slice(0, 4) : [];
+  const dur = mapped.k === 's' ? (mapped.isAnime ? 'Anime' : 'Series') : (mapped.runtime ? runtime(mapped.runtime) : '');
+  if (mode === 'list') {
+    return `<article class="rc vibe-rc" data-open="${key}" tabindex="0" role="button">
+      <div class="rc-thumb">${img}<span class="vibe-match-badge">${pct}% match</span>${mapped.uhd ? '<span class="badge4k">4K</span>' : ''}${mapped.dubStatus === 'yes' ? '<span class="badge-dub">DUB</span>' : ''}</div>
+      <div class="rc-body">
+        <div class="rc-top"><h3 class="rc-title">${esc(mapped.title)} ${mapped.year ? `<span class="rc-yr">(${mapped.year})</span>` : ''}</h3><span class="vibe-pct-pill">${pct}% vibe match</span></div>
+        <div class="rc-data">${mapped.rating ? `<span class="star">★ ${(+mapped.rating).toFixed(1)}</span>` : ''}${dur ? `<span>${esc(dur)}</span>` : ''}${mapped.uhd ? '<span class="rc-sc">4K UHD</span>' : ''}${mapped.dubStatus === 'yes' ? '<span class="rc-sc">EN Dub</span>' : ''}</div>
+        ${reasons.length ? `<div class="vibe-reasons">${reasons.map((rs) => `<span class="vibe-reason">${esc(rs)}</span>`).join('')}</div>` : ''}
+        <p class="rc-ov">${esc(mapped.overview || 'No description available.')}</p>
+        <div class="rc-acts">
+          <button class="btn btn-primary btn-sm" data-quickplay="${key}">${I.play}${mapped.k === 's' ? 'Episodes' : 'Play'}</button>
+          <button class="btn btn-ghost btn-sm" data-open="${key}">More info</button>
+        </div>
+      </div>
+    </article>`;
+  }
+  return `<div class="card vibe-card" tabindex="0" data-open="${key}" role="button" aria-label="${esc(mapped.title)}">
+    <div class="fallback">${esc(mapped.title)}</div>${img}
+    <span class="vibe-match-badge">${pct}%</span>
+    ${mapped.uhd ? '<span class="badge4k">4K</span>' : ''}
+    ${mapped.dubStatus === 'yes' ? '<span class="badge-dub vibe-dub">DUB</span>' : ''}
+    <div class="cap">
+      <div class="cap-title">${esc(mapped.title)}</div>
+      <div class="cap-meta">${mapped.year ? `<span>${mapped.year}</span>` : ''}${mapped.rating ? `<span class="star">★ ${(+mapped.rating).toFixed(1)}</span>` : ''}${dur ? `<span>${esc(dur)}</span>` : ''}</div>
+      ${reasons.length ? `<div class="vibe-card-reasons">${reasons.slice(0, 3).map((rs) => `<span>${esc(rs)}</span>`).join('')}</div>` : ''}
+    </div>
+  </div>`;
+}
+function renderVibeFilterPills(parsed) {
+  if (!parsed) return '';
+  const pills = [];
+  if (parsed.kind) pills.push(parsed.kind === 'movie' ? 'Movies' : 'Series');
+  if (parsed.animeOnly) pills.push('Anime');
+  if (parsed.excludeAnime) pills.push('No anime');
+  if (parsed.maxRuntimeMin) pills.push(`≤ ${parsed.maxRuntimeMin}m`);
+  if (parsed.minRuntimeMin) pills.push(`≥ ${parsed.minRuntimeMin}m`);
+  if (parsed.require4k) pills.push('4K UHD');
+  if (parsed.requireHdr) pills.push('HDR');
+  if (parsed.requireDolby) pills.push('Dolby');
+  if (parsed.requireDub) pills.push('EN Dub');
+  if (parsed.yearMin && parsed.yearMax) pills.push(`${parsed.yearMin}–${parsed.yearMax}`);
+  else if (parsed.yearMin) pills.push(`${parsed.yearMin}+`);
+  else if (parsed.yearMax) pills.push(`≤ ${parsed.yearMax}`);
+  if (parsed.minRating) pills.push(`★ ${parsed.minRating}+`);
+  if (Array.isArray(parsed.excludeTerms)) {
+    for (const ex of parsed.excludeTerms.slice(0, 4)) pills.push(`No ${ex}`);
+  }
+  return pills.map((p) => `<span class="vibe-fpill">${esc(p)}</span>`).join('');
+}
+async function pageSearch(q, forceVibe) {
   const my = routeGen;
   const mySearch = ++searchReqGen;
   const sig = routeAbort?.signal;
+  if (typeof forceVibe === 'boolean') searchState.vibe = forceVibe;
+  syncVibeNavUi();
+  const inp = $('#searchInput');
+  if (inp && inp.value.trim() !== q) inp.value = q;
+
+  const setSearchMode = (vibeOn) => {
+    searchState.vibe = !!vibeOn;
+    syncVibeNavUi();
+    const next = `#/search?${new URLSearchParams({ ...(q ? { q } : {}), ...(searchState.vibe ? { vibe: '1' } : {}) })}`;
+    history.replaceState(history.state, '', next);
+    pageSearch(q, searchState.vibe);
+  };
+
+  if (searchState.vibe) {
+    const quickChipsHtml = VIBE_QUICK_CHIPS.map((c) => `<a class="chip sm vibe-chip" href="#/search?q=${encodeURIComponent(c)}&vibe=1">✨ ${esc(c)}</a>`).join('');
+    if (!q) {
+      const stats = await api('/api/vibe/stats', { signal: sig }).catch(() => null);
+      if (my !== routeGen || mySearch !== searchReqGen) return;
+      const idxLine = stats?.ready
+        ? `${(stats.indexedCount || 0).toLocaleString()} titles indexed offline · 256-dim semantic vectors`
+        : stats?.building
+          ? 'Building offline semantic index in background…'
+          : 'Offline semantic vector engine ready';
+      view.innerHTML = `<div class="page-pad"><div class="page-head">
+          <h1 class="page-title">✨ Semantic Vibe Search</h1>
+          <div class="chips"><button class="chip" id="sModeStd">Standard</button><button class="chip on vibe-on" id="sModeVibe">✨ Vibe</button></div>
+        </div>
+        <div class="vibe-hero-empty">
+          <p>Search by mood, atmosphere, pacing, runtime, quality, era, or exclusions — 100% offline in under 15ms.</p>
+          <div class="vibe-chips-row">${quickChipsHtml}</div>
+          <div class="vibe-meta-foot"><span>${esc(idxLine)}</span><button type="button" class="btn btn-ghost btn-sm" id="vibeRebuildBtn">Rebuild Index</button></div>
+        </div></div>`;
+      $('#sModeStd').onclick = () => setSearchMode(false);
+      $('#sModeVibe').onclick = () => setSearchMode(true);
+      $('#vibeRebuildBtn')?.addEventListener('click', async (ev) => {
+        ev.currentTarget.disabled = true; ev.currentTarget.textContent = 'Rebuilding…';
+        const r = await post('/api/vibe/rebuild', {}).catch(() => null);
+        toast(r?.ready ? `Vibe index rebuilt (${(r.indexedCount || 0).toLocaleString()} titles)` : 'Vibe rebuild started');
+        if (my === routeGen) pageSearch(q, true);
+      });
+      return;
+    }
+    const [vr, stats] = await Promise.all([
+      api(`/api/vibe/search?q=${encodeURIComponent(q)}&limit=36`, { signal: sig }).catch((e) => { if (isAbort(e)) return null; throw e; }),
+      api('/api/vibe/stats', { signal: sig }).catch(() => null),
+    ]);
+    if (!vr || my !== routeGen || mySearch !== searchReqGen) return;
+    const drawVibe = () => {
+      const mode = getViewMode();
+      const results = Array.isArray(vr.results) ? vr.results : [];
+      const pills = renderVibeFilterPills(vr.parsed);
+      const elapsed = Number.isFinite(vr.elapsedMs) ? `${vr.elapsedMs}ms` : '';
+      const idxCnt = (vr.indexedCount || stats?.indexedCount || 0).toLocaleString();
+      const cardsHtml = results.length
+        ? (mode === 'list'
+            ? `<div class="rich-list">${results.map((r) => renderVibeCard(r, 'list')).join('')}</div>`
+            : `<div class="grid">${results.map((r) => renderVibeCard(r, 'grid')).join('')}</div>`)
+        : `<div class="empty">${stats?.building ? 'Vibe index is still warming up — try again in a few seconds.' : 'No strong vibe matches yet. Try broadening your mood or removing a strict filter.'}</div>`;
+      view.innerHTML = `<div class="page-pad">
+        <div class="page-head">
+          <h1 class="page-title">✨ “${esc(q)}”</h1>
+          <div class="chips"><button class="chip" id="sModeStd">Standard</button><button class="chip on vibe-on" id="sModeVibe">✨ Vibe</button></div>
+          ${viewToggleHTML(mode)}
+        </div>
+        <div class="vibe-chips-row compact">${quickChipsHtml}</div>
+        <div class="vibe-status-bar">
+          <span class="vibe-stat-pill">⚡ ${esc(elapsed || 'fast')} · ${idxCnt} indexed · ${results.length} matches</span>
+          ${pills}
+          <button type="button" class="btn btn-ghost btn-sm" id="vibeRebuildBtn" style="margin-left:auto">Rebuild Index</button>
+        </div>
+        ${cardsHtml}
+      </div>`;
+      $('#sModeStd').onclick = () => setSearchMode(false);
+      $('#sModeVibe').onclick = () => setSearchMode(true);
+      $$('[data-vmode]', view).forEach((b) => (b.onclick = () => { setViewMode(b.dataset.vmode); drawVibe(); }));
+      $('#vibeRebuildBtn')?.addEventListener('click', async (ev) => {
+        ev.currentTarget.disabled = true; ev.currentTarget.textContent = 'Rebuilding…';
+        const r = await post('/api/vibe/rebuild', {}).catch(() => null);
+        toast(r?.ready ? `Vibe index rebuilt (${(r.indexedCount || 0).toLocaleString()} titles)` : 'Vibe rebuild complete');
+        if (my === routeGen) pageSearch(q, true);
+      });
+    };
+    drawVibe();
+    return;
+  }
+
   if (!q) {
     view.innerHTML = `<div class="page-pad"><div class="empty">Search titles, topics, plot keywords, actors, directors, documentaries, anime, channels and teams.<br>
       <div style="margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
@@ -2158,6 +2333,9 @@ async function pageSearch(q) {
         <a class="chip sm" href="#/search?q=nature%204k">Try: “nature 4k”</a>
         <a class="chip sm" href="#/search?q=best%2090s%20thrillers">Try: “best 90s thrillers”</a>
         <a class="chip sm" href="#/search?q=netflix%20miniseries">Try: “netflix miniseries”</a>
+      </div>
+      <div style="margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+        ${VIBE_QUICK_CHIPS.slice(0, 3).map((c) => `<a class="chip sm vibe-chip" href="#/search?q=${encodeURIComponent(c)}&vibe=1">✨ ${esc(c)}</a>`).join('')}
       </div></div></div>`;
     return;
   }
@@ -2201,6 +2379,7 @@ async function pageSearch(q) {
     const mode = getViewMode();
     const t = searchState.tab;
     let html = `<div class="page-pad"><div class="page-head"><h1 class="page-title">“${esc(q)}”</h1>
+      <div class="chips"><button class="chip on" id="sModeStd">Standard</button><button class="chip" id="sModeVibe">✨ Vibe</button></div>
       <div class="chips"><button class="chip ${searchState.all ? '' : 'on'}" data-scope="0">English &amp; Sports</button><button class="chip ${searchState.all ? 'on' : ''}" data-scope="1">All regions</button></div>
       ${viewToggleHTML(mode)}</div>
       <div class="search-tabs">${tabs.map(([id, lab, n]) => `<button class="chip sm ${t === id ? 'on' : ''}" data-stab="${id}">${esc(lab)}<span class="chip-cnt">${n}</span></button>`).join('')}</div>
@@ -2213,7 +2392,7 @@ async function pageSearch(q) {
         ${(searchState.sort !== 'relevance' || searchState.rmin || searchState.decade || searchState.platform || searchState.uhd) ? '<button class="btn btn-ghost btn-sm" id="sReset">Clear filters</button>' : ''}
       </div>`;
     const totalShown = movies.length + series.length + docs.length + anime.length + topicHits.length + live.length + smart.length + people.length + missing.length;
-    if (!totalShown) html += '<div class="empty">No matches. Try fewer words, clear filters, or switch to All regions.</div>';
+    if (!totalShown) html += '<div class="empty">No matches. Try fewer words, clear filters, or switch to ✨ Vibe mode.</div>';
     if (t === 'all' && smart.length) html += `<div class="section-label">Smart results · ${esc(d.smart.label)}</div>${renderCards(smart, mode)}`;
     if ((t === 'all' || t === 'people') && people.length) html += `<div class="section-label">People (${people.length})</div><div class="people">${people.map((p) => `<a class="person" href="#/person/${p.id}"><img src="${esc(p.photo)}" alt="" loading="lazy" decoding="async"><b>${esc(p.name)}</b><small>${esc(p.dept || '')}</small></a>`).join('')}</div>`;
     if (t === 'all' && d.fuzzy) html += '<div class="section-label dim-note">Showing close matches for your spelling</div>';
@@ -2225,6 +2404,8 @@ async function pageSearch(q) {
     if ((t === 'all' || t === 'missing') && missing.length) html += `<div class="section-label">Not in your library · get alerted when they land</div>${renderCards(missing, mode)}`;
     if ((t === 'all' || t === 'live') && live.length) { CHANNEL_CONTEXT = live; html += `<div class="section-label">Live TV &amp; Guide Matches (${live.length})</div><div class="channels" style="padding:0 var(--gutter)">${live.slice(0, 50).map(channelRow).join('')}</div>`; }
     view.innerHTML = html + '</div>';
+    $('#sModeStd').onclick = () => setSearchMode(false);
+    $('#sModeVibe').onclick = () => setSearchMode(true);
     $$('[data-scope]').forEach((b) => (b.onclick = () => { searchState.all = b.dataset.scope === '1'; pageSearch(q); }));
     $$('[data-stab]').forEach((b) => (b.onclick = () => { searchState.tab = b.dataset.stab; drawSearch(); }));
     $$('[data-vmode]', view).forEach((b) => (b.onclick = () => { setViewMode(b.dataset.vmode); drawSearch(); }));
@@ -2743,7 +2924,11 @@ async function route() {
     '4k': () => pageShowcase(qs), fights: () => pageFights(qs), radar: () => pageRadar(qs),
     marathons: () => pageMarathons(p.split('/')[1], qs), dna: pageDna, specials: () => pageSpecials(qs),
     sports: pageSports, live: pageLive, guide: pageGuide, tonight: pageTonight, mylist: pageMyList,
-    search: () => pageSearch(new URLSearchParams(qs).get('q') || ''),
+    search: () => {
+      const sp = new URLSearchParams(qs);
+      const vibeParam = sp.get('vibe');
+      return pageSearch(sp.get('q') || '', vibeParam === '1' ? true : (vibeParam === '0' ? false : undefined));
+    },
   };
   await guard(pages[tab] || pageHome);
   if (myRoute !== routeGen) return;
@@ -2890,7 +3075,9 @@ for (const navRoot of [$('.tabs', navEl), $('#hubsMenu')]) {
 $('#searchInput').addEventListener('input', debounce((e) => {
   const q = e.target.value.trim();
   if (q) {
-    const next = `#/search?q=${encodeURIComponent(q)}`;
+    const sp = new URLSearchParams({ q });
+    if (searchState.vibe) sp.set('vibe', '1');
+    const next = `#/search?${sp}`;
     if (location.hash.startsWith('#/search')) {
       history.replaceState(history.state, '', next);
       pageSearch(q);
@@ -2898,9 +3085,32 @@ $('#searchInput').addEventListener('input', debounce((e) => {
       location.hash = next;
     }
   } else if (location.hash.startsWith('#/search')) {
-    location.hash = '#/home';
+    if (searchState.vibe) {
+      history.replaceState(history.state, '', '#/search?vibe=1');
+      pageSearch('', true);
+    } else {
+      location.hash = '#/home';
+    }
   }
 }, 280));
+$('#vibeToggleBtn')?.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  searchState.vibe = !searchState.vibe;
+  syncVibeNavUi();
+  const q = $('#searchInput')?.value.trim() || '';
+  const sp = new URLSearchParams();
+  if (q) sp.set('q', q);
+  if (searchState.vibe) sp.set('vibe', '1');
+  const next = `#/search${sp.toString() ? `?${sp}` : ''}`;
+  if (location.hash.startsWith('#/search')) {
+    history.replaceState(history.state, '', next);
+    pageSearch(q, searchState.vibe);
+  } else {
+    location.hash = next;
+  }
+  $('#searchInput')?.focus();
+});
 $('#settingsBtn').onclick = openSettings;
 (() => {
   const btn = $('#hubsBtn'); const menu = $('#hubsMenu');
@@ -3871,6 +4081,37 @@ const Player = (() => {
   let shellResizeObs = null;
   let shellPrefsCache = null;
   let shellBeatTimer = null;
+  // Bleeding-edge player subsystems: AI Dub, Pause X-Ray, Visual Lab / Telemetry HUD, Trickplay
+  let aiDubJob = null;
+  let aiDubPollTimer = null;
+  let aiDubAttached = false;
+  let aiDubAudioEl = null;
+  let aiDubSyncTimer = null;
+  let aiDubPrevMuted = false;
+  let xrayOpen = false;
+  let xrayBusy = false;
+  let xrayData = null;
+  let xraySongData = null;
+  let xrayLastFrameB64 = null;
+  const shellFrameWaiters = new Map();
+  let telemetryOpen = false;
+  let telemetryData = null;
+  let telemetryStreamStats = null;
+  let telemetryPollTimer = null;
+  let trickplayKey = '';
+  let trickplayManifest = null;
+  let trickplayTriggered = false;
+  let trickplayPollTimer = null;
+  const getLogoShield = () => localGet('logoShield', '0') === '1';
+  const getHdrCurve = () => {
+    const c = localGet('hdrCurve', 'bt.2390');
+    return ['bt.2390', 'spline', 'st2094-40'].includes(c) ? c : 'bt.2390';
+  };
+  const getHdrComputePeak = () => localGet('hdrComputePeak', '1') === '1';
+  const getSmoothMotion = () => {
+    const m = localGet('smoothMotion', 'off');
+    return ['off', 'film', 'anime', 'sports'].includes(m) ? m : 'off';
+  };
   function sendShellPlaying(playing) {
     post('/api/shell/state', { playing: !!playing }).catch(() => {});
   }
@@ -4213,6 +4454,11 @@ const Player = (() => {
       deint: !!(o.live && localGet('di.' + o.id, '0') === '1'),
       hdrNow,
       dv: dvProfile,
+      hdrCurve: getHdrCurve(),
+      hdrComputePeak: getHdrComputePeak(),
+      logoShield: getLogoShield(),
+      logoShieldPath: 'oled-logo-shield.glsl',
+      smoothMotion: getSmoothMotion(),
     });
     requestAnimationFrame(() => sendShellRect());
     clearTimeout(stallTimer);
@@ -4453,13 +4699,17 @@ const Player = (() => {
     } catch (e) { showOsd(e?.message || 'Picture-in-Picture failed'); }
   }
   function hasOpenPopover() {
-    return !!$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el) || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden);
+    return !!$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .aidub-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el)
+      || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden)
+      || !!($('#pXrayDrawer', el) && !$('#pXrayDrawer', el).hidden);
   }
   function closePopovers() {
     let closed = false;
-    $$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el).forEach((n) => { n.remove(); closed = true; });
+    $$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .aidub-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el).forEach((n) => { n.remove(); closed = true; });
     const dr = $('#pDrawer', el);
     if (dr && !dr.hidden) { toggleMiniGuide(false); closed = true; }
+    const xr = $('#pXrayDrawer', el);
+    if (xr && !xr.hidden) { toggleXray(false); closed = true; }
     if (closed) { focusPlayer(); wakeControls(); }
     return closed;
   }
@@ -4525,6 +4775,18 @@ const Player = (() => {
     m.innerHTML = `${!o?.live ? `<div class="pm-sec"><div class="pm-lbl">Playback speed <span>&lt; / &gt;</span></div><div class="pm-pills">${SPEEDS.map((s) => `<button type="button" data-spd="${s}" class="${s === playRate ? 'on' : ''}">${s}×</button>`).join('')}</div></div>` : ''}
       ${!o?.live && !shellActive ? `<div class="pm-sec"><div class="pm-lbl">Stream quality (ABR) <span>${esc(abrPref === 'auto' ? `Now: ${effectiveQuality()}` : abrPref)}</span></div><div class="pm-pills">${ABR_TIERS.map(([k, l]) => `<button type="button" data-abr="${k}" class="${k === abrPref ? 'on' : ''}">${esc(l)}</button>`).join('')}</div></div>` : ''}
       <div class="pm-sec"><div class="pm-lbl">Picture fit <span>Z</span></div><div class="pm-pills">${ZOOMS.map(([k, l]) => `<button type="button" data-zm="${k}" class="${k === zoomMode ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+      <div class="pm-sec pm-vlab">
+        <div class="pm-lbl">OLED Video Lab <span>${shellActive ? 'Native mpv' : 'Saved for Shell'}</span></div>
+        <div class="pm-pills">
+          <button type="button" id="pmLogoShield" class="${getLogoShield() ? 'on' : ''}">OLED Logo Shield</button>
+          <button type="button" id="pmHdrPeak" class="${getHdrComputePeak() ? 'on' : ''}">HDR10+ Peak</button>
+          <button type="button" id="pmTeleHud" class="${telemetryOpen ? 'on' : ''}">Telemetry HUD (G)</button>
+        </div>
+        <div class="pm-sublbl">HDR Tone-Map Curve</div>
+        <div class="pm-pills">${[['bt.2390', 'BT.2390'], ['spline', 'Spline'], ['st2094-40', 'ST2094-40']].map(([k, l]) => `<button type="button" data-hdrc="${k}" class="${k === getHdrCurve() ? 'on' : ''}">${l}</button>`).join('')}</div>
+        <div class="pm-sublbl">Smooth Motion</div>
+        <div class="pm-pills">${[['off', 'Off'], ['film', 'Film'], ['anime', 'Anime'], ['sports', 'Sports']].map(([k, l]) => `<button type="button" data-smm="${k}" class="${k === getSmoothMotion() ? 'on' : ''}">${l}</button>`).join('')}</div>
+      </div>
       ${!o?.live ? `<div class="pm-sec"><div class="pm-lbl">Subtitle size</div><div class="pm-pills">${SUB_SIZES.map(([k, l]) => `<button type="button" data-ssz="${k}" class="${k === subSize ? 'on' : ''}">${l}</button>`).join('')}</div></div>
       <div class="pm-sec"><div class="pm-lbl">Styled ASS (libass)</div><div class="pm-pills"><button type="button" id="pmAssTog" class="${assOn ? 'on' : ''}">${assOn ? 'Styled ASS: On' : 'Styled ASS: Off'}</button></div></div>
       <div class="pm-sec"><div class="pm-lbl">OLED subtitle luminance</div><div class="pm-pills">${SUB_LUMS.map(([k, l, short]) => `<button type="button" data-slum="${k}" class="${k === subLum ? 'on' : ''}" title="${esc(l)}">${esc(short)}</button>`).join('')}</div></div>
@@ -4549,6 +4811,43 @@ const Player = (() => {
       focusPlayer();
     }));
     $$('[data-zm]', m).forEach((b) => (b.onclick = () => { setZoom(b.dataset.zm, true); focusPlayer(); }));
+    $('#pmLogoShield', m)?.addEventListener('click', (ev) => {
+      const next = !getLogoShield();
+      localSet('logoShield', next ? '1' : '0');
+      ev.currentTarget.classList.toggle('on', next);
+      if (shellActive && SHELL?.send) SHELL.send({ cmd: 'set-logo-shield', enabled: next, shaderPath: 'oled-logo-shield.glsl' });
+      showOsd(`OLED Logo Shield: ${next ? 'On' : 'Off'}`);
+      focusPlayer();
+    });
+    $('#pmHdrPeak', m)?.addEventListener('click', (ev) => {
+      const next = !getHdrComputePeak();
+      localSet('hdrComputePeak', next ? '1' : '0');
+      ev.currentTarget.classList.toggle('on', next);
+      if (shellActive && SHELL?.send) SHELL.send({ cmd: 'set-hdr-mode', curve: getHdrCurve(), computePeak: next });
+      showOsd(`Dynamic HDR10+ Peak: ${next ? 'On' : 'Off'}`);
+      focusPlayer();
+    });
+    $('#pmTeleHud', m)?.addEventListener('click', (ev) => {
+      toggleTelemetryHud();
+      ev.currentTarget.classList.toggle('on', telemetryOpen);
+      focusPlayer();
+    });
+    $$('[data-hdrc]', m).forEach((b) => (b.onclick = () => {
+      const curve = b.dataset.hdrc;
+      localSet('hdrCurve', curve);
+      $$('[data-hdrc]', m).forEach((x) => x.classList.toggle('on', x.dataset.hdrc === curve));
+      if (shellActive && SHELL?.send) SHELL.send({ cmd: 'set-hdr-mode', curve, computePeak: getHdrComputePeak() });
+      showOsd(`HDR Tone-Map: ${curve.toUpperCase()}`);
+      focusPlayer();
+    }));
+    $$('[data-smm]', m).forEach((b) => (b.onclick = () => {
+      const mode = b.dataset.smm;
+      localSet('smoothMotion', mode);
+      $$('[data-smm]', m).forEach((x) => x.classList.toggle('on', x.dataset.smm === mode));
+      if (shellActive && SHELL?.send) SHELL.send({ cmd: 'set-smooth-motion', mode });
+      showOsd(`Smooth Motion: ${mode.charAt(0).toUpperCase() + mode.slice(1)}`);
+      focusPlayer();
+    }));
     $$('[data-ssz]', m).forEach((b) => (b.onclick = () => { setSubSize(b.dataset.ssz, true); focusPlayer(); }));
     $('#pmAssTog', m)?.addEventListener('click', (ev) => {
       const next = !AssSub.isEnabled();
@@ -4623,7 +4922,8 @@ const Player = (() => {
           <div><kbd>Z</kbd><span>Picture fit / crop / zoom</span></div>
           <div><kbd>C</kbd> <kbd>A</kbd> <kbd>V</kbd><span>Subtitles · Audio · Clear Voice</span></div>
           <div><kbd>R</kbd><span>Replay 8s with subtitles</span></div>
-          <div><kbd>G</kbd>/<kbd>H</kbd> <kbd>[</kbd>/<kbd>]</kbd><span>Sub delay · Audio sync</span></div>
+          <div><kbd>X</kbd> <kbd>G</kbd><span>Pause X-Ray · Grading Telemetry HUD</span></div>
+          <div><kbd>Shift</kbd>+<kbd>G</kbd>/<kbd>H</kbd> <kbd>[</kbd>/<kbd>]</kbd><span>Sub delay · Audio sync</span></div>
           <div><kbd>I</kbd> <kbd>P</kbd> <kbd>Esc</kbd><span>Stats · Pro player · Back / Close</span></div>
         </div>
       </div>`;
@@ -5555,6 +5855,7 @@ const Player = (() => {
             spoolEof = !!st.spool.eof;
             spoolAheadSecs = st.spool.aheadSecs >= 0 ? st.spool.aheadSecs : 0;
             if (!el.classList.contains('idle') || miniFloat || isDockOpen()) updateBufferedBar();
+            if (spoolAheadSecs >= 8 || spoolEof) maybeTriggerTrickplay();
             maybeTriggerPrespool();
           }).catch(() => {});
         };
@@ -6238,6 +6539,565 @@ const Player = (() => {
       $('.stats-x', box).onclick = () => toggleStats();
     };
     draw(); clearInterval(statsTimer); statsTimer = setInterval(draw, 1000);
+  }
+
+  // ---- Grading Monitor Telemetry HUD (G): real-time OLED HDR/FPS/bitrate/hwdec/spool overlay
+  function renderTelemetryHud(stStats) {
+    if (stStats) telemetryStreamStats = stStats;
+    const st = telemetryStreamStats;
+    const box = $('.tele-hud', el);
+    if (!box || !o) return;
+    const t = telemetryData || {};
+    const pic = probe?.pic || {};
+    const q = video?.getVideoPlaybackQuality?.() || {};
+    const w = t.width || (shellActive ? pic.w : video?.videoWidth) || 0;
+    const h = t.height || (shellActive ? pic.h : video?.videoHeight) || 0;
+    const resStr = w && h ? `${w}×${h}` : '…';
+    const prim = t.primaries || (pic.hdr ? 'bt.2020' : 'bt.709');
+    const gamma = t.gamma || (pic.hdr || 'sdr');
+    const peak = Number.isFinite(t.sigPeak) && t.sigPeak > 0 ? `${Math.round(t.sigPeak * 203)} nits (${t.sigPeak.toFixed(2)}×)` : (pic.hdr ? 'HDR' : 'SDR');
+    const cFps = Number.isFinite(t.containerFps) && t.containerFps > 0 ? t.containerFps.toFixed(3).replace(/\.?0+$/, '') : (pic.fps || '…');
+    const vfFps = Number.isFinite(t.estimatedVfFps) && t.estimatedVfFps > 0 ? t.estimatedVfFps.toFixed(1) : null;
+    const dHz = Number.isFinite(t.displayFps) && t.displayFps > 0 ? `${Math.round(t.displayFps)} Hz` : '—';
+    const fpsStr = `${cFps}${vfFps ? ` → ${vfFps}` : ''} fps · ${dHz}`;
+    const vMbps = Number.isFinite(t.videoBitrate) && t.videoBitrate > 0
+      ? `${(t.videoBitrate / 1e6).toFixed(1)} Mb/s`
+      : (pic.kbps ? `${(pic.kbps / 1000).toFixed(1)} Mb/s` : '…');
+    const hwdec = t.hwdecCurrent || shellState.hwdec || (shellActive ? 'mpv' : 'Web/MSE');
+    const drops = Number.isFinite(t.frameDropCount)
+      ? `${t.frameDropCount} vo · ${t.decoderFrameDropCount || 0} dec`
+      : (q.totalVideoFrames ? `${q.droppedVideoFrames || 0} / ${q.totalVideoFrames}` : '0');
+    const tmCurve = t.toneMapping || getHdrCurve();
+    const peakOn = typeof t.hdrComputePeak === 'boolean' ? t.hdrComputePeak : getHdrComputePeak();
+    const sp = st?.spool || null;
+    const ds = st?.diskSpool || sp?.disk || null;
+    const diskHits = ds ? `${ds.hits ?? ds.cacheHits ?? 0} hits${ds.usedMB ? ` · ${ds.usedMB} MB` : ''}` : (sp ? `${sp.memMB || 0} MB RAM${sp.eof ? ' (100%)' : ''}` : 'Direct');
+    const rows = [
+      ['Resolution', resStr],
+      ['HDR / Peak', `${prim}/${gamma} · ${peak}`],
+      ['Tone-Map', `${tmCurve}${peakOn ? ' · HDR10+ Peak' : ''}`],
+      ['FPS / Display', fpsStr],
+      ['Bitrate', vMbps],
+      ['HW Decode', hwdec],
+      ['Dropped', drops],
+      ['Spool Cache', diskHits],
+    ];
+    box.innerHTML = `<div class="th-head"><b>⚡ Grading Telemetry</b><span>${shellActive ? '2 Hz Native' : 'Web'}</span><button type="button" class="th-x" aria-label="Close">×</button></div>`
+      + `<div class="th-grid">${rows.map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(String(v))}</b></div>`).join('')}</div>`;
+    $('.th-x', box).onclick = () => toggleTelemetryHud(false);
+  }
+  function toggleTelemetryHud(force) {
+    const old = $('.tele-hud', el);
+    const next = force !== undefined ? !!force : !old;
+    if (!next) {
+      old?.remove();
+      telemetryOpen = false;
+      clearInterval(telemetryPollTimer); telemetryPollTimer = null;
+      if (shellActive && SHELL?.send) SHELL.send({ cmd: 'set-telemetry', enabled: false });
+      return;
+    }
+    if (old) return;
+    telemetryOpen = true;
+    const box = document.createElement('div');
+    box.className = 'tele-hud';
+    stageHost().appendChild(box);
+    if (shellActive && SHELL?.send) SHELL.send({ cmd: 'set-telemetry', enabled: true });
+    const poll = () => {
+      if (!o || !telemetryOpen || !box.isConnected) { clearInterval(telemetryPollTimer); telemetryPollTimer = null; return; }
+      api('/api/streamstats').then((st) => { if (telemetryOpen) renderTelemetryHud(st); }).catch(() => { if (telemetryOpen) renderTelemetryHud(null); });
+    };
+    renderTelemetryHud(null);
+    poll();
+    clearInterval(telemetryPollTimer);
+    telemetryPollTimer = setInterval(poll, 1500);
+  }
+
+  // ---- Instant AI Dub (EN): generate, track progress, attach via tv-shell audio-add or synced web <audio>, pre-dub next ep
+  function getAiDubKind() {
+    if (!o) return 'movie';
+    return o.kind === 'movie' ? 'movie' : 'series';
+  }
+  function getAiDubKey(kind, id, lang = 'en') {
+    return `${kind === 'movie' ? 'movie' : 'series'}_${id}_${lang}`;
+  }
+  function syncAiDubBtnUi() {
+    const btn = $('#pDubBtn', el);
+    if (!btn) return;
+    const busy = aiDubJob && (aiDubJob.status === 'starting' || aiDubJob.status === 'running');
+    const ready = !!(aiDubJob && (aiDubJob.cached || aiDubJob.status === 'done'));
+    btn.classList.toggle('on', aiDubAttached || busy || ready);
+    btn.innerHTML = aiDubAttached
+      ? '🎙 Dub ✓'
+      : busy
+        ? `🎙 ${Math.round(aiDubJob.pct || 0)}%`
+        : ready
+          ? '🎙 Dub Ready'
+          : '🎙 AI Dub';
+  }
+  function stopAiDubAudio(restoreMute = true) {
+    clearInterval(aiDubSyncTimer); aiDubSyncTimer = null;
+    if (aiDubAudioEl) {
+      try { aiDubAudioEl.pause(); aiDubAudioEl.removeAttribute('src'); aiDubAudioEl.load(); } catch {}
+      aiDubAudioEl = null;
+    }
+    if (restoreMute && video && aiDubAttached && !shellActive) {
+      video.muted = aiDubPrevMuted;
+    }
+    aiDubAttached = false;
+    syncAiDubBtnUi();
+  }
+  function syncWebDubPlayback() {
+    if (!aiDubAttached || !aiDubAudioEl || shellActive || !video) return;
+    const vRate = video.playbackRate || 1;
+    if (Math.abs(aiDubAudioEl.playbackRate - vRate) > 0.01) aiDubAudioEl.playbackRate = vRate;
+    const wantVol = video.volume ?? 1;
+    aiDubAudioEl.volume = wantVol;
+    aiDubAudioEl.muted = localGet('muted', '0') === '1';
+    if (video.paused || video.ended) {
+      if (!aiDubAudioEl.paused) aiDubAudioEl.pause();
+      return;
+    }
+    const target = pos();
+    if (Number.isFinite(target) && Math.abs((aiDubAudioEl.currentTime || 0) - target) > 0.22) {
+      try { aiDubAudioEl.currentTime = Math.max(0, target); } catch {}
+    }
+    if (aiDubAudioEl.paused) aiDubAudioEl.play().catch(() => {});
+  }
+  function attachAiDub(audioUrl) {
+    if (!o || !audioUrl) return;
+    const absUrl = audioUrl.startsWith('http') ? audioUrl : new URL(audioUrl, location.origin).href;
+    if (shellActive && SHELL?.send) {
+      SHELL.send({ cmd: 'audio-add', url: absUrl, title: 'AI Dub (EN)', select: true });
+      aiDubAttached = true;
+      syncAiDubBtnUi();
+      showOsd('AI Dub (EN) attached');
+      refreshAiDubMenu();
+      return;
+    }
+    if (!video) return;
+    stopAiDubAudio(false);
+    aiDubPrevMuted = !!video.muted;
+    video.muted = true;
+    const aud = new Audio(absUrl);
+    aud.preload = 'auto';
+    aud.volume = video.volume ?? 1;
+    aud.playbackRate = video.playbackRate || 1;
+    aud.addEventListener('loadedmetadata', () => {
+      try { aud.currentTime = Math.max(0, pos()); } catch {}
+      if (!video.paused) aud.play().catch(() => {});
+    }, { once: true });
+    aiDubAudioEl = aud;
+    aiDubAttached = true;
+    clearInterval(aiDubSyncTimer);
+    aiDubSyncTimer = setInterval(syncWebDubPlayback, 300);
+    syncWebDubPlayback();
+    syncAiDubBtnUi();
+    showOsd('AI Dub (EN) active');
+    refreshAiDubMenu();
+  }
+  function detachAiDub() {
+    if (shellActive && SHELL?.send) {
+      SHELL.send({ cmd: 'audio', aid: (audio >= 0 ? audio : 0) + 1 });
+      aiDubAttached = false;
+      syncAiDubBtnUi();
+      showOsd('Original audio restored');
+      refreshAiDubMenu();
+      return;
+    }
+    stopAiDubAudio(true);
+    showOsd('Original audio restored');
+    refreshAiDubMenu();
+  }
+  function clearAiDubPoll() {
+    if (aiDubPollTimer) { clearInterval(aiDubPollTimer); aiDubPollTimer = null; }
+  }
+  function startAiDubPoll(key) {
+    clearAiDubPoll();
+    const myO = o;
+    const tickJob = () => {
+      if (!o || o !== myO) { clearAiDubPoll(); return; }
+      api(`/api/aidub/job/${encodeURIComponent(key)}`).then((j) => {
+        if (!o || o !== myO || !j) return;
+        aiDubJob = j;
+        syncAiDubBtnUi();
+        refreshAiDubMenu();
+        if (j.status === 'done' || j.cached) {
+          clearAiDubPoll();
+          toast('✨ AI Dub (EN) ready — click Attach in Dub menu');
+        } else if (j.status === 'error' || j.status === 'cancelled' || j.status === 'idle') {
+          clearAiDubPoll();
+        }
+      }).catch(() => {});
+    };
+    tickJob();
+    aiDubPollTimer = setInterval(tickJob, 1400);
+  }
+  async function startAiDubJob({ nextEp = false } = {}) {
+    if (!o) return;
+    const kind = nextEp ? 'series' : getAiDubKind();
+    const id = nextEp ? o.next?.id : cur().id;
+    if (!id) return;
+    const subtitleVtt = !nextEp && o.extSub ? o.extSub : undefined;
+    try {
+      const r = await post('/api/aidub/start', { kind, id, lang: 'en', ...(subtitleVtt ? { subtitleVtt } : {}) });
+      if (nextEp) {
+        toast(r.cached ? `AI Dub already cached for ${o.next?.label || 'next episode'}` : `Pre-dubbing ${o.next?.label || 'next episode'} in background…`);
+        return;
+      }
+      aiDubJob = r;
+      syncAiDubBtnUi();
+      refreshAiDubMenu();
+      if (r.cached && r.audioUrl) {
+        attachAiDub(r.audioUrl);
+      } else {
+        startAiDubPoll(r.key || getAiDubKey(kind, id, 'en'));
+      }
+    } catch (e) {
+      toast(e?.message || 'Could not start AI Dub');
+    }
+  }
+  function refreshAiDubMenu() {
+    const m = $('.aidub-menu', el);
+    if (!m || !o) return;
+    const key = getAiDubKey(getAiDubKind(), cur().id, 'en');
+    const j = aiDubJob || { key, status: 'idle', pct: 0, cached: false };
+    const busy = j.status === 'starting' || j.status === 'running';
+    const ready = !!(j.cached || j.status === 'done');
+    const pct = Math.max(0, Math.min(100, Math.round(j.pct || 0)));
+    const audioTracks = probe?.audio || [];
+    const tracksHtml = audioTracks.length > 1
+      ? `<div class="pm-sec"><div class="pm-lbl">Audio Tracks <span>A</span></div><div class="abr-ver-list">${audioTracks.map((a, i) => {
+          const ln = langName(a.lang) || `Track ${i + 1}`;
+          const active = !aiDubAttached && i === audio;
+          return `<button type="button" class="abr-ver-btn ${active ? 'on' : ''}" data-dub-aud="${i}"><span>${esc(ln)}${a.title ? ` · ${esc(a.title.slice(0, 18))}` : ''}</span><span class="pill">${a.ch > 2 ? '5.1' : '2.0'}</span></button>`;
+        }).join('')}</div></div>`
+      : '';
+    const stageLine = busy
+      ? `${j.stage || 'working'}${j.detail ? ` · ${j.detail}` : ''}${Number.isFinite(j.etaSec) && j.etaSec > 0 ? ` (~${Math.ceil(j.etaSec)}s)` : ''}`
+      : ready
+        ? `Ready${j.ttsEngine ? ` · ${j.ttsEngine}` : ''}${j.cues ? ` · ${j.cues} lines` : ''}`
+        : j.status === 'error'
+          ? `Error: ${j.error || 'failed'}`
+          : 'Synthesizes natural EN speech while preserving original BGM/SFX.';
+    m.innerHTML = `${tracksHtml}
+      <div class="pm-sec">
+        <div class="pm-lbl">✨ Instant AI Dub (EN) <span>${busy ? `${pct}%` : (ready ? 'Cached' : 'Local GPU/CPU')}</span></div>
+        <div class="aidub-detail">${esc(stageLine)}</div>
+        ${busy ? `<div class="aidub-prog"><i style="width:${pct}%"></i></div>` : ''}
+        <div class="aidub-acts">
+          ${ready && !aiDubAttached ? `<button type="button" class="btn btn-primary btn-sm" id="dubAttachBtn">▶ Attach AI Dub (EN)</button>` : ''}
+          ${aiDubAttached ? `<button type="button" class="btn btn-ghost btn-sm" id="dubDetachBtn">Restore Original Audio</button>` : ''}
+          ${!ready && !busy ? `<button type="button" class="btn btn-primary btn-sm" id="dubStartBtn">✨ Generate AI Dub (EN)</button>` : ''}
+          ${busy ? `<button type="button" class="btn btn-ghost btn-sm" id="dubCancelBtn">Cancel</button>` : ''}
+        </div>
+        ${o.next?.id ? `<button type="button" class="pm-link" id="dubPreNextBtn" style="margin-top:8px"><span>Pre-Dub Next Ep (${esc(o.next.label || 'Next')})</span><span>⚡</span></button>` : ''}
+      </div>`;
+    $$('[data-dub-aud]', m).forEach((b) => (b.onclick = () => {
+      if (aiDubAttached) detachAiDub();
+      switchAudio(+b.dataset.dubAud);
+      refreshAiDubMenu();
+      focusPlayer();
+    }));
+    $('#dubStartBtn', m)?.addEventListener('click', () => startAiDubJob({ nextEp: false }));
+    $('#dubAttachBtn', m)?.addEventListener('click', () => attachAiDub(j.audioUrl || `/api/aidub/audio/${encodeURIComponent(key)}`));
+    $('#dubDetachBtn', m)?.addEventListener('click', () => detachAiDub());
+    $('#dubCancelBtn', m)?.addEventListener('click', async () => {
+      await post('/api/aidub/cancel', { key }).catch(() => {});
+      clearAiDubPoll();
+      aiDubJob = { key, status: 'cancelled', pct: 0, cached: false };
+      syncAiDubBtnUi();
+      refreshAiDubMenu();
+      toast('AI Dub cancelled');
+    });
+    $('#dubPreNextBtn', m)?.addEventListener('click', () => startAiDubJob({ nextEp: true }));
+  }
+  function toggleAiDubMenu(force) {
+    const old = $('.aidub-menu', el);
+    if (old && force !== true) { old.remove(); focusPlayer(); wakeControls(); return; }
+    if (old) return;
+    closePopovers();
+    const m = document.createElement('div');
+    m.className = 'cast-menu aidub-menu';
+    stageHost().appendChild(m);
+    const key = getAiDubKey(getAiDubKind(), cur().id, 'en');
+    refreshAiDubMenu();
+    api(`/api/aidub/job/${encodeURIComponent(key)}`).then((j) => {
+      if (!m.isConnected || !o) return;
+      aiDubJob = j;
+      syncAiDubBtnUi();
+      refreshAiDubMenu();
+      if (j.status === 'starting' || j.status === 'running') startAiDubPoll(key);
+    }).catch(() => {});
+    wakeControls();
+    setTimeout(() => document.addEventListener('click', function off(e) {
+      if (!m.isConnected) return document.removeEventListener('click', off);
+      if (!m.contains(e.target) && !e.target.closest('#pDubBtn')) { m.remove(); document.removeEventListener('click', off); wakeControls(); }
+    }), 0);
+  }
+
+  // ---- Pause X-Ray (X): spoiler-free scene intelligence, OCR sign reader, & song identifier
+  async function captureXrayFrame() {
+    if (shellActive && SHELL?.send) {
+      const reqId = `xr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => { shellFrameWaiters.delete(reqId); resolve(null); }, 4200);
+        shellFrameWaiters.set(reqId, (b64) => { clearTimeout(timer); resolve(b64 || null); });
+        SHELL.send({ cmd: 'capture-frame', reqId });
+      });
+    }
+    if (video && video.videoWidth > 0 && video.videoHeight > 0) {
+      try {
+        const scale = Math.min(1, 1280 / video.videoWidth);
+        const cw = Math.max(16, Math.round(video.videoWidth * scale));
+        const ch = Math.max(16, Math.round(video.videoHeight * scale));
+        const cv = document.createElement('canvas');
+        cv.width = cw; cv.height = ch;
+        const ctx = cv.getContext('2d');
+        ctx.drawImage(video, 0, 0, cw, ch);
+        return cv.toDataURL('image/jpeg', 0.82);
+      } catch { return null; }
+    }
+    return null;
+  }
+  function getXrayTargetMeta() {
+    if (!o) return { kind: 'm', id: 0 };
+    const isSeries = o.kind === 'series';
+    return {
+      kind: isSeries ? 's' : 'm',
+      id: isSeries ? (o.sid || cur().id) : cur().id,
+      season: isSeries && o.season != null ? Number(o.season) : undefined,
+      episode: isSeries && (o.epNum ?? o.epn) != null ? Number(o.epNum ?? o.epn) : undefined,
+      positionSec: Math.max(0, Number(pos() || 0)),
+    };
+  }
+  function renderXrayDrawer() {
+    const dr = $('#pXrayDrawer', el);
+    if (!dr || !o) return;
+    const d = xrayData;
+    const ep = d?.episodeContext || {};
+    const cast = Array.isArray(d?.cast) ? d.cast.slice(0, 10) : [];
+    const lines = Array.isArray(d?.recentDialogue) ? d.recentDialogue : [];
+    const onScreen = Array.isArray(d?.onScreenCharacters) ? d.onScreenCharacters : [];
+    const themes = Array.isArray(ep.mindLensThemes) ? ep.mindLensThemes.slice(0, 4) : [];
+    const capLbl = d?.timecode ? `Spoiler-free ≤ ${d.timecode}` : `Spoiler-free ≤ ${fmtTime(pos())}`;
+    const song = xraySongData;
+    const songHtml = song
+      ? `<div class="xr-song-pill ${song.found ? 'hit' : ''}">
+          <div class="xr-song-top"><b>🎵 ${esc(song.found ? (song.title || 'Track detected') : 'Audio / Lyric Scan')}</b>${song.artist ? `<span>${esc(song.artist)}</span>` : ''}${song.confidence ? `<span class="xr-conf">${esc(song.confidence)}</span>` : ''}</div>
+          ${song.summary || song.note ? `<div class="xr-song-sub">${esc(song.summary || song.note)}</div>` : ''}
+          ${song.lyricSnippet ? `<div class="xr-song-lyr">“${esc(song.lyricSnippet)}”</div>` : ''}
+        </div>`
+      : '';
+    dr.innerHTML = `<div class="xr-head">
+        <div><b>✦ Pause X-Ray</b><span class="xr-cap">${esc(capLbl)}</span></div>
+        <button type="button" class="pbtn" id="xrClose" title="Close (X / Esc)">${I.close}</button>
+      </div>
+      <div class="xr-body">
+        <div class="xr-ep">
+          <div class="xr-ep-t">${esc(ep.title || o.title)}${ep.season != null && ep.episode != null ? ` <span>S${ep.season}E${ep.episode}</span>` : ''}</div>
+          ${ep.episodeTitle ? `<div class="xr-ep-sub">${esc(ep.episodeTitle)}</div>` : ''}
+          ${ep.overview ? `<p class="xr-ep-ov">${esc(ep.overview)}</p>` : ''}
+          ${themes.length ? `<div class="xr-pills">${themes.map((t) => `<span class="xr-pill">${esc(t)}</span>`).join('')}</div>` : ''}
+        </div>
+        ${cast.length ? `<div class="xr-sec"><div class="xr-lbl">Cast</div><div class="xr-cast">${cast.map((c) => `<div class="xr-actor">${c.headshotUrl ? `<img src="${esc(c.headshotUrl)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : '<div class="xr-av"></div>'}<div><b>${esc(c.character || c.actor)}</b><small>${esc(c.actor || '')}</small></div></div>`).join('')}</div></div>` : ''}
+        <div class="xr-acts">
+          <button type="button" class="btn btn-primary btn-sm" id="xrSceneBtn" ${xrayBusy ? 'disabled' : ''}>What’s happening / Who is this?</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="xrOcrBtn" ${xrayBusy ? 'disabled' : ''}>Read On-Screen Sign (OCR)</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="xrSongBtn" ${xrayBusy ? 'disabled' : ''}>🎵 What Song Is Playing?</button>
+        </div>
+        <form class="xr-ask" id="xrAskForm">
+          <input type="text" id="xrAskIn" placeholder="Ask spoiler-free question…" autocomplete="off">
+          <button type="submit" class="btn btn-accent btn-sm" ${xrayBusy ? 'disabled' : ''}>Ask</button>
+        </form>
+        ${xrayBusy ? '<div class="xr-loading"><div class="spinner"></div><span>Analyzing frame &amp; spoiler-safe context…</span></div>' : ''}
+        ${songHtml}
+        ${d && !xrayBusy ? `<div class="xr-ans">
+          <div class="xr-ans-hd"><span>${d.mode === 'ocr' ? 'On-Screen Text &amp; Translation' : d.mode === 'ask' ? 'Spoiler-Free Answer' : 'Scene Breakdown'}</span><span class="xr-ai-tag">${d.aiUsed ? '✨ Vision AI' : 'Offline Context'}</span></div>
+          ${onScreen.length ? `<div class="xr-pills">${onScreen.map((n) => `<span class="xr-pill char">${esc(n)}</span>`).join('')}</div>` : ''}
+          ${d.ocrText ? `<div class="xr-ocr"><b>Detected text:</b> ${esc(d.ocrText)}${d.ocrTranslation ? `<br><b>Translation:</b> ${esc(d.ocrTranslation)}` : ''}</div>` : ''}
+          <p class="xr-ans-txt">${esc(d.answer || 'No analysis available yet.')}</p>
+          ${d.sceneMood ? `<div class="xr-mood">Mood: ${esc(d.sceneMood)}</div>` : ''}
+        </div>` : ''}
+        ${lines.length ? `<details class="xr-dlg"><summary>Recent spoiler-safe dialogue (${lines.length})</summary><div>${lines.map((l) => `<div class="xr-line"><span>${esc(l.timecode || '')}</span><p>${esc(l.text || '')}</p></div>`).join('')}</div></details>` : ''}
+      </div>`;
+    $('#xrClose', dr).onclick = () => toggleXray(false);
+    $('#xrSceneBtn', dr).onclick = () => runXrayAnalyze('scene');
+    $('#xrOcrBtn', dr).onclick = () => runXrayAnalyze('ocr');
+    $('#xrSongBtn', dr).onclick = () => runXraySong();
+    $('#xrAskForm', dr).onsubmit = (ev) => {
+      ev.preventDefault();
+      const q = $('#xrAskIn', dr)?.value.trim();
+      if (q) runXrayAnalyze('ask', q);
+    };
+  }
+  async function runXrayAnalyze(mode = 'scene', question = null) {
+    if (!o || xrayBusy) return;
+    xrayBusy = true;
+    renderXrayDrawer();
+    const meta = getXrayTargetMeta();
+    let frame = xrayLastFrameB64;
+    if (!frame || mode === 'ocr' || mode === 'scene') {
+      frame = await captureXrayFrame();
+      if (frame) xrayLastFrameB64 = frame;
+    }
+    try {
+      const res = await post('/api/xray/analyze', {
+        ...meta,
+        mode,
+        ...(question ? { question } : {}),
+        ...(frame ? { frameJpegB64: frame } : {}),
+      });
+      xrayData = res;
+    } catch (e) {
+      toast(e?.message || 'X-Ray analysis failed');
+    } finally {
+      xrayBusy = false;
+      renderXrayDrawer();
+    }
+  }
+  async function runXraySong() {
+    if (!o || xrayBusy) return;
+    xrayBusy = true;
+    renderXrayDrawer();
+    try {
+      xraySongData = await post('/api/xray/song', getXrayTargetMeta());
+    } catch (e) {
+      toast(e?.message || 'Song identification failed');
+    } finally {
+      xrayBusy = false;
+      renderXrayDrawer();
+    }
+  }
+  function toggleXray(force) {
+    if (!o || o.live) return;
+    const dr = $('#pXrayDrawer', el);
+    if (!dr) return;
+    const show = force !== undefined ? !!force : dr.hidden;
+    if (!show) {
+      dr.hidden = true;
+      xrayOpen = false;
+      $('#pXray', el)?.classList.remove('on');
+      focusPlayer();
+      wakeControls();
+      return;
+    }
+    closePopovers();
+    // Pause gently on Pause X-Ray open so the captured frame is razor-sharp
+    const isPlaying = shellActive ? !shellState.paused : !!(video && !video.paused);
+    if (isPlaying) togglePlay(false);
+    xrayOpen = true;
+    xraySongData = null;
+    xrayLastFrameB64 = null;
+    dr.hidden = false;
+    $('#pXray', el)?.classList.add('on');
+    renderXrayDrawer();
+    runXrayAnalyze('scene');
+    wakeControls();
+  }
+
+  // ---- Trickplay Storyboard Scrubbing (160x90 hover preview crops from local spool)
+  function getTrickplayKey() {
+    if (!o || o.live) return '';
+    return `${o.kind === 'movie' ? 'movie' : 'series'}_${cur().id}`;
+  }
+  function clearTrickplay() {
+    if (trickplayPollTimer) { clearInterval(trickplayPollTimer); trickplayPollTimer = null; }
+    trickplayKey = '';
+    trickplayManifest = null;
+    trickplayTriggered = false;
+    const pop = $('#pTpPop', el);
+    if (pop) pop.hidden = true;
+  }
+  function pollTrickplayManifest(key) {
+    if (!key || !o || o.live) return;
+    if (trickplayPollTimer) { clearInterval(trickplayPollTimer); trickplayPollTimer = null; }
+    const myO = o;
+    let attemptsLeft = 24;
+    const check = () => {
+      if (!o || o !== myO || trickplayKey !== key || attemptsLeft-- <= 0) {
+        clearInterval(trickplayPollTimer); trickplayPollTimer = null;
+        return;
+      }
+      api(`/api/trickplay/${encodeURIComponent(key)}/manifest`).then((m) => {
+        if (!o || o !== myO || trickplayKey !== key || !m) return;
+        if (m.ready && m.frames > 0) {
+          trickplayManifest = m;
+          clearInterval(trickplayPollTimer); trickplayPollTimer = null;
+        } else if (!m.generating) {
+          clearInterval(trickplayPollTimer); trickplayPollTimer = null;
+        }
+      }).catch(() => {});
+    };
+    check();
+    trickplayPollTimer = setInterval(check, 6000);
+  }
+  function maybeTriggerTrickplay() {
+    if (!o || o.live || o.catchup || trickplayTriggered || !cur()?.id) return;
+    const key = getTrickplayKey();
+    if (!key) return;
+    trickplayKey = key;
+    trickplayTriggered = true;
+    const kind = o.kind === 'movie' ? 'movie' : 'series';
+    post('/api/trickplay/trigger', {
+      kind,
+      id: cur().id,
+      ext: cur().ext || o.ext || '',
+      durationSec: duration || 0,
+    }).then((r) => {
+      if (!o || trickplayKey !== key || !r) return;
+      if (r.status === 'ready' && r.manifest?.ready) {
+        trickplayManifest = r.manifest;
+      } else if (r.status === 'started' || r.status === 'generating') {
+        pollTrickplayManifest(key);
+      } else if (r.status === 'not_spooled') {
+        // Retry once more later after spool warms up
+        setTimeout(() => {
+          if (o && trickplayKey === key && !trickplayManifest) {
+            trickplayTriggered = false;
+          }
+        }, 12000);
+      }
+    }).catch(() => {});
+  }
+  function updateTrickplayHover(f, sec, segLabel) {
+    const pop = ui.pTpPop || (ui.pTpPop = $('#pTpPop', el));
+    const ht = ui.pHoverT || (ui.pHoverT = $('#pSeek .hover-t', el));
+    if (!pop) return false;
+    const m = trickplayManifest;
+    if (!m || !m.ready || !m.frames || o?.live || o?.spoilerFree || !duration) {
+      pop.hidden = true;
+      if (ht) ht.style.visibility = '';
+      return false;
+    }
+    const interval = m.interval || 10;
+    const frameIdx = Math.min(m.frames - 1, Math.max(0, Math.floor(sec / interval)));
+    const cols = m.cols || 10;
+    const rows = m.rows || 10;
+    const perSheet = m.framesPerSheet || (cols * rows);
+    const sheetIdx = Math.floor(frameIdx / perSheet);
+    const inSheet = frameIdx % perSheet;
+    const col = inSheet % cols;
+    const row = Math.floor(inSheet / cols);
+    const w = m.width || 160;
+    const h = m.height || 90;
+    const thumb = $('.tp-thumb', pop);
+    const timeEl = $('.tp-time', pop);
+    if (thumb) {
+      const sheetUrl = `/api/trickplay/${encodeURIComponent(m.key || trickplayKey)}/sheet/${sheetIdx}`;
+      if (thumb.dataset.sheet !== sheetUrl) {
+        thumb.dataset.sheet = sheetUrl;
+        thumb.style.backgroundImage = `url("${sheetUrl}")`;
+      }
+      thumb.style.width = `${w}px`;
+      thumb.style.height = `${h}px`;
+      thumb.style.backgroundSize = `${cols * w}px ${rows * h}px`;
+      thumb.style.backgroundPosition = `-${col * w}px -${row * h}px`;
+    }
+    if (timeEl) timeEl.textContent = segLabel ? `${fmtTime(sec)} · ${segLabel}` : fmtTime(sec);
+    pop.style.left = Math.max(9, Math.min(91, f * 100)).toFixed(2) + '%';
+    pop.hidden = false;
+    if (ht) ht.style.visibility = 'hidden';
+    return true;
   }
 
   // ---- OLED care: tiny periodic picture shift, and a black screen when paused for a while
@@ -8296,13 +9156,13 @@ const Player = (() => {
       <div class="p-osd-vol" aria-hidden="true"></div>
       <div class="p-br-stack" id="pBrStack"></div>
       <div class="p-msg" hidden></div>
-      ${o.live ? '<div class="live-banner" id="pLiveBanner"></div><aside class="live-drawer" id="pDrawer" hidden></aside>' : ''}
+      ${o.live ? '<div class="live-banner" id="pLiveBanner"></div><aside class="live-drawer" id="pDrawer" hidden></aside>' : '<aside class="xray-drawer" id="pXrayDrawer" hidden></aside>'}
       <div class="pc">
         <div class="pc-top"><button class="pbtn" id="pBack" title="Back (Esc)">${I.back}</button>
           <div style="min-width:0;flex:1"><div class="pt">${esc(o.title)}</div><div class="ps" id="pSub">${o.live ? '<span class="live-badge"><span class="live-dot"></span>LIVE</span> ' : ''}${esc(o.sub || '')}</div></div>
           <button class="pbtn" id="pHelp" title="Keyboard shortcuts (?)">${I.help}</button></div>
         <div class="pc-bottom">
-          <div class="seek" id="pSeek" tabindex="0" role="slider" aria-label="Seek"><div class="track"><div class="buf-spool"></div><div class="buf"></div><div class="segs"></div><div class="fill"></div><div class="knob"></div></div><div class="hover-t"></div></div>
+          <div class="seek" id="pSeek" tabindex="0" role="slider" aria-label="Seek"><div class="track"><div class="buf-spool"></div><div class="buf"></div><div class="segs"></div><div class="fill"></div><div class="knob"></div></div><div class="tp-pop" id="pTpPop" hidden><div class="tp-thumb"></div><div class="tp-time"></div></div><div class="hover-t"></div></div>
           <div class="pc-row">
             <button class="pbtn" id="pPlay" title="Play/Pause (Space / K)">${I.pause}</button>
             <button class="pbtn" id="pRew" title="Back 10s (← / J · Shift: 30s)">${I.rew}</button><button class="pbtn" id="pFwd" title="Forward 10s (→ / L · Shift: 30s)">${I.fwd}</button>
@@ -8320,6 +9180,8 @@ const Player = (() => {
             ${hasDock ? `<button class="pbtn pbtn-txt" id="pDockBtn" title="${o.kind === 'series' ? 'Episodes, Chapters & Cast (E · Scroll down)' : 'Chapters, Cast & Details (E · Scroll down)'}">${I.episodes}<span>${o.kind === 'series' ? 'Episodes' : 'More'}</span></button>` : ''}
             <select id="pSubs" hidden title="Subtitles (C)"></select>
             <select id="pAudio" hidden title="Audio track (A)"></select>
+            ${!o.live ? '<button class="pbtn pbtn-txt" id="pDubBtn" title="Instant AI Dub (EN) &amp; Audio tracks">🎙 AI Dub</button>' : ''}
+            ${!o.live ? '<button class="pbtn pbtn-txt" id="pXray" title="Spoiler-Free Pause X-Ray (X)">✦ X-Ray</button>' : ''}
             <select id="pSrc" hidden title="${o.live ? 'Backup feeds' : 'Version'}"></select>
             ${!o.live && !shellActive ? '<button class="pbtn pbtn-txt" id="pQualBtn" title="Stream quality &amp; version"><span>Orig</span></button>' : ''}
             ${o.live ? `<button class="pbtn pbtn-txt ${localGet('di.' + o.id, '0') === '1' ? 'on' : ''}" id="pDeint" title="Deinterlace 1080i broadcast to 50fps">50fps</button>` : ''}
@@ -8373,7 +9235,25 @@ const Player = (() => {
     video.muted = savedMuted;
     syncVolUi();
     wire(); startOledCare(); focusPlayer();
-    if (!o.live) syncBookmarksFromServer();
+    if (!o.live) {
+      syncBookmarksFromServer();
+      clearTrickplay();
+      aiDubJob = null; aiDubAttached = false;
+      const dk = getAiDubKey(getAiDubKind(), cur().id, 'en');
+      api(`/api/aidub/job/${encodeURIComponent(dk)}`).then((j) => {
+        if (!o || o !== opts || !j) return;
+        aiDubJob = j;
+        syncAiDubBtnUi();
+        if (j.status === 'starting' || j.status === 'running') startAiDubPoll(dk);
+      }).catch(() => {});
+      const tk = getTrickplayKey();
+      if (tk) {
+        trickplayKey = tk;
+        api(`/api/trickplay/${encodeURIComponent(tk)}/manifest`).then((m) => {
+          if (o && o === opts && m?.ready && m.frames > 0) trickplayManifest = m;
+        }).catch(() => {});
+      }
+    }
     proInfo().then((p) => { if (p.available && $('#pPro')) $('#pPro').hidden = false; });
     if (o.live) {
       api('/api/dvr/status').then((ds) => {
@@ -8411,6 +9291,7 @@ const Player = (() => {
             spoolEof = !!st.spool.eof;
             spoolAheadSecs = st.spool.aheadSecs >= 0 ? st.spool.aheadSecs : 0;
             if (!el.classList.contains('idle') || miniFloat || isDockOpen()) updateBufferedBar();
+            if (spoolAheadSecs >= 8 || spoolEof) maybeTriggerTrickplay();
             maybeTriggerPrespool();
           }).catch(() => {});
         };
@@ -8610,6 +9491,7 @@ const Player = (() => {
             spoolEof = !!st.spool.eof;
             spoolAheadSecs = st.spool.aheadSecs >= 0 ? st.spool.aheadSecs : 0;
             if (!el.classList.contains('idle') || miniFloat || isDockOpen()) updateBufferedBar();
+            if (spoolAheadSecs >= 8 || spoolEof) maybeTriggerTrickplay();
             maybeTriggerPrespool();
           }).catch(() => {});
         };
@@ -9032,6 +9914,8 @@ const Player = (() => {
         }
         if (o.next && !nextShown && !creditsDismissed && p >= nextAt && p > 60) showNextUp();
       }
+      if (!o.live && !o.catchup && started && !trickplayTriggered && p > 2) maybeTriggerTrickplay();
+      syncWebDubPlayback();
       maybeTriggerPrespool(p);
       if (!o.catchup && !nextSubPrewarmed && o.next?.id && duration > 60 && (p / duration >= 0.80)) {
         const slang = (o.kind === 'series' && o.sid) ? getSeriesLang(o.sid) : null;
@@ -9213,7 +10097,7 @@ const Player = (() => {
       pStg.addEventListener('touchstart', (e) => {
         if (!o || el.hidden || miniFloat || isDockOpen() || e.touches.length !== 1) { tGesture = null; return; }
         const tgt = e.target;
-        if (tgt.closest?.('.pc, .p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .p-help, .p-msg, .p-br-stack, .live-drawer, .p-mini-ctl')) { tGesture = null; return; }
+        if (tgt.closest?.('.pc, .p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .aidub-menu, .p-help, .p-msg, .p-br-stack, .live-drawer, .xray-drawer, .tele-hud, .p-mini-ctl')) { tGesture = null; return; }
         const t = e.touches[0];
         const r = pStg.getBoundingClientRect();
         tGesture = {
@@ -9307,6 +10191,8 @@ const Player = (() => {
     if ($('#pRec')) $('#pRec').onclick = (e) => { e.stopPropagation(); toggleDvr(); };
     if ($('#pHelp')) $('#pHelp').onclick = (e) => { e.stopPropagation(); toggleShortcutsHelp(); };
     if ($('#pTune')) $('#pTune').onclick = (e) => { e.stopPropagation(); toggleSettingsMenu(); };
+    if ($('#pDubBtn')) $('#pDubBtn').onclick = (e) => { e.stopPropagation(); toggleAiDubMenu(); };
+    if ($('#pXray')) $('#pXray').onclick = (e) => { e.stopPropagation(); toggleXray(); };
     if ($('#pQualBtn')) $('#pQualBtn').onclick = (e) => { e.stopPropagation(); toggleQualityMenu(); };
     if ($('#pPip')) $('#pPip').onclick = () => togglePip();
     if ($('#pDeint')) $('#pDeint').onclick = () => {
@@ -9359,8 +10245,13 @@ const Player = (() => {
         } else if (duration) {
           const sec = f * duration;
           const seg = segmentLabelAt(sec);
-          ht.textContent = seg ? `${fmtTime(sec)} · ${seg}` : fmtTime(sec);
-        } else ht.textContent = '';
+          if (!updateTrickplayHover(f, sec, seg)) {
+            ht.textContent = seg ? `${fmtTime(sec)} · ${seg}` : fmtTime(sec);
+          }
+        } else {
+          ht.textContent = '';
+          if (ui.pTpPop) ui.pTpPop.hidden = true;
+        }
       };
       const paintDrag = (e) => {
         const f = at(e);
@@ -9404,6 +10295,7 @@ const Player = (() => {
         if (dragUp) { window.removeEventListener('pointerup', dragUp); dragUp = null; }
         if (dragCancel) { window.removeEventListener('pointercancel', dragCancel); dragCancel = null; }
         sk.classList.remove('dragging');
+        if (ui.pTpPop) ui.pTpPop.hidden = true;
         try { sk.releasePointerCapture(e.pointerId); } catch {}
         if (commit) {
           const f = at(e);
@@ -9434,6 +10326,9 @@ const Player = (() => {
       });
       sk.addEventListener('pointermove', (e) => {
         if (!draggingSeek) scheduleScrub(e);
+      }, { passive: true });
+      sk.addEventListener('pointerleave', () => {
+        if (!draggingSeek && ui.pTpPop) ui.pTpPop.hidden = true;
       }, { passive: true });
     }
     const wake = () => {
@@ -9724,7 +10619,12 @@ const Player = (() => {
     }
     Mse.destroy();
     clearScenePolls();
-    clearAiSubJob(); clearDvrTimer(); dvrRec = null; clearTimeout(castVolTimer);
+    clearAiSubJob(); clearAiDubPoll(); stopAiDubAudio(false); aiDubJob = null;
+    clearTrickplay(); toggleTelemetryHud(false); telemetryData = null; telemetryStreamStats = null;
+    xrayOpen = false; xrayBusy = false; xrayData = null; xraySongData = null; xrayLastFrameB64 = null;
+    for (const [, fn] of shellFrameWaiters) { try { fn(null); } catch {} }
+    shellFrameWaiters.clear();
+    clearDvrTimer(); dvrRec = null; clearTimeout(castVolTimer);
     clearInterval(livePollTimer); clearInterval(vodPollTimer); vodPollTimer = null; clearTimeout(spinDelayTimer); spinDelayTimer = null; clearTimeout(liveEpgTimer); clearTimeout(liveBannerTimer);
     clearInterval(dockStatsTimer); dockStatsTimer = null;
     clearTimeout(nudgeAudio.t); nudgeAudio.t = null;
@@ -9780,6 +10680,19 @@ const Player = (() => {
   window.addEventListener('phosphor-shell-state', (ev) => {
     if (!o || !shellActive) return;
     const st = ev.detail || {};
+    if (st.type === 'telemetry') {
+      telemetryData = st;
+      if (telemetryOpen) renderTelemetryHud(null);
+      return;
+    }
+    if (st.type === 'frame-captured') {
+      const waiter = st.reqId ? shellFrameWaiters.get(st.reqId) : null;
+      if (waiter) {
+        shellFrameWaiters.delete(st.reqId);
+        waiter(st.jpegB64 || null);
+      }
+      return;
+    }
     if (st.type === 'media-key') {
       if (st.action === 'play_pause') cmd('toggle');
       else if (st.action === 'play') cmd('play');
@@ -9847,7 +10760,7 @@ const Player = (() => {
     if (e.ctrlKey || e.metaKey) return;
     const tgt = e.target;
     const hasClosest = !!(tgt && typeof tgt.closest === 'function');
-    if (hasClosest && tgt.closest('.live-drawer, .extsub-menu, .cast-menu, .p-menu, .p-help, .stats, .p-msg, .pd-sleep-pop')) return;
+    if (hasClosest && tgt.closest('.live-drawer, .xray-drawer, .tele-hud, .extsub-menu, .cast-menu, .aidub-menu, .p-menu, .p-help, .stats, .p-msg, .pd-sleep-pop')) return;
     if (!video || !e.deltaY) return;
 
     const onVolCtl = hasClosest && !!tgt.closest('.vol-wrap');
@@ -9910,7 +10823,7 @@ const Player = (() => {
 
     const dir = { arrowright: 'right', arrowleft: 'left', arrowdown: 'down', arrowup: 'up' }[k];
     const inDock = !!(inPlayer && tgt && typeof tgt.closest === 'function' && tgt.closest('#player .p-dock'));
-    const inCtrl = inPlayer && tgt !== el && tgt !== video && !!tgt.closest('#player .pc, #player .p-msg, #player .next-up, #player .skip-btn, #player .skip-undo, #player .live-drawer, #player .p-dock, #player .p-menu, #player .cast-menu, #player .extsub-menu, #player .dvr-menu, #player .p-help');
+    const inCtrl = inPlayer && tgt !== el && tgt !== video && !!tgt.closest('#player .pc, #player .p-msg, #player .next-up, #player .skip-btn, #player .skip-undo, #player .live-drawer, #player .xray-drawer, #player .tele-hud, #player .p-dock, #player .p-menu, #player .cast-menu, #player .aidub-menu, #player .extsub-menu, #player .dvr-menu, #player .p-help');
     const isTvNav = !e.isTrusted || document.body.classList.contains('tv');
 
     // Dropdown <select>: Esc blurs; Up/Down/Enter navigate the dropdown; playback keys blur & execute
@@ -10059,9 +10972,15 @@ const Player = (() => {
       if (o.prev) { stop(); if (!pro && !casting) o.prev.go(); }
       return;
     }
+    if (k === 'x' && !o.live && !pro && !casting) { stop(); toggleXray(); return; }
     if (k === 'g') {
-      if (o.live) { if (!pro && !casting) { stop(); toggleMiniGuide(); } }
-      else if (!pro && !casting && (subSel >= 0 || subSel === -3)) { stop(); nudgeSubs(-250); }
+      if (o.live) {
+        if (!pro && !casting) { stop(); if (e.shiftKey) toggleTelemetryHud(); else toggleMiniGuide(); }
+      } else if (e.shiftKey && !pro && !casting && (subSel >= 0 || subSel === -3)) {
+        stop(); nudgeSubs(-250);
+      } else {
+        stop(); toggleTelemetryHud();
+      }
       return;
     }
     if (k === 'h' && !o.live && !pro && !casting && (subSel >= 0 || subSel === -3)) { stop(); nudgeSubs(250); return; }

@@ -1,5 +1,5 @@
 // Personal streaming front-end for an Xtream Codes subscription — Rust server.
-mod slot; mod subsync; mod fmp4; mod intro; mod skipdb; mod remote; mod guide; mod sync; mod cast; mod epgx; mod display; mod mpv; mod spool; mod disk_spool; mod cache_db; mod livebuf; mod scene; mod lens; mod daily; mod anime; mod docs; mod extsubs; mod filler; mod fights; mod showcase; mod radar; mod dna; mod marathons; mod app; mod catalog; mod discover; mod extras; mod fixtures; mod meta; mod rec; mod sports; mod store; mod stream; mod tmdb; mod util; mod xc;
+mod slot; mod subsync; mod fmp4; mod intro; mod skipdb; mod remote; mod guide; mod sync; mod cast; mod epgx; mod display; mod mpv; mod spool; mod disk_spool; mod cache_db; mod livebuf; mod scene; mod lens; mod daily; mod anime; mod docs; mod extsubs; mod filler; mod fights; mod showcase; mod radar; mod dna; mod marathons; mod aidub; mod xray; mod vibe; mod trickplay; mod app; mod catalog; mod discover; mod extras; mod fixtures; mod meta; mod rec; mod sports; mod store; mod stream; mod tmdb; mod util; mod xc;
 pub use extras::notify;
 
 pub fn notify_all(app: &App, kind: &str, title: &str, body: &str, link: &str, action: Value) {
@@ -434,6 +434,7 @@ async fn main() {
     spawn_loops(app.clone());
     tokio::spawn(display::watchdog(app.clone()));
     daily::spawn_daily_loop(app.clone());
+    vibe::spawn_background_indexer(app.clone());
 
     let router = build_app_router(app.clone());
     let addr = app.port();
@@ -484,6 +485,20 @@ fn build_app_router(app: Arc<App>) -> Router {
         .route("/api/extsubs/whisper/status", get(extsubs_whisper_status))
         .route("/api/extsubs/whisper/job/{key}", get(extsubs_whisper_job))
         .route("/api/extsubs/whisper/cancel", post(extsubs_whisper_cancel))
+        .route("/api/aidub/status", get(aidub_status_route))
+        .route("/api/aidub/cached", get(aidub_cached_route))
+        .route("/api/aidub/job/{key}", get(aidub_job_route))
+        .route("/api/aidub/start", post(aidub_start_route))
+        .route("/api/aidub/cancel", post(aidub_cancel_route))
+        .route("/api/aidub/audio/{key}", get(aidub_audio_route))
+        .route("/api/xray/analyze", post(xray_analyze_route))
+        .route("/api/xray/song", post(xray_song_route))
+        .route("/api/vibe/search", get(vibe_search_route))
+        .route("/api/vibe/stats", get(vibe_stats_route))
+        .route("/api/vibe/rebuild", post(vibe_rebuild_route))
+        .route("/api/trickplay/{key}/manifest", get(trickplay_manifest_route))
+        .route("/api/trickplay/{key}/sheet/{idx}", get(trickplay_sheet_route))
+        .route("/api/trickplay/trigger", post(trickplay_trigger_route))
         .route("/api/lens/stats", get(lens_stats_route))
         .route("/api/lens/{k}/{id}", get(lens_get_route))
         .route("/api/skips/live/{ep}", get(skips_live_route))
@@ -533,6 +548,7 @@ async fn shutdown_route(State(app): A) -> Response {
     let a = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
         extsubs::kill_active_whisper();
+        let _ = aidub::cancel_job(None);
         a.state.flush();
         a.tmdb.flush_force();
         a.skipdb.save_if_dirty(true);
@@ -570,7 +586,10 @@ async fn startup(app: Arc<App>) {
     std::thread::spawn(crate::stream::Streamer::prewarm_nvenc);
     {
         let data = app.data.clone();
-        let _ = tokio::task::spawn_blocking(move || extsubs::cleanup_temp_files(&data)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            extsubs::cleanup_temp_files(&data);
+            aidub::cleanup_temp_files(&data);
+        }).await;
     }
     // Benchmark configured provider servers & auto-select lowest-RTT healthy server on startup.
     if !app.xc.base().is_empty() && !app.cfg.str("username").is_empty() {
@@ -1393,6 +1412,235 @@ async fn extsubs_whisper_post(State(app): A, Json(b): Json<Value>) -> Response {
 async fn extsubs_whisper_cancel() -> Response {
     let _ = tokio::task::spawn_blocking(extsubs::kill_active_whisper).await;
     j(json!({ "ok": true, "cancelled": true }))
+}
+
+fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        let parsed_end: u64 = end_s.parse().ok()?;
+        if parsed_end < start {
+            return None;
+        }
+        parsed_end.min(total - 1)
+    };
+    Some((start, end))
+}
+
+async fn aidub_status_route(State(app): A) -> Response {
+    let data = app.data.clone();
+    let st = tokio::task::spawn_blocking(move || aidub::status_json(&data))
+        .await
+        .unwrap_or_else(|_| json!({ "available": false }));
+    j(st)
+}
+
+async fn aidub_cached_route(State(app): A) -> Response {
+    let data = app.data.clone();
+    let list = tokio::task::spawn_blocking(move || aidub::list_cached(&data))
+        .await
+        .unwrap_or_else(|_| json!({ "items": [] }));
+    j(list)
+}
+
+async fn aidub_job_route(State(app): A, Path(key): Path<String>) -> Response {
+    j(aidub::job_status(&app.data, &key))
+}
+
+async fn aidub_start_route(State(app): A, Json(b): Json<Value>) -> Response {
+    let kind = s(&b["kind"]).trim().to_string();
+    let id = b["id"]
+        .as_i64()
+        .or_else(|| b["id"].as_str().and_then(|x| x.trim().parse::<i64>().ok()))
+        .unwrap_or(0);
+    if kind.is_empty() || id <= 0 {
+        return err(400, "missing or invalid kind/id");
+    }
+    let lang = {
+        let l = s(&b["lang"]).trim().to_string();
+        if l.is_empty() { "en".to_string() } else { l }
+    };
+    let subtitle_vtt = b["subtitleVtt"]
+        .as_str()
+        .or_else(|| b["subtitle_vtt"].as_str())
+        .map(|x| x.to_string())
+        .filter(|x| !x.trim().is_empty());
+    match aidub::start_job(app, kind, id, lang, subtitle_vtt).await {
+        Ok(v) => j(v),
+        Err(msg) => {
+            let code = if msg.to_ascii_lowercase().contains("already running") { 409 } else { 400 };
+            err(code, &msg)
+        }
+    }
+}
+
+async fn aidub_cancel_route(body: Option<Json<Value>>) -> Response {
+    let key = body
+        .and_then(|Json(b)| b["key"].as_str().map(|x| x.trim().to_string()))
+        .filter(|x| !x.is_empty());
+    let res = tokio::task::spawn_blocking(move || aidub::cancel_job(key.as_deref()))
+        .await
+        .unwrap_or_else(|_| json!({ "ok": false, "cancelled": false }));
+    j(res)
+}
+
+async fn aidub_audio_route(State(app): A, Path(key): Path<String>, headers: HeaderMap) -> Response {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let Some(path) = aidub::cached_audio_path(&app.data, &key) else {
+        return err(404, "cached AI dub audio not found");
+    };
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return err(404, "cached AI dub audio not found");
+    };
+    let total = meta.len();
+    if total == 0 {
+        return err(404, "cached AI dub audio is empty");
+    }
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        return err(500, "failed to open cached AI dub audio");
+    };
+
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_byte_range(range_hdr, total) else {
+            return axum::http::Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::empty())
+                .unwrap();
+        };
+        let len = end - start + 1;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return err(500, "failed to seek cached AI dub audio");
+        }
+        let stream = tokio_util::io::ReaderStream::new(file.take(len));
+        return axum::http::Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, "audio/mp4")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
+
+    let stream = tokio_util::io::ReaderStream::new(file);
+    axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total.to_string())
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+async fn xray_analyze_route(State(app): A, Json(req): Json<xray::XrayRequest>) -> Response {
+    j(xray::analyze(app, req).await)
+}
+
+async fn xray_song_route(State(app): A, Json(req): Json<xray::SongRequest>) -> Response {
+    j(xray::identify_song(app, req.kind, req.id, req.position_sec, req.season, req.episode).await)
+}
+
+async fn vibe_search_route(State(app): A, Query(q): Q) -> Response {
+    let query = q.get("q").cloned().unwrap_or_default();
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(24)
+        .clamp(1, 100);
+    let a = app.clone();
+    let res = tokio::task::spawn_blocking(move || vibe::search(&a, &query, limit))
+        .await
+        .unwrap_or_else(|_| json!({ "query": "", "results": [], "indexedCount": 0, "elapsedMs": 0 }));
+    j(res)
+}
+
+async fn vibe_stats_route(State(app): A) -> Response {
+    j(vibe::stats(&app))
+}
+
+async fn vibe_rebuild_route(State(app): A) -> Response {
+    let a = app.clone();
+    let res = tokio::task::spawn_blocking(move || vibe::rebuild_from_app(&a))
+        .await
+        .unwrap_or_else(|_| json!({ "ready": false, "error": "vibe rebuild failed" }));
+    j(res)
+}
+
+async fn trickplay_manifest_route(State(app): A, Path(key): Path<String>) -> Response {
+    j(trickplay::manifest_json(&app.data, &key))
+}
+
+async fn trickplay_sheet_route(State(app): A, Path((key, idx)): Path<(String, usize)>) -> Response {
+    let Some(path) = trickplay::sheet_path(&app.data, &key, idx) else {
+        return err(404, "trickplay sheet not found");
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "public, max-age=3600"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => err(404, "trickplay sheet not found"),
+    }
+}
+
+async fn trickplay_trigger_route(State(app): A, Json(b): Json<Value>) -> Response {
+    let raw_kind = s(&b["kind"]).trim().to_ascii_lowercase();
+    let norm_kind = match raw_kind.as_str() {
+        "m" | "movie" => "movie",
+        "s" | "e" | "series" | "episode" => "series",
+        _ => return err(400, "invalid kind"),
+    };
+    let id = b["id"]
+        .as_i64()
+        .or_else(|| b["id"].as_str().and_then(|x| x.trim().parse::<i64>().ok()))
+        .unwrap_or(0);
+    if id <= 0 {
+        return err(400, "invalid id");
+    }
+    let ext = b["ext"]
+        .as_str()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty() && x.len() <= 8 && x.chars().all(|c| c.is_ascii_alphanumeric()));
+    let duration_sec = b["durationSec"]
+        .as_f64()
+        .or_else(|| b["duration"].as_f64())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let stream_url = upstream(&app, norm_kind, &id.to_string(), ext.as_ref(), false);
+    j(trickplay::trigger_from_spool(
+        app,
+        norm_kind.to_string(),
+        id,
+        stream_url,
+        duration_sec,
+    ))
 }
 async fn extsubs_cached_route(State(app): A, Path(key): Path<String>) -> Response {
     let mut v = extsubs::cached_info(&app, &key);
@@ -4811,6 +5059,19 @@ mod quality_tests {
         assert_eq!(parse_stream_quality(Some("360p")), None);
         assert_eq!(parse_stream_quality(Some("")), None);
         assert_eq!(parse_stream_quality(None), None);
+    }
+
+    #[test]
+    fn parse_byte_range_handles_standard_and_edge_headers() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_byte_range("bytes=-200", 1000), Some((800, 999)));
+        assert_eq!(parse_byte_range("bytes=0-5000", 1000), Some((0, 999)));
+        assert_eq!(parse_byte_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_byte_range("bytes=200-100", 1000), None);
+        assert_eq!(parse_byte_range("bytes=-0", 1000), None);
+        assert_eq!(parse_byte_range("items=0-10", 1000), None);
+        assert_eq!(parse_byte_range("bytes=0-10", 0), None);
     }
 
     #[tokio::test]
