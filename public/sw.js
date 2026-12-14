@@ -1,4 +1,4 @@
-const CACHE_NAME = 'phosphor-shell-v10';
+const CACHE_NAME = 'phosphor-shell-v11';
 const IMG_CACHE = 'phosphor-img-v1';
 const API_CACHE = 'phosphor-api-v1';
 const KEEP_CACHES = new Set([CACHE_NAME, IMG_CACHE, API_CACHE]);
@@ -9,8 +9,8 @@ const SHELL_ASSETS = [
   '/icon.svg',
   '/icon-192.png',
   '/icon-512.png',
-  '/app.css?v=57',
-  '/app.js?v=57',
+  '/app.css?v=58',
+  '/app.js?v=58',
 ];
 
 self.addEventListener('install', (event) => {

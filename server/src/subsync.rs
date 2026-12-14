@@ -14,6 +14,86 @@ use std::sync::{Mutex, OnceLock};
 const RATE: usize = 8000;
 const FRAME: usize = 240; // 30 ms at 8 kHz
 const WINDOW_PAD_MS: i64 = 180_000; // ±180 s window so cues shifted by a missing recap/intro are never pruned
+/// Short audio sync window (seconds) when seeking around the user's current playback position.
+pub const AUDIO_WINDOW_SHORT_SECS: u32 = 90;
+/// Short audio sync window (seconds) when syncing from the beginning of a title.
+pub const AUDIO_WINDOW_START_SECS: u32 = 120;
+
+/// Compute `(window_start_sec, window_duration_secs)` for fast short-window audio extraction.
+/// Starts 15 s before `start_sec` when mid-playback so dialogue at the playhead is hot in spool RAM.
+pub fn window_for_position(start_sec: f64) -> (f64, u32) {
+    if !start_sec.is_finite() || start_sec <= 10.0 {
+        (0.0, AUDIO_WINDOW_START_SECS)
+    } else {
+        ((start_sec - 15.0).max(0.0), AUDIO_WINDOW_SHORT_SECS)
+    }
+}
+
+/// Build fast short-window `ffmpeg` arguments for 8 kHz mono PCM extraction around `start_sec`.
+/// Uses `-probesize 2M -analyzeduration 1M -fflags +fastseek+discardcorrupt`, input `-ss` before
+/// `-i` for instant Range seeks, and `-t <window_secs> -vn -sn -dn` so full files are never scanned.
+pub fn build_audio_window_ffmpeg_args(
+    src: &str,
+    ua: Option<&str>,
+    is_local_spool: bool,
+    start_sec: f64,
+    window_secs: u32,
+    out_pcm: &Path,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    if !is_local_spool {
+        if let Some(u) = ua.map(str::trim).filter(|u| !u.is_empty()) {
+            args.push("-user_agent".into());
+            args.push(u.into());
+        }
+    }
+    for x in [
+        "-rw_timeout",
+        "15000000",
+        "-probesize",
+        "2M",
+        "-analyzeduration",
+        "1M",
+        "-fflags",
+        "+fastseek+discardcorrupt",
+        "-protocol_whitelist",
+        "http,https,tcp,tls,crypto",
+    ] {
+        args.push(x.into());
+    }
+    if start_sec.is_finite() && start_sec > 0.5 {
+        args.push("-ss".into());
+        args.push(format!("{start_sec:.3}"));
+    }
+    let dur = window_secs.clamp(30, 180).to_string();
+    for x in [
+        "-i",
+        src,
+        "-t",
+        dur.as_str(),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        "8000",
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "s16le",
+    ] {
+        args.push(x.into());
+    }
+    args.push(out_pcm.to_string_lossy().to_string());
+    args
+}
 
 struct VadCacheEntry {
     pcm_len: usize, // number of i16 samples already processed (multiple of FRAME)
@@ -954,5 +1034,47 @@ mod tests {
         assert_eq!(blocks[0].body, vec!["First paragraph", "Second paragraph"]);
         assert!(!blocks[0].is_sdh);
         assert!(blocks[1].is_sdh);
+    }
+
+    #[test]
+    fn audio_window_args_use_fast_probe_seek_and_short_duration() {
+        assert_eq!(window_for_position(0.0), (0.0, AUDIO_WINDOW_START_SECS));
+        assert_eq!(window_for_position(8.0), (0.0, AUDIO_WINDOW_START_SECS));
+        assert_eq!(window_for_position(f64::NAN), (0.0, AUDIO_WINDOW_START_SECS));
+        assert_eq!(window_for_position(600.0), (585.0, AUDIO_WINDOW_SHORT_SECS));
+
+        let out = Path::new("sync_test.pcm");
+        let local_args = build_audio_window_ffmpeg_args(
+            "http://127.0.0.1:7878/spool/42",
+            Some("TestUA"),
+            true,
+            585.0,
+            AUDIO_WINDOW_SHORT_SECS,
+            out,
+        );
+        assert!(!local_args.contains(&"-user_agent".to_string()));
+        assert!(local_args.windows(2).any(|w| w == ["-probesize", "2M"]));
+        assert!(local_args.windows(2).any(|w| w == ["-analyzeduration", "1M"]));
+        assert!(local_args.windows(2).any(|w| w == ["-fflags", "+fastseek+discardcorrupt"]));
+        let ss_pos = local_args.iter().position(|x| x == "-ss").unwrap();
+        let i_pos = local_args.iter().position(|x| x == "-i").unwrap();
+        assert!(ss_pos < i_pos, "-ss must precede -i for fast HTTP Range seek");
+        assert_eq!(local_args[ss_pos + 1], "585.000");
+        assert!(local_args.windows(2).any(|w| w == ["-t", "90"]));
+        assert!(local_args.contains(&"-vn".to_string()));
+        assert!(local_args.contains(&"-sn".to_string()));
+        assert!(local_args.contains(&"-dn".to_string()));
+
+        let remote_args = build_audio_window_ffmpeg_args(
+            "http://provider.invalid/movie/u/p/1.mkv",
+            Some("TestUA"),
+            false,
+            0.0,
+            AUDIO_WINDOW_START_SECS,
+            out,
+        );
+        assert!(remote_args.windows(2).any(|w| w == ["-user_agent", "TestUA"]));
+        assert!(!remote_args.contains(&"-ss".to_string()));
+        assert!(remote_args.windows(2).any(|w| w == ["-t", "120"]));
     }
 }

@@ -4064,7 +4064,7 @@ const Player = (() => {
   let prespoolSent = false; let nextSubPrewarmed = false;
   let scenePollTimers = []; let gpuSceneExact = false;
   let dvrRec = null; let dvrTimer = null;
-  let aiSubBusy = false; let aiSubPoll = null;
+  let aiSubBusy = false; let aiSubPoll = null; let lastShellSid = null; let lastShellTrackSig = '';
   let castVolTimer = null;
   // ABR adaptive quality & rebuffer stall ladder
   const ABR_LADDER = ['orig', '1080p', '720p', '480p'];
@@ -4329,11 +4329,12 @@ const Player = (() => {
     if (probe?.duration) duration = probe.duration;
     const hasEmbEn = !!(probe?.subs || []).some((s) => /^en/i.test(s.lang || ''));
     const autoAttachCached = !!(cachedSub?.cached && cachedSub.vttUrl && subMode !== 'off' && (subMode === 'ext' || subMode === 'ai' || !hasEmbEn));
-    applyTracks(null, autoAttachCached ? 'ext' : null);
+    const keepSubArg = (o._userPickedSub || aiSubBusy) ? 'keep' : (autoAttachCached ? 'ext' : null);
+    applyTracks(null, keepSubArg);
     const curAudNow = probe?.audio?.[audio];
     const hasJpAudio = (probe?.audio || []).some((a) => /^ja|^jpn/i.test(a.lang || ''));
     const activeJpAudio = /^ja|^jpn/i.test(curAudNow?.lang || '') || (probe?.hasEnAudio === false && hasJpAudio);
-    if (!hasEmbEn && !o.extSub && (subMode === 'ext' || subMode === 'ai' || (o.isAnime && activeJpAudio && subMode !== 'off'))) {
+    if (!hasEmbEn && !o.extSub && !o._userPickedSub && (subMode === 'ext' || subMode === 'ai' || (o.isAnime && activeJpAudio && subMode !== 'off'))) {
       const itemKey = o.key || o.progressKey || `${o.kind}:${o.id}`;
       post('/api/extsubs/auto', {
         key: itemKey,
@@ -4352,15 +4353,10 @@ const Player = (() => {
           o.extSubIsAi = !!r.isAi;
           o.extSubLabel = r.isAi ? 'English (AI · Local GPU)' : 'English (Auto)';
           applyTracks(null, 'ext');
-          setSubs(-3, { auto: true });
           if ($('#pSubs', el)) $('#pSubs', el).value = '-3';
-          if (shellActive && SHELL?.send && (o.extSubAss || o.extSub)) {
-            const subPath = o.extSubAss || o.extSub;
-            SHELL.send({ cmd: 'subAdd', url: subPath.startsWith('http') ? subPath : new URL(subPath, location.origin).href });
-          }
           toast(r.isAi ? '✨ Loaded AI English subtitles' : 'Loaded English subtitles automatically');
           if (isDockOpen() && dockTab === 'stream') renderDockBody();
-          setTimeout(() => { if (o === me) checkSync(); }, 3500);
+          if (!r.isAi) setTimeout(() => { if (o === me) checkSync(); }, 3500);
         } else if (r.whisperAvailable && !aiSubBusy && (subMode === 'ai' || (o.isAnime && !o.aiTried))) {
           o.aiTried = true;
           generateAiSubs({ auto: true });
@@ -4423,6 +4419,8 @@ const Player = (() => {
     const subUrl = (subSel === -3 || (!subSel && o.extSub)) ? (o.extSubAss || o.extSub || '') : '';
     const shaders = buildShellShaderList(shellPrefsCache);
     shellState = { pos: startSec, dur: duration || 0, paused: false, eof: false, cacheDur: 0, tracks: [], hwdec: '', vCodec: '', hdr: '' };
+    lastShellSid = subSel >= 0 ? ((probe?.subs?.find((s) => s.i === subSel)?.mpvId) ?? (subSel + 1)) : null;
+    lastShellTrackSig = '';
     setShellVideoMode(true);
     startShellObs();
     startShellHeartbeat();
@@ -6143,6 +6141,62 @@ const Player = (() => {
     try { const c = new VTTCue(Math.max(0, t0), Math.max(0.05, t1), t); c._i = i; subTrack.addCue(c); } catch {}
   }
   function rebuildCues() { if (!subTrack) return; for (const c of [...(subTrack.cues || [])]) subTrack.removeCue(c); for (let i = 0; i < rawCues.length; i++) addCue(i); }
+  function withSubRev(url, rev) {
+    if (!url) return '';
+    const clean = url.replace(/([?&])rev=\d+(&?)/g, (_, p1, p2) => (p2 ? p1 : '')).replace(/[?&]$/, '');
+    if (!rev) return clean;
+    return `${clean}${clean.includes('?') ? '&' : '?'}rev=${rev}`;
+  }
+  function scheduleSubPoll() {
+    clearTimeout(subTimer);
+    if (!o || subSel < 0 || shellActive) return;
+    const delay = (!started || (rawCues.length === 0 && !AssSub.isActive())) ? 1000 : 2500;
+    subTimer = setTimeout(async () => {
+      await pollSubs();
+      scheduleSubPoll();
+    }, delay);
+  }
+  function hydrateShellTracks(stTracks) {
+    if (!o || o.live || !shellActive || !Array.isArray(stTracks) || !stTracks.length) return;
+    const embSubs = stTracks
+      .filter((t) => t && t.type === 'sub' && !t.external)
+      .map((t, idx) => ({
+        i: idx,
+        mpvId: Number.isFinite(+t.id) ? +t.id : (idx + 1),
+        lang: t.lang || '',
+        title: t.title || '',
+        codec: t.codec || '',
+        forced: !!t.forced,
+      }));
+    const embAud = stTracks
+      .filter((t) => t && t.type === 'audio' && !t.external)
+      .map((t) => ({
+        lang: t.lang || '',
+        title: t.title || '',
+        ch: t['demux-channel-count'] || t.audio_channels || 2,
+        codec: t.codec || '',
+      }));
+    if (!embSubs.length && !embAud.length) return;
+    const sig = `${embAud.map((a) => `${a.lang}:${a.ch}`).join(',')}|${embSubs.map((s) => `${s.mpvId}:${s.lang}:${s.forced ? 1 : 0}`).join(',')}`;
+    if (sig === lastShellTrackSig) return;
+    lastShellTrackSig = sig;
+    if (!probe || probe._fromShell) {
+      probe = {
+        ...(probe || {}),
+        _fromShell: true,
+        audio: embAud.length ? embAud : (probe?.audio || []),
+        subs: embSubs,
+        hasEnAudio: embAud.length ? embAud.some(isEnAudioTrack) : probe?.hasEnAudio,
+      };
+      const keepSubArg = (o._userPickedSub || aiSubBusy) ? 'keep' : null;
+      applyTracks(null, keepSubArg);
+      if (isDockOpen() && dockTab === 'stream') renderDockBody();
+    } else if (embSubs.length && !(probe.subs || []).length) {
+      probe.subs = embSubs;
+      applyTracks(null, (o._userPickedSub || aiSubBusy) ? 'keep' : null);
+      if (isDockOpen() && dockTab === 'stream') renderDockBody();
+    }
+  }
   let replaySubTimer = null; let replayPrevSub = null;
   async function pollSubs() {
     if (!o || (subSel < 0 && subSel !== -3) || shellActive || !started) return;
@@ -6172,6 +6226,36 @@ const Player = (() => {
   }
   async function checkSync() {
     if (!o || o.live || (subSel < 0 && subSel !== -3) || !started) return;
+    // Whisper AI subtitles are transcribed directly from the stream audio and already synced.
+    if (subSel === -3 && o.extSubIsAi) return;
+    if (shellActive) {
+      // Native embedded tracks in mpv are muxed with exact PTS; only sync downloaded external subs.
+      if (subSel !== -3 || !o.extSub) return;
+      const me = o;
+      const a = cur();
+      const key = o.key || o.progressKey || `${o.kind}:${o.id}`;
+      const r = await post('/api/extsubs/sync-mpv', {
+        key,
+        kind: o.kind,
+        id: a.id,
+        ext: a.ext || o.ext || '',
+        startSec: Math.max(0, Math.floor(pos() || 0)),
+      }).catch(() => null);
+      if (!r?.ready || !o || o !== me || !shellActive || subSel !== -3) return;
+      syncChecks++;
+      if (r.improves && SHELL?.send) {
+        const subPath = o.extSubAss || o.extSub;
+        const revUrl = withSubRev(subPath, Date.now());
+        o.extSub = withSubRev(o.extSub, Date.now());
+        const fullUrl = revUrl.startsWith('http') ? revUrl : new URL(revUrl, location.origin).href;
+        SHELL.send({ cmd: 'subAdd', url: fullUrl, mode: 'select' });
+        const ms = Number.isFinite(r.tailOffsetMs) ? r.tailOffsetMs : (r.offsetMs || 0);
+        const s = (ms / 1000).toFixed(1);
+        toast(`Subtitles auto-synced (${ms > 0 ? '+' : ''}${s}s${r.ratio && Math.abs(r.ratio - 1) > 0.0005 ? ', frame rate corrected' : ''})`);
+      }
+      syncedOnce = true;
+      return;
+    }
     const url = subSel === -3 ? `/api/extsubs/sync/${encodeURIComponent(o.progressKey || '')}` : `/api/subsync/${subSel}`;
     const r = await api(url).catch(() => null);
     if (!r?.ready) return;
@@ -6198,7 +6282,7 @@ const Player = (() => {
   }
   function scheduleSync() {
     clearInterval(syncTimer);
-    if (o?.live || (subSel < 0 && subSel !== -3)) return;
+    if (o?.live || shellActive || (subSel < 0 && subSel !== -3)) return;
     const marks = [40, 90, 180]; let lastTry = -999; let lastDone = 0;
     syncTimer = setInterval(async () => {
       if (!video || video.paused) return;
@@ -6218,6 +6302,7 @@ const Player = (() => {
     }
     subSel = i;
     if (!temp && !auto) {
+      if (o) o._userPickedSub = true;
       const subObj = i >= 0 ? probe?.subs?.find((s) => s.i === i) : null;
       const subVal = i === -3 ? 'ext' : i >= 0 ? (subObj?.lang || 'on') : 'off';
       const subForced = !!(subObj && (subObj.forced || /signs|songs|forced/i.test(subObj.title || '')));
@@ -6233,10 +6318,15 @@ const Player = (() => {
       }
     }
     if (shellActive && SHELL?.send) {
+      // Native tv-shell (mpv) renders embedded subtitle tracks instantaneously via sid (zero server extraction).
+      const subObj = i >= 0 ? probe?.subs?.find((s) => s.i === i) : null;
+      const sid = i >= 0 ? (subObj?.mpvId ?? (i + 1)) : 0;
       const subUrl = i === -3 ? (o.extSubAss || o.extSub || '') : '';
+      if (auto && i >= 0 && lastShellSid === sid && !subUrl) return;
+      lastShellSid = i >= 0 ? sid : null;
       SHELL.send({
         cmd: 'sub',
-        sid: i >= 0 ? i + 1 : 0,
+        sid,
         subUrl: subUrl ? (subUrl.startsWith('http') ? subUrl : new URL(subUrl, location.origin).href) : '',
         delay: ((+localGet('subshift.' + sk(), 0) || 0) / 1000),
       });
@@ -6244,11 +6334,16 @@ const Player = (() => {
     }
     if (!subTrack) { subTrack = video.addTextTrack('subtitles', 'Subtitles', 'en'); }
     resetSubs(); subTrack.mode = (i >= 0 || i === -3) ? 'showing' : 'hidden';
-    clearInterval(subTimer);
-    if (i >= 0) { pollSubs(); subTimer = setInterval(pollSubs, 4000); }
-    else if (i === -3) {
+    clearTimeout(subTimer);
+    if (i >= 0) {
+      // Kick off fast position-aware progressive embedded extraction for web <video> (non-blocking)
+      const startSec = Math.max(0, Math.floor(pos() || 0));
+      post(`/api/subs/${i}/extract`, { startSec }).catch(() => {});
+      pollSubs().then(() => scheduleSubPoll());
+    } else if (i === -3) {
       if (!o.extSubAss && o.extSub) {
-        api(`/api/extsubs/cached?key=${encodeURIComponent(o.progressKey || `${o.kind}_${o.id}`)}`).then((c) => {
+        const ck = o.key || o.progressKey || `${o.kind}:${o.id}`;
+        api(`/api/extsubs/cached/${encodeURIComponent(ck)}`).then((c) => {
           if (c?.assUrl && o && subSel === -3) { o.extSubAss = c.assUrl; pollSubs(); }
         }).catch(() => {});
       }
@@ -6273,7 +6368,7 @@ const Player = (() => {
     if (t) t.textContent = text;
   }
   function clearAiSubJob() {
-    clearInterval(aiSubPoll); aiSubPoll = null; aiSubBusy = false;
+    clearTimeout(aiSubPoll); aiSubPoll = null; aiSubBusy = false;
     setAiSubBadge(null);
   }
   async function generateAiSubs(opts = {}) {
@@ -6284,56 +6379,111 @@ const Player = (() => {
     const me = o;
     const key = o.key || o.progressKey || `${o.kind}:${o.id}`;
     aiSubBusy = true;
-    setAiSubBadge('✨ Generating AI Subtitles (Local GPU)…');
-    const finish = (vttUrl, cues, assUrl) => {
-      clearAiSubJob();
+    let attachedPartial = false;
+    let lastVttRev = 0;
+    setAiSubBadge('✨ Starting live AI subtitles…');
+
+    const attachProgressive = (vttUrl, vttRev, cues, assUrl, isFinal) => {
       if (o !== me || !vttUrl) return;
-      o.extSub = vttUrl;
+      const rev = Number.isFinite(+vttRev) && +vttRev > 0 ? +vttRev : (isFinal ? Date.now() : 1);
+      if (attachedPartial && !isFinal && rev <= lastVttRev) return;
+      const revUrl = withSubRev(vttUrl, rev);
+      o.extSub = revUrl;
       o.extSubAss = assUrl || null;
       o.extSubIsAi = true;
       o.extSubLabel = 'English (AI · Local GPU)';
-      applyTracks(null, 'ext');
-      setSubs(-3, { auto: isAuto });
-      if (o.kind === 'series' && o.sid && !isAuto) saveSeriesLang(o.sid, { sub: 'ext', subForced: false, subMode: 'ai' });
-      if ($('#pSubs', el)) $('#pSubs', el).value = '-3';
-      toast(`✨ AI subtitles ready${cues ? ` (${cues} lines)` : ''}`);
-      if (isDockOpen() && dockTab === 'stream') renderDockBody();
-      setTimeout(() => checkSync(), 3500);
+      if (!attachedPartial) {
+        attachedPartial = true;
+        lastVttRev = rev;
+        applyTracks(null, 'keep');
+        setSubs(-3, { auto: isAuto });
+        if ($('#pSubs', el)) $('#pSubs', el).value = '-3';
+        if (o.kind === 'series' && o.sid && !isAuto) saveSeriesLang(o.sid, { sub: 'ext', subForced: false, subMode: 'ai' });
+        if (isDockOpen() && dockTab === 'stream') renderDockBody();
+        if (!isFinal) toast('✨ Live AI subtitles started · extracting rest in background');
+        return;
+      }
+      lastVttRev = Math.max(lastVttRev, rev);
+      // Only hot-reload if user still has AI subtitles selected
+      if (subSel === -3) {
+        if (shellActive && SHELL?.send) {
+          const targetPath = o.extSubAss || revUrl;
+          const fullUrl = targetPath.startsWith('http') ? targetPath : new URL(targetPath, location.origin).href;
+          SHELL.send({ cmd: 'subAdd', url: fullUrl, mode: 'select' });
+        } else {
+          pollSubs();
+        }
+      }
     };
+
+    const finish = (vttUrl, vttRev, cues, assUrl) => {
+      const wasLive = attachedPartial;
+      attachProgressive(vttUrl, vttRev || (lastVttRev + 1), cues, assUrl, true);
+      clearAiSubJob();
+      if (o !== me || !vttUrl) return;
+      toast(wasLive
+        ? `✨ AI subtitles complete${cues ? ` (${cues} lines)` : ''}`
+        : `✨ AI subtitles ready${cues ? ` (${cues} lines)` : ''}`);
+      if (isDockOpen() && dockTab === 'stream') renderDockBody();
+    };
+
     try {
       const a = cur();
+      const startSec = Math.max(0, Math.floor(pos() || 0));
       const r = await post('/api/extsubs/whisper', {
-        key, kind: o.kind, id: a.id, ext: a.ext || o.ext || '', a: audio,
-        title: o.title || '', sub: o.sub || '', t: pos(),
+        key,
+        kind: o.kind,
+        id: a.id,
+        ext: a.ext || o.ext || '',
+        a: audio,
+        title: o.title || '',
+        sub: o.sub || '',
+        t: startSec,
+        startSec,
       });
       if (o !== me) return clearAiSubJob();
       if (r.vttUrl && (r.done || r.status === 'done' || r.ready || !r.running)) {
-        return finish(r.vttUrl, r.cues, r.assUrl);
+        return finish(r.vttUrl, r.vttRev, r.cuesCount || r.cues, r.assUrl);
       }
       const statusUrl = r.statusUrl || `/api/extsubs/whisper?key=${encodeURIComponent(r.jobId || key)}`;
       const startedAt = Date.now();
-      aiSubPoll = setInterval(async () => {
-        if (o !== me || Date.now() - startedAt > 600e3) return clearAiSubJob();
+      const pollOnce = async () => {
+        if (!aiSubBusy || o !== me || Date.now() - startedAt > 600e3) return clearAiSubJob();
         const j = await api(statusUrl).catch(() => null);
-        if (!j || o !== me) return;
-        if (j.status === 'cancelled') {
-          clearAiSubJob();
-          return showOsd('AI Subtitles cancelled');
+        if (!aiSubBusy || o !== me) return;
+        if (j) {
+          if (j.status === 'cancelled') {
+            clearAiSubJob();
+            return showOsd('AI Subtitles cancelled');
+          }
+          if (j.error || j.status === 'error' || j.status === 'failed') {
+            clearAiSubJob();
+            return toast(j.error || 'AI subtitle error');
+          }
+          const cues = j.cuesCount || j.cues || 0;
+          const vttUrl = j.vttUrl || j.partialVttUrl || '';
+          const vttRev = j.vttRev || 0;
+          if (vttUrl && (j.done || j.ready || j.status === 'done')) {
+            return finish(vttUrl, vttRev, cues, j.assUrl);
+          }
+          if (vttUrl && (j.partialReady || vttRev > lastVttRev)) {
+            attachProgressive(vttUrl, vttRev, cues, j.assUrl, false);
+          }
+          const pct = Number.isFinite(j.progress) ? Math.round(j.progress) : Number.isFinite(j.pct) ? Math.round(j.pct) : null;
+          if (attachedPartial || j.partialReady) {
+            const pctLabel = pct !== null ? `${pct}% extracted` : (cues ? `${cues} lines` : 'extracting…');
+            setAiSubBadge(`Live subs · ${pctLabel}`);
+          } else {
+            const stageText = j.stage
+              ? `${j.stage}${pct !== null && !String(j.stage).includes('%') ? ` (${pct}%)` : ''}`
+              : (pct !== null ? `AI Subtitles: ${pct}%` : (j.message || 'Transcribing on Local GPU'));
+            setAiSubBadge(`✨ ${stageText}`);
+          }
         }
-        if (j.error || j.status === 'error' || j.status === 'failed') {
-          clearAiSubJob();
-          return toast(j.error || 'AI subtitle error');
-        }
-        if (j.vttUrl && (j.done || j.ready || j.status === 'done')) {
-          return finish(j.vttUrl, j.cues, j.assUrl);
-        }
-        const pct = Number.isFinite(j.progress) ? Math.round(j.progress) : Number.isFinite(j.pct) ? Math.round(j.pct) : null;
-        const baseStage = j.stage || j.message || `AI Subtitles: ${pct ?? 0}%`;
-        const stageText = j.stage
-          ? `${j.stage}${pct !== null && !String(j.stage).includes('%') ? ` (${pct}%)` : ''}`
-          : (pct !== null ? `AI Subtitles: ${pct}%` : (j.message || 'Transcribing on Local GPU'));
-        setAiSubBadge(`✨ ${stageText || baseStage}`);
-      }, 2000);
+        // Poll briskly (~1s) while waiting for first cues, then ~2.5s while finishing in background
+        aiSubPoll = setTimeout(pollOnce, attachedPartial ? 2500 : 1000);
+      };
+      aiSubPoll = setTimeout(pollOnce, 900);
     } catch (err) {
       clearAiSubJob();
       if (!isAuto) toast(err.status === 404 ? 'Local GPU AI subtitles require the updated server' : (err.message || 'Could not start AI subtitle generation'));
@@ -6344,8 +6494,14 @@ const Player = (() => {
     const ss = $('#pSubs'); if (ss) ss.value = subSel;
     const old = $('.extsub-menu', el); if (old) return old.remove();
     const m = document.createElement('div'); m.className = 'cast-menu extsub-menu';
-    m.innerHTML = '<b>Online English subtitles</b><div class="muted">Searching OpenSubtitles…</div>';
+    const aiBtnHtml = '<button type="button" id="esAiGen"><span>✨ Generate AI Subtitles (Local GPU)<small>Fast live Whisper on Local GPU · starts at playhead</small></span></button>';
+    m.innerHTML = '<b>English subtitles</b>' + aiBtnHtml + '<div class="muted" id="esSearchState">Searching online subtitles…</div>';
     stageHost().appendChild(m);
+    $('#esAiGen', m)?.addEventListener('click', () => { m.remove(); generateAiSubs(); });
+    setTimeout(() => document.addEventListener('click', function off(e) {
+      if (!m.isConnected) return document.removeEventListener('click', off);
+      if (!m.contains(e.target) && e.target.closest('#pSubs') === null) { m.remove(); document.removeEventListener('click', off); }
+    }), 0);
     const pq = new URLSearchParams({
       mt: o.kind === 'series' ? 'tv' : 'movie',
       tmdb: o.tmdb || '', imdb: o.imdb || '', title: o.title || '',
@@ -6356,18 +6512,21 @@ const Player = (() => {
     const res = await api(`/api/extsubs/search?${pq}`).catch(() => ({ results: [] }));
     if (!m.isConnected) return;
     const list = res.results || [];
-    const aiBtnHtml = '<button type="button" id="esAiGen"><span>✨ Generate AI Subtitles (Local GPU)<small>Whisper on your Local GPU · works offline</small></span></button>';
+    const st = $('#esSearchState', m);
     if (!list.length) {
-      m.innerHTML = '<b>Online English subtitles</b><div class="muted">No English subtitles found online for this title.</div>' + aiBtnHtml;
+      if (st) st.textContent = 'No English subtitles found online for this title.';
     } else {
-      m.innerHTML = '<b>Pick English subtitles</b>' + aiBtnHtml + list.slice(0, 12).map((x, idx) =>
+      if (st) st.remove();
+      const wrap = document.createElement('div');
+      wrap.innerHTML = list.slice(0, 12).map((x, idx) =>
         `<button data-es="${idx}"><span>${esc(x.label || 'English')}<small>${esc(x.source || 'OpenSubtitles')}${x.hi ? ' · SDH/HI' : ''}</small></span></button>`
       ).join('');
+      while (wrap.firstChild) m.appendChild(wrap.firstChild);
       $$('[data-es]', m).forEach((btn) => (btn.onclick = async () => {
         const pick = list[+btn.dataset.es]; if (!pick) return;
         btn.disabled = true; btn.querySelector('small').textContent = 'Downloading…';
         try {
-          const fetchBody = { key: o.progressKey || `${o.kind}_${o.id}`, url: pick.url };
+          const fetchBody = { key: o.key || o.progressKey || `${o.kind}:${o.id}`, url: pick.url };
           if (o.kind === 'series' && o.season != null && o.epn != null) { fetchBody.s = +o.season; fetchBody.e = +o.epn; }
           const r = await post('/api/extsubs/fetch', fetchBody);
           o.extSub = r.vttUrl;
@@ -6375,23 +6534,18 @@ const Player = (() => {
           o.extSubIsAi = false;
           o.extSubLabel = 'English (Downloaded)';
           m.remove();
-          applyTracks(null, 'ext');
+          applyTracks(null, 'keep');
           setSubs(-3);
           if ($('#pSubs')) $('#pSubs').value = '-3';
           toast(`Loaded English subtitles (${r.cues} lines) · auto-syncing…`);
           if (isDockOpen() && dockTab === 'stream') renderDockBody();
-          setTimeout(() => checkSync(), 3500);
+          setTimeout(() => checkSync(), 2500);
         } catch (err) {
           toast(err.message || 'Subtitle download failed');
           btn.disabled = false; btn.querySelector('small').textContent = 'Failed — try another';
         }
       }));
     }
-    $('#esAiGen', m)?.addEventListener('click', () => { m.remove(); generateAiSubs(); });
-    setTimeout(() => document.addEventListener('click', function off(e) {
-      if (!m.isConnected) return document.removeEventListener('click', off);
-      if (!m.contains(e.target) && e.target.closest('#pSubs') === null) { m.remove(); document.removeEventListener('click', off); }
-    }), 0);
   }
   function replayWithSubs() {
     if (!o || o.live) return;
@@ -7314,6 +7468,13 @@ const Player = (() => {
       const enSub = emb.find((s) => /^en/i.test(s.lang) && !s.forced) || emb.find((s) => /^en/i.test(s.lang));
       const signsSub = emb.find((s) => /^en/i.test(s.lang) && (s.forced || /signs|songs|forced/i.test(s.title || '')));
       let pick = -1;
+      if (keepSub === 'keep') {
+        const valid = subSel === -1 || (subSel === -3 && !!o?.extSub) || emb.some((s) => s.i === subSel);
+        pick = valid ? subSel : -1;
+        ss.value = pick;
+        if (pick !== subSel) setSubs(pick, { auto: true });
+        return;
+      }
       if ((pref === 'ext' || pref === 'ai') && o?.extSub) pick = -3;
       else if (pref !== 'off') {
         const wantForced = pref === 'forced' || (keepSub == null && hasSeriesSub && !!slang.subForced);
@@ -9110,7 +9271,7 @@ const Player = (() => {
     await closeDone;
     if (my !== openGen) return;
     o = opts; lastDispMatchKey = ''; credits = null; creditsEnd = null; creditsMixed = false; hasPostCredits = false; skipped = new Set(); userDismissed = new Set(); creditsDismissed = false; clearUndoSkip(); stalls = []; watchedSecs = 0; watchedAt = 0; offset = opts.resume > 5 ? opts.resume : 0; duration = opts.duration || 0; audio = 0; probe = null; historySent = false; nextShown = false; prespoolSent = false; nextSubPrewarmed = false; clearScenePolls();
-    subSel = -1; subTrack = null; clearInterval(subTimer); clearAiSubJob(); clearDvrTimer(); dvrRec = null;
+    subSel = -1; subTrack = null; lastShellSid = null; lastShellTrackSig = ''; clearTimeout(subTimer); clearAiSubJob(); clearDvrTimer(); dvrRec = null;
     AssSub.destroy(); AssSub.clearSessionFonts();
     abrAutoTier = null; abrStalls = []; clearTimeout(abrWaitTimer); abrWaitTimer = null; abrCountedThisStall = false;
     touchBright = 1;
@@ -9402,11 +9563,10 @@ const Player = (() => {
             o.extSubIsAi = !!r.isAi;
             o.extSubLabel = r.isAi ? 'English (AI · Local GPU)' : 'English (Auto)';
             applyTracks(null, 'ext');
-            setSubs(-3, { auto: true });
             if ($('#pSubs', el)) $('#pSubs', el).value = '-3';
             toast(r.isAi ? '✨ Loaded AI English subtitles' : 'Loaded English subtitles automatically');
             if (isDockOpen() && dockTab === 'stream') renderDockBody();
-            setTimeout(() => { if (o === opts) checkSync(); }, 3500);
+            if (!r.isAi) setTimeout(() => { if (o === opts) checkSync(); }, 3500);
           } else if (r.whisperAvailable && !aiSubBusy && (subMode === 'ai' || (o.isAnime && !o.aiTried))) {
             o.aiTried = true;
             generateAiSubs({ auto: true });
@@ -10640,7 +10800,7 @@ const Player = (() => {
     clearTimeout(osdTimer); clearTimeout(volOsdTimer); clearTimeout(clickTimer); clearTimeout(wheelResetTimer); clearUndoSkip();
     draggingSeek = false; hoveringCtrl = false;
     if (document.pictureInPictureElement && document.pictureInPictureElement === video) { document.exitPictureInPicture().catch(() => {}); }
-    save(); flushWatched(); clearInterval(saveTimer); clearInterval(subTimer); clearInterval(syncTimer); clearTimeout(stallTimer); clearTimeout(stallTimer2); clearTimeout(idleTimer);
+    save(); flushWatched(); clearInterval(saveTimer); clearTimeout(subTimer); clearInterval(syncTimer); clearTimeout(stallTimer); clearTimeout(stallTimer2); clearTimeout(idleTimer);
     stallAt = 0; started = false; clearTimeout(stallTimer2);
     if (video) { video.style.filter = ''; video.removeAttribute('src'); video.load(); }
     const vSh = $('#pVideoShell', el); if (vSh) vSh.style.filter = '';
@@ -10716,7 +10876,10 @@ const Player = (() => {
     if (stPaused !== null) shellState.paused = stPaused;
     if (stEof !== null) shellState.eof = stEof;
     if (stCache !== null) shellState.cacheDur = stCache;
-    if (stTracks) shellState.tracks = stTracks;
+    if (stTracks) {
+      shellState.tracks = stTracks;
+      hydrateShellTracks(stTracks);
+    }
     if (stHwdec !== undefined) shellState.hwdec = stHwdec;
     if (stVCodec !== undefined) shellState.vCodec = stVCodec;
     if (stHdr !== undefined) shellState.hdr = stHdr;

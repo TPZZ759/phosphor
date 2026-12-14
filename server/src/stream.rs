@@ -9,7 +9,124 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
+
+#[derive(Clone, Debug, Default)]
+struct EmbeddedSubState {
+    status: String,
+    partial_ready: bool,
+    vtt_rev: u64,
+    cues_count: usize,
+    start_sec: f64,
+    updated_at: i64,
+}
+
+static EMBEDDED_SUB_STATES: OnceLock<Mutex<HashMap<i64, EmbeddedSubState>>> = OnceLock::new();
+static EMBEDDED_SUB_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn embedded_sub_states() -> &'static Mutex<HashMap<i64, EmbeddedSubState>> {
+    EMBEDDED_SUB_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Build fast progressive `ffmpeg` arguments for extracting an embedded text subtitle track
+/// (`0:s:<sub_idx>?`) from a large MKV/MP4 over local spool without waiting for full-file transfer.
+/// Uses `-probesize 4M -analyzeduration 2M -fflags +fastseek+discardcorrupt`, input `-ss` before
+/// `-i`, `-copyts` to preserve film timestamps, and `-flush_packets 1` to stream cues immediately.
+pub fn build_embedded_sub_ffmpeg_args(
+    src: &str,
+    sub_idx: i64,
+    start_sec: f64,
+    dur_secs: Option<f64>,
+    as_ass: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-probesize".into(),
+        "4M".into(),
+        "-analyzeduration".into(),
+        "2M".into(),
+        "-fflags".into(),
+        "+fastseek+discardcorrupt".into(),
+        "-rw_timeout".into(),
+        "15000000".into(),
+        "-protocol_whitelist".into(),
+        "http,https,tcp,tls,crypto".into(),
+    ];
+    if start_sec.is_finite() && start_sec > 0.5 {
+        args.push("-ss".into());
+        args.push(format!("{start_sec:.3}"));
+    }
+    args.push("-copyts".into());
+    args.push("-i".into());
+    args.push(src.to_string());
+    if let Some(d) = dur_secs.filter(|d| d.is_finite() && *d > 0.5) {
+        args.push("-t".into());
+        args.push(format!("{d:.3}"));
+    }
+    args.push("-vn".into());
+    args.push("-an".into());
+    args.push("-dn".into());
+    args.push("-map".into());
+    args.push(format!("0:s:{sub_idx}?"));
+    if as_ass {
+        for x in ["-c:s", "copy", "-flush_packets", "1", "-f", "ass", "pipe:1"] {
+            args.push(x.into());
+        }
+    } else {
+        for x in ["-c:s", "webvtt", "-flush_packets", "1", "-f", "webvtt", "pipe:1"] {
+            args.push(x.into());
+        }
+    }
+    args
+}
+
+fn fmt_vtt_ts(ms: i64) -> String {
+    let ms = ms.max(0);
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1000;
+    let r = ms % 1000;
+    format!("{h:02}:{m:02}:{s:02}.{r:03}")
+}
+
+/// Merge, sort, and deduplicate WebVTT cues collected from forward + backfill embedded extraction passes.
+pub fn merge_embedded_vtt_cues(cues: &[crate::subsync::VttCue]) -> (String, usize) {
+    let mut sorted: Vec<crate::subsync::VttCue> = cues.to_vec();
+    sorted.sort_by_key(|c| (c.start, c.end));
+    let mut deduped: Vec<crate::subsync::VttCue> = Vec::with_capacity(sorted.len());
+    for cue in sorted {
+        let dup = deduped.last().map_or(false, |prev| {
+            (prev.start - cue.start).abs() <= 250
+                && (prev.end - cue.end).abs() <= 250
+                && prev.body == cue.body
+        });
+        if !dup {
+            deduped.push(cue);
+        }
+    }
+    let mut out = String::with_capacity(deduped.len() * 64 + 16);
+    out.push_str("WEBVTT\n\n");
+    for cue in &deduped {
+        out.push_str(&fmt_vtt_ts(cue.start));
+        out.push_str(" --> ");
+        out.push_str(&fmt_vtt_ts(cue.end));
+        if !cue.settings.is_empty() {
+            out.push(' ');
+            out.push_str(&cue.settings);
+        }
+        out.push('\n');
+        for line in &cue.body {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    (out, deduped.len())
+}
 
 const MAX_PROBE_ENTRIES: usize = 10_000;
 const PROBE_FLUSH_DEBOUNCE_MS: u64 = 3_000;
@@ -540,6 +657,8 @@ fn build_ffmpeg_args(cfg: &FfmpegBuildCfg<'_>) -> FfmpegBuildPlan {
             analyze,
             "-probesize",
             probe_sz,
+            "-fflags",
+            "+fastseek+discardcorrupt",
             "-rw_timeout",
             "15000000",
             "-reconnect",
@@ -1101,6 +1220,7 @@ impl Streamer {
     }
 
     pub fn stop(&self, reason: &str) {
+        self.cancel_embedded_sub_extract();
         let taken = self.active.lock().unwrap().take();
         if let Some((seq, key, mut child, lease)) = taken {
             let _ = child.start_kill();
@@ -1399,12 +1519,240 @@ impl Streamer {
         dir.join(format!("sub_{i}.vtt"))
     }
 
+    fn standalone_sub_path(&self, i: i64) -> PathBuf {
+        self.sub_dir.join(format!("ext_sub_{i}.vtt"))
+    }
+
     pub fn read_sub(&self, i: i64) -> String {
-        std::fs::read_to_string(self.sub_path_in(&self.active_dir(), i)).unwrap_or_default()
+        let active = std::fs::read_to_string(self.sub_path_in(&self.active_dir(), i)).unwrap_or_default();
+        if !active.trim().is_empty() {
+            return active;
+        }
+        std::fs::read_to_string(self.standalone_sub_path(i)).unwrap_or_default()
     }
 
     pub fn read_sub_ass(&self, i: i64) -> String {
-        std::fs::read_to_string(self.active_dir().join(format!("sub_{i}.ass"))).unwrap_or_default()
+        let active = std::fs::read_to_string(self.active_dir().join(format!("sub_{i}.ass"))).unwrap_or_default();
+        if !active.trim().is_empty() {
+            return active;
+        }
+        std::fs::read_to_string(self.sub_dir.join(format!("ext_sub_{i}.ass"))).unwrap_or_default()
+    }
+
+    /// Return progressive status metadata for an on-demand embedded subtitle extraction.
+    pub fn embedded_sub_status(&self, sub_idx: i64) -> Value {
+        let g = embedded_sub_states().lock().unwrap();
+        if let Some(st) = g.get(&sub_idx) {
+            json!({
+                "subIdx": sub_idx,
+                "status": st.status,
+                "partialReady": st.partial_ready,
+                "vttRev": st.vtt_rev,
+                "cuesCount": st.cues_count,
+                "startSec": st.start_sec,
+                "vttUrl": format!("/api/subs/{sub_idx}"),
+                "updatedAt": st.updated_at,
+            })
+        } else {
+            let existing = self.read_sub(sub_idx);
+            let count = if existing.is_empty() { 0 } else { crate::subsync::parse_vtt(&existing).len() };
+            json!({
+                "subIdx": sub_idx,
+                "status": if count > 0 { "done" } else { "idle" },
+                "partialReady": count > 0,
+                "vttRev": if count > 0 { 1 } else { 0 },
+                "cuesCount": count,
+                "startSec": 0.0,
+                "vttUrl": format!("/api/subs/{sub_idx}"),
+            })
+        }
+    }
+
+    /// Cancel any in-flight standalone progressive embedded subtitle extraction.
+    pub fn cancel_embedded_sub_extract(&self) {
+        EMBEDDED_SUB_GEN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Progressively extract an embedded text subtitle track (`0:s:<sub_idx>?`) from a local spool
+    /// or local file starting around `start_sec` first, flushing incremental WebVTT cues to disk
+    /// immediately (so initial cues appear within seconds on multi-GB files) and backfilling
+    /// `[0 .. start_sec]` afterwards. Never opens an upstream provider connection.
+    pub async fn extract_embedded_sub_fast(
+        &self,
+        local_src: &str,
+        sub_idx: i64,
+        start_sec: f64,
+    ) -> Result<Value, String> {
+        let is_local = local_src.starts_with("http://127.0.0.1:") || Path::new(local_src).is_file();
+        if !is_local {
+            return Err("embedded subtitle extraction requires active local spool".into());
+        }
+        let start_sec = if start_sec.is_finite() && start_sec > 0.0 {
+            start_sec
+        } else {
+            0.0
+        };
+        let my_gen = EMBEDDED_SUB_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = std::fs::create_dir_all(&self.sub_dir);
+        let out_path = self.standalone_sub_path(sub_idx);
+        let mut rev: u64 = 0;
+
+        {
+            let mut g = embedded_sub_states().lock().unwrap();
+            g.insert(
+                sub_idx,
+                EmbeddedSubState {
+                    status: "extracting".into(),
+                    partial_ready: false,
+                    vtt_rev: 0,
+                    cues_count: 0,
+                    start_sec,
+                    updated_at: now_ms(),
+                },
+            );
+        }
+
+        let mut all_cues: Vec<crate::subsync::VttCue> = Vec::new();
+        let passes: Vec<(f64, Option<f64>)> = if start_sec > 5.0 {
+            vec![(start_sec, None), (0.0, Some(start_sec + 2.0))]
+        } else {
+            vec![(0.0, None)]
+        };
+
+        for (pass_start, pass_dur) in passes {
+            if EMBEDDED_SUB_GEN.load(Ordering::SeqCst) != my_gen {
+                return Err("embedded subtitle extraction superseded".into());
+            }
+            let args = build_embedded_sub_ffmpeg_args(local_src, sub_idx, pass_start, pass_dur, false);
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x08000000);
+
+            let Ok(mut child) = cmd.spawn() else {
+                return Err("ffmpeg failed to start for embedded subtitle extraction".into());
+            };
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err("ffmpeg stdout unavailable".into());
+            };
+
+            let mut reader = tokio::io::BufReader::new(stdout).lines();
+            let mut block_buf = String::from("WEBVTT\n\n");
+            let mut pending_blocks = 0usize;
+            let mut last_flush = std::time::Instant::now();
+            let deadline = tokio::time::sleep(std::time::Duration::from_secs(180));
+            tokio::pin!(deadline);
+
+            loop {
+                if EMBEDDED_SUB_GEN.load(Ordering::SeqCst) != my_gen {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err("embedded subtitle extraction superseded".into());
+                }
+                let line_opt = tokio::select! {
+                    r = reader.next_line() => r.ok().flatten(),
+                    _ = &mut deadline => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        break;
+                    }
+                };
+                match line_opt {
+                    Some(line) => {
+                        let trimmed = line.trim();
+                        if trimmed == "WEBVTT" {
+                            continue;
+                        }
+                        block_buf.push_str(&line);
+                        block_buf.push('\n');
+                        if trimmed.is_empty() {
+                            let parsed = crate::subsync::parse_vtt_blocks(&block_buf);
+                            if !parsed.is_empty() {
+                                all_cues.extend(parsed);
+                                pending_blocks += 1;
+                                block_buf.clear();
+                                block_buf.push_str("WEBVTT\n\n");
+                                let should_flush = rev == 0
+                                    || pending_blocks >= 8
+                                    || last_flush.elapsed() >= std::time::Duration::from_secs(2);
+                                if should_flush {
+                                    let (merged_vtt, cue_count) = merge_embedded_vtt_cues(&all_cues);
+                                    if cue_count > 0 && crate::store::atomic_write(&out_path, merged_vtt.as_bytes()).is_ok() {
+                                        rev += 1;
+                                        pending_blocks = 0;
+                                        last_flush = std::time::Instant::now();
+                                        let mut g = embedded_sub_states().lock().unwrap();
+                                        g.insert(
+                                            sub_idx,
+                                            EmbeddedSubState {
+                                                status: "extracting".into(),
+                                                partial_ready: true,
+                                                vtt_rev: rev,
+                                                cues_count: cue_count,
+                                                start_sec,
+                                                updated_at: now_ms(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+
+            let trailing = crate::subsync::parse_vtt_blocks(&block_buf);
+            if !trailing.is_empty() {
+                all_cues.extend(trailing);
+            }
+            let _ = child.wait().await;
+
+            // Flush at end of pass
+            let (merged_vtt, cue_count) = merge_embedded_vtt_cues(&all_cues);
+            if cue_count > 0 && crate::store::atomic_write(&out_path, merged_vtt.as_bytes()).is_ok() {
+                rev += 1;
+                let mut g = embedded_sub_states().lock().unwrap();
+                g.insert(
+                    sub_idx,
+                    EmbeddedSubState {
+                        status: "extracting".into(),
+                        partial_ready: true,
+                        vtt_rev: rev,
+                        cues_count: cue_count,
+                        start_sec,
+                        updated_at: now_ms(),
+                    },
+                );
+            }
+        }
+
+        let (final_vtt, final_count) = merge_embedded_vtt_cues(&all_cues);
+        if final_count > 0 {
+            let _ = crate::store::atomic_write(&out_path, final_vtt.as_bytes());
+            rev += 1;
+        }
+        {
+            let mut g = embedded_sub_states().lock().unwrap();
+            g.insert(
+                sub_idx,
+                EmbeddedSubState {
+                    status: "done".into(),
+                    partial_ready: final_count > 0,
+                    vtt_rev: rev,
+                    cues_count: final_count,
+                    start_sec,
+                    updated_at: now_ms(),
+                },
+            );
+        }
+        Ok(self.embedded_sub_status(sub_idx))
     }
 
     /// Extract embedded subtitle attachment fonts from a local spool or local file into `active_dir/fonts/`.
@@ -1427,7 +1775,21 @@ impl Streamer {
             return vec![];
         }
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-v", "error", "-y", "-dump_attachment:t", "", "-i", local_src])
+        cmd.args([
+            "-v",
+            "error",
+            "-y",
+            "-probesize",
+            "4M",
+            "-analyzeduration",
+            "2M",
+            "-fflags",
+            "+fastseek+discardcorrupt",
+            "-dump_attachment:t",
+            "",
+            "-i",
+            local_src,
+        ])
             .current_dir(&fonts_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2950,5 +3312,43 @@ mod tests {
         assert!(should_enable_nvenc_fallback(1_200, true, 0));
         assert!(!should_enable_nvenc_fallback(1_200, true, 4096));
         assert!(!should_enable_nvenc_fallback(1_200, false, 0));
+    }
+
+    #[test]
+    fn fast_embedded_sub_args_and_progressive_cue_merge() {
+        let args = build_embedded_sub_ffmpeg_args("http://127.0.0.1:7878/spool/7", 2, 1250.5, None, false);
+        assert!(args.windows(2).any(|w| w == ["-probesize", "4M"]));
+        assert!(args.windows(2).any(|w| w == ["-analyzeduration", "2M"]));
+        assert!(args.windows(2).any(|w| w == ["-fflags", "+fastseek+discardcorrupt"]));
+        let ss_pos = args.iter().position(|x| x == "-ss").unwrap();
+        let i_pos = args.iter().position(|x| x == "-i").unwrap();
+        assert!(ss_pos < i_pos, "-ss must precede -i for fast Range seek");
+        assert_eq!(args[ss_pos + 1], "1250.500");
+        assert!(args.contains(&"-copyts".to_string()));
+        assert!(args.contains(&"-vn".to_string()));
+        assert!(args.contains(&"-an".to_string()));
+        assert!(args.contains(&"-dn".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:s:2?"]));
+        assert!(args.windows(2).any(|w| w == ["-flush_packets", "1"]));
+        assert!(args.windows(2).any(|w| w == ["-f", "webvtt"]));
+
+        let ass_args = build_embedded_sub_ffmpeg_args("http://127.0.0.1:7878/spool/7", 0, 0.0, Some(60.0), true);
+        assert!(!ass_args.contains(&"-ss".to_string()));
+        assert!(ass_args.windows(2).any(|w| w == ["-t", "60.000"]));
+        assert!(ass_args.windows(2).any(|w| w == ["-c:s", "copy"]));
+        assert!(ass_args.windows(2).any(|w| w == ["-f", "ass"]));
+
+        // Merge out-of-order forward + backfill cues and deduplicate boundary overlaps
+        let cues = vec![
+            crate::subsync::VttCue { start: 120_000, end: 123_000, settings: "".into(), body: vec!["Later line".into()], is_sdh: false },
+            crate::subsync::VttCue { start: 5_000, end: 8_000, settings: "align:start".into(), body: vec!["Earlier line".into()], is_sdh: false },
+            crate::subsync::VttCue { start: 120_100, end: 123_050, settings: "".into(), body: vec!["Later line".into()], is_sdh: false },
+        ];
+        let (vtt, count) = merge_embedded_vtt_cues(&cues);
+        assert_eq!(count, 2);
+        let p_early = vtt.find("Earlier line").unwrap();
+        let p_late = vtt.find("Later line").unwrap();
+        assert!(p_early < p_late, "merged cues must be sorted chronologically");
+        assert!(vtt.contains("00:00:05.000 --> 00:00:08.000 align:start"));
     }
 }

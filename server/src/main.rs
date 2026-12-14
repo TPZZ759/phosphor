@@ -484,6 +484,7 @@ fn build_app_router(app: Arc<App>) -> Router {
         .route("/api/extsubs/whisper", get(extsubs_whisper_get).post(extsubs_whisper_post))
         .route("/api/extsubs/whisper/status", get(extsubs_whisper_status))
         .route("/api/extsubs/whisper/job/{key}", get(extsubs_whisper_job))
+        .route("/api/extsubs/whisper/vtt/{key}", get(extsubs_whisper_vtt))
         .route("/api/extsubs/whisper/cancel", post(extsubs_whisper_cancel))
         .route("/api/aidub/status", get(aidub_status_route))
         .route("/api/aidub/cached", get(aidub_cached_route))
@@ -515,7 +516,7 @@ fn build_app_router(app: Arc<App>) -> Router {
         .route("/api/wanted", post(wanted)).route("/api/watched", post(watched)).route("/api/episodes-watched", post(episodes_watched))
         .route("/api/prefs", get(prefs_get).post(prefs_post)).route("/api/saved-rows", post(saved_rows))
         .route("/api/sports", get(sports_page)).route("/api/leagues", get(leagues)).route("/api/teams/{league}", get(teams_get)).route("/api/teams", post(teams_post))
-        .route("/api/rate", post(rate)).route("/api/follow", post(follow)).route("/api/trailer/{k}/{id}", get(trailer)).route("/api/subs/{i}", get(subs)).route("/api/subs/{i}/ass", get(subs_ass)).route("/api/subfonts", get(subfonts)).route("/api/subfonts/{name}", get(subfont_file)).route("/api/subsync/{i}", get(subsync_route)).route("/api/streamstart", get(stream_start))
+        .route("/api/rate", post(rate)).route("/api/follow", post(follow)).route("/api/trailer/{k}/{id}", get(trailer)).route("/api/subs/{i}", get(subs)).route("/api/subs/{i}/extract", post(subs_extract_fast)).route("/api/subs/{i}/status", get(subs_extract_status)).route("/api/subs/{i}/ass", get(subs_ass)).route("/api/subfonts", get(subfonts)).route("/api/subfonts/{name}", get(subfont_file)).route("/api/subsync/{i}", get(subsync_route)).route("/api/streamstart", get(stream_start))
         .route("/api/live/groups", get(live_groups)).route("/api/live/channels", get(live_channels)).route("/api/live/recent", get(live_recent_get).post(live_recent_post)).route("/api/live/channel/{id}", get(live_channel_info)).route("/api/live/keepalive", post(live_keepalive)).route("/api/epg/{id}", get(epg))
         .route("/api/search", get(search)).route("/api/movie/{id}", get(movie_detail)).route("/api/series/{id}", get(series_detail))
         .route("/api/mylist", get(mylist)).route("/api/progress", post(progress))
@@ -1358,8 +1359,13 @@ async fn extsubs_sync_mpv(State(app): A, body: Option<Json<Value>>) -> Response 
         Ok(u) => u,
         Err(msg) => return err(400, msg),
     };
+    let start_sec = b["startSec"]
+        .as_f64()
+        .or_else(|| b["t"].as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
     let ua = app.cfg.str("userAgent");
-    match extsubs::sync_for_mpv(app.clone(), key, url, ua).await {
+    match extsubs::sync_for_mpv_at(app.clone(), key, url, ua, start_sec).await {
         Ok(v) => j(v),
         Err(e) => err(400, &e),
     }
@@ -1373,6 +1379,24 @@ async fn extsubs_whisper_status(State(app): A) -> Response {
 }
 async fn extsubs_whisper_job(Path(key): Path<String>) -> Response {
     j(extsubs::whisper_job_status(&key))
+}
+async fn extsubs_whisper_vtt(State(app): A, Path(key): Path<String>) -> Response {
+    match extsubs::read_whisper_vtt(&app, &key) {
+        Some((vtt, rev, complete)) => (
+            [
+                (header::CONTENT_TYPE, "text/vtt; charset=utf-8".to_string()),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (header::HeaderName::from_static("x-vtt-rev"), rev.to_string()),
+                (
+                    header::HeaderName::from_static("x-vtt-complete"),
+                    if complete { "1" } else { "0" }.to_string(),
+                ),
+            ],
+            vtt,
+        )
+            .into_response(),
+        None => err(404, "subtitle not found"),
+    }
 }
 async fn extsubs_whisper_get(State(app): A, Query(q): Q) -> Response {
     if let Some(key) = q.get("key").filter(|x| !x.trim().is_empty()) {
@@ -1395,17 +1419,28 @@ async fn extsubs_whisper_post(State(app): A, Json(b): Json<Value>) -> Response {
         return err(503, status["installHint"].as_str().unwrap_or("Local Whisper GPU backend not installed"));
     }
     let lang = { let l = s(&b["lang"]); if l.is_empty() { "en".to_string() } else { l } };
+    let start_sec = b["startSec"]
+        .as_f64()
+        .or_else(|| b["t"].as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let audio_idx = b["a"]
+        .as_i64()
+        .or_else(|| b["audio"].as_i64())
+        .filter(|&i| i >= 0);
     let ua = app.cfg.str("userAgent");
     let a = app.clone();
     let k2 = key.clone();
     tokio::spawn(async move {
-        let _ = extsubs::generate_whisper(a, k2, url, ua, lang).await;
+        let _ = extsubs::generate_whisper_with_opts(a, k2, url, ua, lang, start_sec, audio_idx).await;
     });
     j(json!({
         "ok": true,
         "running": true,
         "jobId": key,
+        "startSec": start_sec,
         "statusUrl": format!("/api/extsubs/whisper?key={}", util::enc(&key)),
+        "vttUrl": format!("/api/extsubs/whisper/vtt/{}", util::enc(&key)),
         "backend": status["backend"],
     }))
 }
@@ -2421,6 +2456,42 @@ async fn shell_state_route(State(app): A, Json(b): Json<Value>) -> Response {
 }
 
 async fn subs(State(app): A, Path(i): Path<i64>) -> Response { ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], app.stream.read_sub(i)).into_response() }
+async fn subs_extract_fast(
+    State(app): A,
+    Path(i): Path<i64>,
+    Query(q): Q,
+    body: Option<Json<Value>>,
+) -> Response {
+    if i < 0 {
+        return err(400, "invalid subtitle track");
+    }
+    let b = body.map(|x| x.0).unwrap_or(Value::Null);
+    let start_sec = b["startSec"]
+        .as_f64()
+        .or_else(|| b["t"].as_f64())
+        .or_else(|| q.get("startSec").and_then(|x| x.parse::<f64>().ok()))
+        .or_else(|| q.get("t").and_then(|x| x.parse::<f64>().ok()))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let Some(local_src) = spool::active_local_url() else {
+        return err(409, "no active local spool");
+    };
+    let a = app.clone();
+    tokio::spawn(async move {
+        let _ = a.stream.extract_embedded_sub_fast(&local_src, i, start_sec).await;
+    });
+    j(json!({
+        "ok": true,
+        "running": true,
+        "subIdx": i,
+        "startSec": start_sec,
+        "statusUrl": format!("/api/subs/{i}/status"),
+        "vttUrl": format!("/api/subs/{i}"),
+    }))
+}
+async fn subs_extract_status(State(app): A, Path(i): Path<i64>) -> Response {
+    j(app.stream.embedded_sub_status(i))
+}
 async fn subs_ass(State(app): A, Path(i): Path<i64>) -> Response { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], app.stream.read_sub_ass(i)).into_response() }
 async fn subfonts(State(app): A) -> Response {
     let fonts = match spool::active_local_url() {
