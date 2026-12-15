@@ -30,6 +30,7 @@ const SPOOL_BLOCK_SIZE: u64 = 1 << 20;
 #[cfg(windows)]
 const WIN_BELOW_NORMAL_NO_WINDOW: u32 = 0x08004000; // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DubCue {
     pub start_sec: f64,
@@ -339,6 +340,7 @@ pub fn cleanup_temp_files(data_dir: &Path) {
 // Pure Rust WebVTT / SRT Cue Parser (for cue counting & validation)
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_ts_secs(raw: &str) -> Option<f64> {
     let t = raw.trim().replace(',', ".");
     let parts: Vec<&str> = t.split(':').collect();
@@ -358,6 +360,7 @@ fn parse_ts_secs(raw: &str) -> Option<f64> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn strip_cue_markup(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_angle = false;
@@ -380,6 +383,7 @@ fn strip_cue_markup(raw: &str) -> String {
 }
 
 /// Parse WebVTT or SRT subtitle text into timed spoken dialogue cues (filtering pure SFX lines).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_cues(raw: &str) -> Vec<DubCue> {
     let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
     let mut cues = Vec::new();

@@ -601,6 +601,18 @@ pub async fn run_daily_pass(app: Arc<App>, reason: &str) -> Value {
     val
 }
 
+fn next_daily_delay_secs(last_run_at_ms: i64, now_ts_ms: i64) -> u64 {
+    if last_run_at_ms <= 0 {
+        return DAILY_INTERVAL_SECS;
+    }
+    let elapsed_secs = (now_ts_ms.saturating_sub(last_run_at_ms).max(0) / 1000) as u64;
+    if elapsed_secs >= DAILY_INTERVAL_SECS {
+        60
+    } else {
+        (DAILY_INTERVAL_SECS - elapsed_secs).max(60)
+    }
+}
+
 /// Spawn the daily background health & idle enrichment scheduler.
 pub fn spawn_daily_loop(app: Arc<App>) {
     tokio::spawn(async move {
@@ -612,7 +624,9 @@ pub fn spawn_daily_loop(app: Arc<App>) {
         }
 
         loop {
-            tokio::time::sleep(Duration::from_secs(DAILY_INTERVAL_SECS)).await;
+            let latest_ts = latest_report(&app.data)["lastRunAt"].as_i64().unwrap_or(0);
+            let wait_secs = next_daily_delay_secs(latest_ts, now_ms());
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
             let _ = run_daily_pass(app.clone(), "daily-24h").await;
         }
     });
@@ -700,5 +714,16 @@ mod tests {
         assert_eq!(health["sceneAnalyzedLines"], json!(1));
         assert_eq!(lens_cache_key("series", "42"), "s:42");
         assert_eq!(lens_cache_key("movie", "9"), "m:9");
+    }
+
+    #[test]
+    fn next_daily_delay_secs_preserves_24h_cadence_across_restarts() {
+        let now = 2_000_000_000_000i64;
+        // 15 hours elapsed since last run -> wait 9 hours, not a full 24 hours.
+        assert_eq!(next_daily_delay_secs(now - 15 * 3_600_000, now), 9 * 3600);
+        // Already overdue -> clamp to 60s minimum floor.
+        assert_eq!(next_daily_delay_secs(now - 25 * 3_600_000, now), 60);
+        // Never ran -> full 24h interval.
+        assert_eq!(next_daily_delay_secs(0, now), DAILY_INTERVAL_SECS);
     }
 }

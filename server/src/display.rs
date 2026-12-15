@@ -214,8 +214,24 @@ mod ffi {
             d
         }
     }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct MonitorInfoEx {
+        pub size: u32,
+        pub monitor: [i32; 4],
+        pub work: [i32; 4],
+        pub flags: u32,
+        pub device: [u16; 32],
+    }
     #[link(name = "user32")]
     extern "system" {
+        pub fn EnumDisplayMonitors(
+            dc: isize,
+            clip: *const [i32; 4],
+            callback: unsafe extern "system" fn(isize, isize, *mut [i32; 4], isize) -> i32,
+            data: isize,
+        ) -> i32;
+        pub fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfoEx) -> i32;
         pub fn GetDisplayConfigBufferSizes(flags: u32, np: *mut u32, nm: *mut u32) -> i32;
         pub fn QueryDisplayConfig(
             flags: u32,
@@ -532,6 +548,35 @@ pub fn best_rate(rates: &[u32], fps: f64, current: u32) -> u32 {
         return current;
     }
     rates.iter().copied().filter(|&r| err(r) < NEAR_TOL).max().unwrap_or(current)
+}
+
+/// mpv on Windows indexes EnumDisplayMonitors, which can differ from both
+/// QueryDisplayConfig order and the number in the GDI device name.
+#[cfg(windows)]
+pub fn monitor_names() -> Vec<String> {
+    unsafe extern "system" fn collect(
+        monitor: isize, _: isize, _: *mut [i32; 4], data: isize,
+    ) -> i32 {
+        let mut info = ffi::MonitorInfoEx {
+            size: std::mem::size_of::<ffi::MonitorInfoEx>() as u32,
+            ..Default::default()
+        };
+        // Keep a slot even if a display disconnects during enumeration.
+        let name = if ffi::GetMonitorInfoW(monitor, &mut info) != 0 {
+            wstr(&info.device)
+        } else {
+            String::new()
+        };
+        (*(data as *mut Vec<String>)).push(name);
+        1
+    }
+    let mut names = Vec::new();
+    // EnumDisplayMonitors invokes collect synchronously before returning.
+    let ok = unsafe {
+        ffi::EnumDisplayMonitors(0, std::ptr::null(), collect, &mut names as *mut Vec<String> as isize)
+    };
+    if ok == 0 { names.clear(); }
+    names
 }
 
 /// The display to control: Settings choice, else the HDR-capable one with the highest refresh rate.

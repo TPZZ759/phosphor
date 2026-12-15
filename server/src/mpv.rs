@@ -835,6 +835,17 @@ struct MpvColorCfg<'a> {
     mpv_anime_sharp: bool,
 }
 
+#[cfg(windows)]
+fn append_monitor_args(args: &mut Vec<String>, gdi: &str, monitors: &[String]) {
+    if gdi.is_empty() {
+        return;
+    }
+    if let Some(idx) = monitors.iter().position(|name| name.eq_ignore_ascii_case(gdi)) {
+        args.push(format!("--screen={idx}"));
+        args.push(format!("--fs-screen={idx}"));
+    }
+}
+
 /// Append HDR / Dolby Vision / SDR color, debanding, and upscaling flags for `vo=gpu-next`.
 fn append_video_color_args(a: &mut Vec<String>, cfg: &MpvColorCfg<'_>) {
     // HDR vs SDR OLED black-level pipeline:
@@ -1171,7 +1182,10 @@ pub async fn play(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
         a.push("--network-timeout=15".into());
     }
 
-    // Pin fullscreen to the configured OLED monitor
+    // Resolve after mode matching, since desktop topology can change between launches.
+    #[cfg(windows)]
+    append_monitor_args(&mut a, &gdi, &crate::display::monitor_names());
+    #[cfg(not(windows))]
     if !gdi.is_empty() {
         a.push(format!("--fs-screen-name={gdi}"));
     }
@@ -1963,6 +1977,34 @@ pub async fn install(State(app): State<Arc<App>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn external_player_uses_current_monitor_order_for_both_window_modes() {
+        let mut args = Vec::new();
+        let mut monitors = vec![r"\\.\DISPLAY3".into(), "".into(), r"\\.\DISPLAY2".into()];
+        append_monitor_args(&mut args, "", &monitors);
+        append_monitor_args(&mut args, r"\\.\DISPLAY1", &monitors);
+        assert!(args.is_empty());
+        append_monitor_args(&mut args, r"\\.\display2", &monitors);
+        assert_eq!(args, ["--screen=2", "--fs-screen=2"]);
+        monitors.swap(0, 2);
+        args.clear();
+        append_monitor_args(&mut args, r"\\.\DISPLAY2", &monitors);
+        assert_eq!(args, ["--screen=0", "--fs-screen=0"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detected_windows_monitors_resolve_to_mpv_screens() {
+        let names = crate::display::monitor_names();
+        for display in crate::display::list() {
+            let mut args = Vec::new();
+            append_monitor_args(&mut args, &display.gdi, &names);
+            assert_eq!(args.len(), 2, "unmapped display {}", display.gdi);
+            println!("{} {}", display.gdi, args.join(" "));
+        }
+    }
 
     #[test]
     fn restore_guard_skips_auto_next_and_superseded_sessions() {

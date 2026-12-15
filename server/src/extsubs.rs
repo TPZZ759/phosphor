@@ -2110,6 +2110,7 @@ pub async fn sync_cached(app: &Arc<App>, key: &str) -> Value {
 /// Extract a short window of 8 kHz mono PCM from local `spool` (0 provider connections!) around
 /// the start of the file, align against the cached external subtitle with `subsync`, and atomically
 /// rewrite `.srt` & `.vtt` so `tv_osd.lua` can hot-reload via `sub-reload`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn sync_for_mpv(app: Arc<App>, key: String, url: String, ua: String) -> Result<Value, String> {
     sync_for_mpv_at(app, key, url, ua, 0.0).await
 }
@@ -3115,6 +3116,7 @@ print(f"DONE:{chosen}", flush=True)
 
 /// Generate local AI subtitles on the local GPU starting from `t = 0`.
 /// Delegates to `generate_whisper_with_opts` (streaming PCM pipe + BatchedInferencePipeline + progressive VTT).
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn generate_whisper(
     app: Arc<App>,
     key: String,

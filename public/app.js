@@ -393,13 +393,15 @@ function continueCard(it) {
   const img = it.backdrop || it.still || it.poster;
   const cwKey = it.cwKey || it.key || '';
   const epCount = it.totalEps ? ` · ${it.watchedEps || 0}/${it.totalEps} eps` : '';
+  const remaining = !it.nextUp && it.remainingSecs > 0 ? fmtLeft(it.remainingSecs) : '';
   const metaLine = it.nextUp
-    ? `Next up${epCount}`
-    : it.remainingSecs > 0 ? `${fmtLeft(it.remainingSecs)}${epCount}` : (it.resume ? `${fmtTime(it.resume)} watched` : '');
+    ? epCount.slice(3)
+    : remaining ? epCount.slice(3) : (it.resume ? `${fmtTime(it.resume)} watched` : '');
   const subLine = it.sub || '';
   const doneTitle = it.k === 'e' ? 'Mark episode watched (advance to next)' : 'Mark as watched';
   return `<div class="wide" data-resume="${k}" data-cw-card="${esc(cwKey)}" tabindex="0" role="button">
     <div class="thumb">${img ? `<img src="${esc(img)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">` : ''}
+      ${remaining ? `<span class="cw-remaining">${esc(remaining)}</span>` : ''}
       ${it.pinned ? '<span class="cw-pin-pill">PINNED</span>' : ''}
       ${it.nextUp ? `<span class="cw-next-pill ${it.pinned ? 'shifted' : ''}">NEXT UP</span>` : ''}
       ${cwKey ? `<div class="cw-acts">
@@ -456,10 +458,13 @@ function channelRow(ch) {
 function row(r, body) {
   const manage = r.style === 'continue' ? '<button class="btn btn-ghost btn-sm row-manage" data-cw-manage>Manage</button>' : '';
   return `<section class="row" data-row="${esc(r.id)}">
-    <div class="row-head"><h2 class="row-title">${esc(r.title)}</h2>${r.sub ? `<span class="row-sub">${esc(r.sub)}</span>` : ''}${manage}</div>
-    <div class="row-wrap"><button class="arrow l" aria-label="Scroll left">${I.left}</button>
-      <div class="scroller">${body}</div>
-      <button class="arrow r" aria-label="Scroll right">${I.right}</button></div>
+    <div class="row-head"><h2 class="row-title">${esc(r.title)}</h2>${r.sub ? `<span class="row-sub">${esc(r.sub)}</span>` : ''}
+      <div class="row-actions">${manage}
+        <button class="arrow l" aria-label="Scroll ${esc(r.title)} left">${I.left}</button>
+        <button class="arrow r" aria-label="Scroll ${esc(r.title)} right">${I.right}</button>
+      </div>
+    </div>
+    <div class="row-wrap"><div class="scroller">${body}</div></div>
   </section>`;
 }
 function refreshCwRows(items) {
@@ -560,29 +565,26 @@ function renderRow(r) {
   return row(r, r.items.map(poster).join(''));
 }
 function wireRows(root = view) {
-  const rows = [];
   for (const w of $$('.row-wrap', root)) {
-    const sc = $('.scroller', w); const l = $('.arrow.l', w); const r = $('.arrow.r', w);
-    if (!sc || !l || !r) continue;
-    const upd = () => {
-      const sl = sc.scrollLeft; const cw = sc.clientWidth; const sw = sc.scrollWidth;
-      l.disabled = sl < 8;
-      r.disabled = sl + cw >= sw - 8;
+    const sc = $('.scroller', w);
+    const container = w.closest('.row') || w;
+    const l = $('.arrow.l', container); const r = $('.arrow.r', container);
+    if (!sc || !l || !r || sc.dataset.wired) continue;
+    sc.dataset.wired = '1';
+    const update = () => {
+      const max = sc.scrollWidth - sc.clientWidth;
+      l.disabled = sc.scrollLeft <= 2;
+      r.disabled = sc.scrollLeft >= max - 2;
+      l.hidden = r.hidden = max <= 2;
     };
     l.onclick = () => sc.scrollBy({ left: -sc.clientWidth * 0.85 });
     r.onclick = () => sc.scrollBy({ left: sc.clientWidth * 0.85 });
-    sc.addEventListener('scroll', debounce(upd, 60), { passive: true });
-    rows.push({ sc, l, r });
-  }
-  if (rows.length) {
-    requestAnimationFrame(() => {
-      const states = rows.map(({ sc }) => [sc.scrollLeft, sc.clientWidth, sc.scrollWidth]);
-      for (let i = 0; i < rows.length; i++) {
-        const [sl, cw, sw] = states[i];
-        rows[i].l.disabled = sl < 8;
-        rows[i].r.disabled = sl + cw >= sw - 8;
-      }
-    });
+    sc.addEventListener('scroll', debounce(update, 60), { passive: true });
+    const resize = new ResizeObserver(update);
+    resize.observe(sc);
+    const contents = new MutationObserver(update);
+    contents.observe(sc, { childList: true });
+    onRouteCleanup(() => { resize.disconnect(); contents.disconnect(); });
   }
 }
 
@@ -591,8 +593,15 @@ let heroTimer;
 let heroGen = 0;
 let heroTrailerGen = 0;
 let heroTrailerT; let heroTrailerFadeT; let heroTrailerEndT; let heroTrailerRmT; let detailTrailerT;
+let heroCleanup;
 function stopHero() {
   heroGen++;
+  heroCleanup?.();
+  heroCleanup = null;
+  clearTimeout(heroTimer);
+  cancelTrailer();
+}
+function cancelTrailer() {
   heroTrailerGen++;
   clearInterval(heroTimer);
   clearTimeout(heroTrailerT);
@@ -603,13 +612,21 @@ function stopHero() {
   $('#heroSound')?.remove();
 }
 function heroHTML(items) {
-  if (!items?.length) return '<div style="height:96px"></div>';
-  return `<section class="hero">
-    ${items.map((h, i) => `<div class="hero-slide ${i ? '' : 'on'}"><img src="${esc(h.backdrop)}" alt="" ${i ? 'loading="lazy" decoding="async"' : 'fetchpriority="high" decoding="async"'}></div>`).join('')}
+  if (!items?.length) return '<div class="hero-spacer"></div>';
+  const still = (h) => h.backdrop || h.poster || '';
+  return `<section class="hero" aria-label="Featured titles" aria-roledescription="carousel">
+    ${items.map((h, i) => `<div class="hero-slide ${i ? '' : 'on'}">${still(h) ? `<img ${i ? 'data-src' : 'src'}="${esc(still(h))}" alt="" ${i ? '' : 'fetchpriority="high"'} decoding="async">` : ''}</div>`).join('')}
     <div class="hero-info" id="heroInfo"></div>
-    ${items.length > 1 ? `<div class="hero-dots">${items.map((_, i) => `<button data-hero="${i}" class="${i ? '' : 'on'}" aria-label="Slide ${i + 1}"></button>`).join('')}</div>` : ''}
+    <div class="hero-controls">
+      <button class="hero-motion" type="button" aria-label="Pause previews"></button>
+      ${items.length > 1 ? `<div class="hero-dots">${items.map((h, i) => {
+        const thumb = still(h).replace(/(image\.tmdb\.org\/t\/p\/)(w\d+|original)\//, '$1w300/');
+        return `<button type="button" data-hero="${i}" title="${esc(h.title)}" aria-label="Show ${esc(h.title)}">${thumb ? `<img src="${esc(thumb)}" alt="" fetchpriority="low" decoding="async" onerror="this.remove()">` : ''}</button>`;
+      }).join('')}</div>` : ''}
+    </div>
   </section>`;
 }
+
 // Muted trailer fades in over the hero after a few seconds; rotation pauses while it plays.
 function heroTrailer(h, onStart, onEnd) {
   const myHero = heroGen;
@@ -639,36 +656,86 @@ function heroTrailer(h, onStart, onEnd) {
 }
 function wireHero(items, kicker) {
   stopHero();
-  if (!items?.length) return;
+  const hero = $('.hero');
+  if (!items?.length || !hero) return;
   const myHero = heroGen;
+  const motion = $('.hero-motion', hero);
+  const dots = $$('[data-hero]', hero);
+  const slides = $$('.hero-slide', hero);
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  let paused = reduced.matches || localGet('pausePreviews', '0') === '1';
+  let inView = false;
   let cur = 0;
-  const show = (i) => {
+  const canRun = () => myHero === heroGen && !paused && inView && !document.hidden &&
+    $('#player').hidden && $('#modal').hidden && $('#cmdk').hidden;
+  function restart() {
+    clearTimeout(heroTimer);
+    if (!canRun() || items.length < 2) return;
+    heroTimer = setTimeout(() => {
+      if (!canRun()) return;
+      if (hero.matches(':focus-within, :has(button:hover)')) return restart();
+      show((cur + 1) % items.length);
+      schedule();
+    }, 10000);
+  }
+  function schedule() {
+    clearTimeout(heroTimer);
+    cancelTrailer();
+    motion.innerHTML = paused ? I.play : I.pause;
+    motion.title = paused ? 'Resume previews' : 'Pause previews';
+    motion.setAttribute('aria-label', motion.title);
+    if (!canRun()) return;
+    restart();
+    heroTrailer(items[cur], () => clearTimeout(heroTimer), restart);
+  }
+  function show(i) {
     if (myHero !== heroGen) return;
-    cur = i; const h = items[i]; const k = remember(h);
-    heroTrailer(h, () => clearInterval(heroTimer), () => { if (myHero === heroGen) restart(); });
-    $$('.hero-slide').forEach((s, j) => s.classList.toggle('on', j === i));
-    $$('.hero-dots button').forEach((s, j) => s.classList.toggle('on', j === i));
-    const info = $('#heroInfo');
-    if (info) info.innerHTML = `
-      <div class="hero-kicker">${esc(kicker(i, h))}</div>
-      <h1 class="hero-title">${esc(h.title)}</h1>
-      <div class="hero-meta">${h.rating ? `<span class="star">★ ${(+h.rating).toFixed(1)}</span>` : ''}${h.year ? `<span>${h.year}</span>` : ''}<span>${h.k === 's' ? 'Series' : 'Movie'}</span>${h.uhd ? '<span class="pill uhd">4K</span>' : ''}</div>
-      <p class="hero-overview">${esc(h.overview || '')}</p>
+    cur = i;
+    const h = items[i]; const k = remember(h);
+    const img = $('img[data-src]', slides[i]);
+    if (img) { img.src = img.dataset.src; delete img.dataset.src; }
+    slides.forEach((s, j) => s.classList.toggle('on', j === i));
+    dots.forEach((s, j) => {
+      s.classList.toggle('on', j === i);
+      s.setAttribute('aria-pressed', String(j === i));
+    });
+    if (dots[i]) {
+      const strip = dots[i].parentElement;
+      strip.scrollLeft = dots[i].offsetLeft - (strip.clientWidth - dots[i].offsetWidth) / 2;
+    }
+    const info = $('#heroInfo', hero);
+    info.innerHTML = `
+      <div class="hero-kicker"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 17 7-7 4 4 9-9m-7 0h7v7"/></svg>${esc(kicker(i, h))}</div>
+      <h1 class="hero-title" title="${esc(h.title)}">${esc(h.title)}</h1>
+      <div class="hero-meta">${h.rating ? `<span class="star">★ ${(+h.rating).toFixed(1)}</span>` : ''}${h.year ? `<span>${esc(h.year)}</span>` : ''}<span>${h.k === 's' ? 'Series' : 'Movie'}</span>${h.uhd ? '<span class="pill uhd">4K</span>' : ''}${h.dv ? '<span class="pill">Dolby Vision</span>' : ''}</div>
+      ${h.overview ? `<p class="hero-overview">${esc(h.overview)}</p>` : ''}
       <div class="btns"><button class="btn btn-primary" data-quickplay="${k}">${I.play}Play</button>
       <button class="btn btn-ghost" data-open="${k}">${I.info}More info</button></div>`;
-  };
+  }
   show(0);
-  $$('.hero-dots button').forEach((b) => (b.onclick = () => { show(+b.dataset.hero); restart(); }));
-  const restart = () => {
-    clearInterval(heroTimer);
-    if (myHero !== heroGen) return;
-    heroTimer = setInterval(() => {
-      if (myHero !== heroGen || !$('.hero')) { clearInterval(heroTimer); return; }
-      show((cur + 1) % items.length);
-    }, 9000);
+  dots.forEach((b, i) => { b.onclick = () => { show(i); schedule(); }; });
+  motion.onclick = () => {
+    paused = !paused;
+    localSet('pausePreviews', paused ? '1' : '0');
+    schedule();
   };
-  restart();
+  const observer = new IntersectionObserver(([entry]) => {
+    inView = entry.isIntersecting && entry.intersectionRatio >= 0.25;
+    schedule();
+  }, { threshold: 0.25 });
+  observer.observe(hero);
+  const overlays = new MutationObserver(schedule);
+  for (const box of [$('#modal'), $('#cmdk'), $('#player')]) {
+    overlays.observe(box, { attributes: true, attributeFilter: ['hidden'] });
+  }
+  document.addEventListener('visibilitychange', schedule);
+  heroCleanup = () => {
+    observer.disconnect();
+    overlays.disconnect();
+    document.removeEventListener('visibilitychange', schedule);
+  };
 }
+
 
 // ---------------------------------------------------------------- loading / errors
 function loadingScreen(msg = 'Loading your catalogue…') {
@@ -790,9 +857,8 @@ async function pageHome() {
     html += renderRow(r);
   }
   view.innerHTML = html + '</div>';
-  wireHero(hero, (i, h) => (STATUS.tmdb ? `#${i + 1} trending today` : h.k === 's' ? 'New series' : 'New movie'));
+  wireHero(hero, (i, h) => (STATUS.tmdb ? `Trending today · #${i + 1}` : h.k === 's' ? 'New series' : 'New movie'));
   wireRows();
-  if (hero?.[0]?.backdrop) { try { const im = new Image(); im.src = hero[0].backdrop; } catch {} }
 }
 
 async function pageBrowse(kind) {
@@ -817,10 +883,10 @@ async function pageBrowse(kind) {
   const hubBar = `<div class="hub-bar">
     <a class="chip on" href="#/browse?kind=${bk}">Explore &amp; Filter All ${kind === 'movies' ? 'Movies' : 'Series'} →</a>
     <a class="chip sm" href="#/browse?kind=${bk}&uhd=1">4K Only</a>
-    <a class="chip sm" href="#/browse?kind=${bk}&highSubstance=1">🧠 High-Substance</a>
+    <a class="chip sm" href="#/browse?kind=${bk}&highSubstance=1">High substance</a>
     ${quickGenres.map(([id, lab]) => `<a class="chip sm" href="#/browse?kind=${bk}&g=${id}">${esc(lab)}</a>`).join('')}
     ${quickPlats.map(([slug, lab]) => `<a class="chip sm" href="#/browse?kind=${bk}&platform=${slug}">${esc(lab)}</a>`).join('')}
-    <button class="btn btn-ghost btn-sm" data-surprise="${bk}" style="margin-left:auto">🎲 Pick for me</button>
+    <button class="btn btn-ghost btn-sm" data-surprise="${bk}" style="margin-left:auto">Pick for me</button>
   </div>`;
   view.innerHTML = heroHTML(heroItems) + '<div class="rows">' + hubBar + rows.map(renderRow).join('') + '</div>';
   wireHero(heroItems, () => (kind === 'movies' ? 'Trending movie' : 'Trending series'));
@@ -1093,7 +1159,7 @@ async function pageAnime() {
           <button class="chip ${animeState.mode === 'grid' && animeState.kind === 'tv' ? 'on' : ''}" data-amode="tv">Series <span class="chip-cnt">${d.counts?.series || 0}</span></button>
           <button class="chip ${animeState.mode === 'grid' && animeState.kind === 'movie' ? 'on' : ''}" data-amode="movie">Movies <span class="chip-cnt">${d.counts?.movies || 0}</span></button>
         </div>
-        <button type="button" class="chip substance-pill ${animeState.highSubstance ? 'on' : ''}" id="aHighSub" title="Filter for high-substance anime and hide repetitive brainrot">🧠 High-Substance / No Brainrot</button>
+        <button type="button" class="chip substance-pill ${animeState.highSubstance ? 'on' : ''}" id="aHighSub" title="Filter for high-substance anime and hide repetitive brainrot">High substance / No Brainrot</button>
         <input type="search" class="explore-search" id="aQuery" placeholder="Search anime by title, plot, genre…" value="${esc(animeState.q)}">
         ${sceneLensLabel ? `<span class="pill plat gpu-scene" title="Live GPU Scene-Skip &amp; Mind Lens coverage">${esc(sceneLensLabel)}</span>` : ''}
         <button class="btn btn-ghost btn-sm" data-surprise="anime">🎲 Pick anime</button>
@@ -2163,8 +2229,8 @@ function syncVibeNavUi() {
   }
   if (inp) {
     inp.placeholder = searchState.vibe
-      ? 'Describe a vibe, mood, runtime, decade…'
-      : 'Titles, topics, people, channels';
+      ? 'Describe a mood…'
+      : 'Search';
   }
 }
 function renderVibeCard(r, mode) {
@@ -2254,21 +2320,21 @@ async function pageSearch(q, forceVibe) {
   };
 
   if (searchState.vibe) {
-    const quickChipsHtml = VIBE_QUICK_CHIPS.map((c) => `<a class="chip sm vibe-chip" href="#/search?q=${encodeURIComponent(c)}&vibe=1">✨ ${esc(c)}</a>`).join('');
+    const quickChipsHtml = VIBE_QUICK_CHIPS.map((c) => `<a class="chip sm vibe-chip" href="#/search?q=${encodeURIComponent(c)}&vibe=1">${esc(c)}</a>`).join('');
     if (!q) {
       const stats = await api('/api/vibe/stats', { signal: sig }).catch(() => null);
       if (my !== routeGen || mySearch !== searchReqGen) return;
       const idxLine = stats?.ready
-        ? `${(stats.indexedCount || 0).toLocaleString()} titles indexed offline · 256-dim semantic vectors`
+        ? `${(stats.indexedCount || 0).toLocaleString()} titles available offline`
         : stats?.building
-          ? 'Building offline semantic index in background…'
-          : 'Offline semantic vector engine ready';
+          ? 'Preparing offline search…'
+          : 'Offline search';
       view.innerHTML = `<div class="page-pad"><div class="page-head">
-          <h1 class="page-title">✨ Semantic Vibe Search</h1>
-          <div class="chips"><button class="chip" id="sModeStd">Standard</button><button class="chip on vibe-on" id="sModeVibe">✨ Vibe</button></div>
+          <h1 class="page-title">Vibe search</h1>
+          <div class="chips"><button class="chip" id="sModeStd">Standard</button><button class="chip on vibe-on" id="sModeVibe">Vibe</button></div>
         </div>
         <div class="vibe-hero-empty">
-          <p>Search by mood, atmosphere, pacing, runtime, quality, era, or exclusions — 100% offline in under 15ms.</p>
+          <p>Describe what you feel like watching. Include a decade, a runtime or anything you want to skip.</p>
           <div class="vibe-chips-row">${quickChipsHtml}</div>
           <div class="vibe-meta-foot"><span>${esc(idxLine)}</span><button type="button" class="btn btn-ghost btn-sm" id="vibeRebuildBtn">Rebuild Index</button></div>
         </div></div>`;
@@ -2277,8 +2343,8 @@ async function pageSearch(q, forceVibe) {
       $('#vibeRebuildBtn')?.addEventListener('click', async (ev) => {
         ev.currentTarget.disabled = true; ev.currentTarget.textContent = 'Rebuilding…';
         const r = await post('/api/vibe/rebuild', {}).catch(() => null);
-        toast(r?.ready ? `Vibe index rebuilt (${(r.indexedCount || 0).toLocaleString()} titles)` : 'Vibe rebuild started');
-        if (my === routeGen) pageSearch(q, true);
+        toast(!r ? 'Could not rebuild the index. Try again.' : r.ready ? `Vibe index rebuilt (${(r.indexedCount || 0).toLocaleString()} titles)` : 'Vibe rebuild started');
+        if (my === routeGen && mySearch === searchReqGen) pageSearch(q, true);
       });
       return;
     }
@@ -2300,13 +2366,13 @@ async function pageSearch(q, forceVibe) {
         : `<div class="empty">${stats?.building ? 'Vibe index is still warming up — try again in a few seconds.' : 'No strong vibe matches yet. Try broadening your mood or removing a strict filter.'}</div>`;
       view.innerHTML = `<div class="page-pad">
         <div class="page-head">
-          <h1 class="page-title">✨ “${esc(q)}”</h1>
-          <div class="chips"><button class="chip" id="sModeStd">Standard</button><button class="chip on vibe-on" id="sModeVibe">✨ Vibe</button></div>
+          <h1 class="page-title">“${esc(q)}”</h1>
+          <div class="chips"><button class="chip" id="sModeStd">Standard</button><button class="chip on vibe-on" id="sModeVibe">Vibe</button></div>
           ${viewToggleHTML(mode)}
         </div>
         <div class="vibe-chips-row compact">${quickChipsHtml}</div>
         <div class="vibe-status-bar">
-          <span class="vibe-stat-pill">⚡ ${esc(elapsed || 'fast')} · ${idxCnt} indexed · ${results.length} matches</span>
+          <span class="vibe-stat-pill" title="${esc(elapsed)}">${results.length} matches from ${idxCnt} titles</span>
           ${pills}
           <button type="button" class="btn btn-ghost btn-sm" id="vibeRebuildBtn" style="margin-left:auto">Rebuild Index</button>
         </div>
@@ -2318,8 +2384,8 @@ async function pageSearch(q, forceVibe) {
       $('#vibeRebuildBtn')?.addEventListener('click', async (ev) => {
         ev.currentTarget.disabled = true; ev.currentTarget.textContent = 'Rebuilding…';
         const r = await post('/api/vibe/rebuild', {}).catch(() => null);
-        toast(r?.ready ? `Vibe index rebuilt (${(r.indexedCount || 0).toLocaleString()} titles)` : 'Vibe rebuild complete');
-        if (my === routeGen) pageSearch(q, true);
+        toast(!r ? 'Could not rebuild the index. Try again.' : r.ready ? `Vibe index rebuilt (${(r.indexedCount || 0).toLocaleString()} titles)` : 'Vibe rebuild complete');
+        if (my === routeGen && mySearch === searchReqGen) pageSearch(q, true);
       });
     };
     drawVibe();
@@ -2335,7 +2401,7 @@ async function pageSearch(q, forceVibe) {
         <a class="chip sm" href="#/search?q=netflix%20miniseries">Try: “netflix miniseries”</a>
       </div>
       <div style="margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-        ${VIBE_QUICK_CHIPS.slice(0, 3).map((c) => `<a class="chip sm vibe-chip" href="#/search?q=${encodeURIComponent(c)}&vibe=1">✨ ${esc(c)}</a>`).join('')}
+        ${VIBE_QUICK_CHIPS.slice(0, 3).map((c) => `<a class="chip sm vibe-chip" href="#/search?q=${encodeURIComponent(c)}&vibe=1">${esc(c)}</a>`).join('')}
       </div></div></div>`;
     return;
   }
@@ -2379,7 +2445,7 @@ async function pageSearch(q, forceVibe) {
     const mode = getViewMode();
     const t = searchState.tab;
     let html = `<div class="page-pad"><div class="page-head"><h1 class="page-title">“${esc(q)}”</h1>
-      <div class="chips"><button class="chip on" id="sModeStd">Standard</button><button class="chip" id="sModeVibe">✨ Vibe</button></div>
+      <div class="chips"><button class="chip on" id="sModeStd">Standard</button><button class="chip" id="sModeVibe">Vibe</button></div>
       <div class="chips"><button class="chip ${searchState.all ? '' : 'on'}" data-scope="0">English &amp; Sports</button><button class="chip ${searchState.all ? 'on' : ''}" data-scope="1">All regions</button></div>
       ${viewToggleHTML(mode)}</div>
       <div class="search-tabs">${tabs.map(([id, lab, n]) => `<button class="chip sm ${t === id ? 'on' : ''}" data-stab="${id}">${esc(lab)}<span class="chip-cnt">${n}</span></button>`).join('')}</div>
@@ -2432,7 +2498,7 @@ const VOTES_TIERS = [['', 'Any popularity'], ['0-2000', 'Hidden gems (<2k votes)
 const SERIES_STATUSES = [['', 'Any status'], ['miniseries', 'Limited / Miniseries'], ['ended', 'Ended'], ['returning', 'Ongoing']];
 const SORTS = [['popular', 'Most popular'], ['rating', 'Highest rated'], ['newest', 'Newest'], ['added', 'Recently added'], ['az', 'A–Z']];
 const SORTS_DEEP = [['popular', 'Most popular'], ['rating', 'Highest rated'], ['votes', 'Most voted'], ['newest', 'Newest'], ['oldest', 'Oldest'], ['runtime_asc', 'Shortest'], ['runtime_desc', 'Longest'], ['added', 'Recently added'], ['az', 'A–Z']];
-const sel = (id, opts, v) => `<select class="sel" id="${id}">${opts.map(([k, l]) => `<option value="${k}" ${String(v ?? '') === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+const sel = (id, opts, v) => `<select class="sel" id="${id}" aria-label="${esc(opts[0]?.[1] || id)}">${opts.map(([k, l]) => `<option value="${k}" ${String(v ?? '') === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
 
 async function pageBrowseAll(qs) {
   const my = routeGen;
@@ -2458,14 +2524,21 @@ async function pageBrowseAll(qs) {
     ? docTopics.map((t) => `<button class="chip sm ${tsel.has(t.id) ? 'on' : ''}" data-bt="${esc(t.id)}">${esc(t.label)}<span class="chip-cnt" data-fc="${esc(t.id)}"></span></button>`).join('')
     : Object.entries(genreMap || {}).map(([id, n]) => `<button class="chip sm ${gsel.has(id) ? 'on' : ''}" data-bg="${id}">${esc(n)}<span class="chip-cnt" data-fc="${id}"></span></button>`).join('');
 
-  view.innerHTML = `<div class="page-pad"><div class="page-head"><h1 class="page-title">Browse &amp; Explore</h1>
-      <div class="chips">
-        ${[['all', 'All'], ['movie', 'Movies'], ['tv', 'Series'], ['docs', 'Documentaries'], ['anime', 'Anime']].map(([k, l]) => `<button class="chip ${p.kind === k ? 'on' : ''}" data-bk="${k}">${l}</button>`).join('')}
+  view.innerHTML = `<div class="page-pad catalogue">
+    <div class="page-head">
+      <h1 class="page-title">Browse</h1>
+      <div class="chips kinds">
+        ${[['all', 'All'], ['movie', 'Movies'], ['tv', 'Series'], ['docs', 'Documentaries'], ['anime', 'Anime']].map(([k, l]) => `<button class="chip ${p.kind === k ? 'on' : ''}" data-bk="${k}" aria-pressed="${p.kind === k}">${l}</button>`).join('')}
       </div>
-      <input type="search" class="explore-search" id="fQuery" placeholder="Filter by title, plot, studio, topic…" value="${esc(p.q || '')}">
-      <button class="btn btn-ghost btn-sm" data-surprise="${p.kind}" style="margin-left:auto">🎲 Pick for me</button>
-      ${viewToggleHTML(vmode)}</div>
-    <div class="filters">
+      <button class="btn btn-ghost btn-sm" data-surprise="${p.kind}">Pick for me</button>
+    </div>
+    <div class="browse-tools">
+      <input type="search" class="explore-search" id="fQuery" aria-label="Filter this catalogue" placeholder="Filter by title, plot, studio or topic" value="${esc(p.q || '')}">
+      <button class="btn btn-ghost btn-sm" id="fToggle" aria-controls="fPanel" aria-expanded="false">${I.tune}<span>Filters</span></button>
+      ${sel('fSort', SORTS_DEEP, p.sort)}
+      ${viewToggleHTML(vmode)}
+    </div>
+    <div class="filters" id="fPanel" hidden>
       <div class="chips genre-chips">${chipHtml}
         ${!isDocs ? `<button class="chip sm ${p.gmode === 'all' ? 'on' : ''}" id="fGmode" title="Require titles to match ALL selected genres instead of ANY">Match: ${p.gmode === 'all' ? 'ALL genres' : 'ANY genre'}</button>` : ''}
       </div>
@@ -2478,10 +2551,9 @@ async function pageBrowseAll(qs) {
         ${p.kind !== 'tv' && p.kind !== 'anime' ? sel('fRuntime', RUNTIMES, RUNTIMES.some(([k]) => k === rt) ? rt : '') : ''}
         ${(p.kind === 'tv' || p.kind === 'all') ? sel('fStatus', SERIES_STATUSES, p.status || '') : ''}
         ${p.kind !== 'anime' ? sel('fLang', BROWSE_LANGS, p.lang || '') : ''}
-        ${sel('fSort', SORTS_DEEP, p.sort)}
         <label class="tog"><input type="checkbox" id="fUnw" ${p.unwatched === '1' ? 'checked' : ''}> Unwatched</label>
         <label class="tog"><input type="checkbox" id="fUhd" ${p.uhd === '1' ? 'checked' : ''}> 4K only</label>
-        <label class="tog"><input type="checkbox" id="fHighSub" ${p.highSubstance === '1' ? 'checked' : ''}> 🧠 High-Substance / No Brainrot</label>
+        <label class="tog"><input type="checkbox" id="fHighSub" ${p.highSubstance === '1' ? 'checked' : ''}> High substance</label>
         ${(p.kind === 'movie' || p.kind === 'tv') ? '<button class="btn btn-ghost btn-sm" id="fSave">Save as row</button>' : ''}
         <button class="btn btn-ghost btn-sm" id="fReset">Reset</button></div>
       ${saved.filter((r) => r.kind === p.kind).length ? `<div class="saved-rows">Saved rows: ${saved.filter((r) => r.kind === p.kind).map((r) => `<span class="chip sm saved"><a href="#/browse?${new URLSearchParams({ ...r.params, kind: r.kind })}">${esc(r.name)}</a><button data-unsave="${r.id}" title="Remove">×</button></span>`).join('')}</div>` : ''}
@@ -2507,6 +2579,26 @@ async function pageBrowseAll(qs) {
     return q;
   };
   let curQ = params();
+  const filters = $('#fPanel');
+  const toggle = $('#fToggle');
+  const updateFilters = () => {
+    const count = $$('.genre-chips [data-bg].on, .genre-chips [data-bt].on, input:checked', filters).length
+      + $$('select', filters).filter((s) => s.value).length;
+    $('span', toggle).textContent = count ? `Filters (${count})` : 'Filters';
+    for (const chip of $$('button.chip', filters)) chip.setAttribute('aria-pressed', String(chip.classList.contains('on')));
+    for (const sel of $$('select', filters)) sel.classList.toggle('chosen', !!sel.value);
+  };
+  for (const select of $$('select', filters)) select.setAttribute('aria-label', select.options[0].text);
+  $('#fSort').setAttribute('aria-label', 'Sort by');
+  const showFilters = (open) => {
+    filters.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+  };
+  toggle.onclick = () => showFilters(filters.hidden);
+  filters.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { showFilters(false); toggle.focus(); }
+  });
+  updateFilters();
   const updateFacets = (f) => {
     if (!f) return;
     if (isDocs && Array.isArray(f.topics)) {
@@ -2533,12 +2625,12 @@ async function pageBrowseAll(qs) {
     onLoaded: (r, reset) => { if (reset) updateFacets(r.facets); },
     emptyText: 'Nothing matches. Try loosening a filter.',
   });
-  const go = (q) => { curQ = q; history.replaceState(history.state, '', `#/browse?${new URLSearchParams(q)}`); grid.reset(); };
+  const go = (q) => { curQ = q; updateFilters(); history.replaceState(history.state, '', `#/browse?${new URLSearchParams(q)}`); grid.reset(); };
   $$('[data-bk]').forEach((b) => (b.onclick = () => { location.hash = `#/browse?kind=${b.dataset.bk}&sort=${$('#fSort').value}`; }));
   $$('[data-bg]').forEach((b) => (b.onclick = () => { const id = b.dataset.bg; gsel.has(id) ? gsel.delete(id) : gsel.add(id); b.classList.toggle('on'); go(params()); }));
   $$('[data-bt]').forEach((b) => (b.onclick = () => { const id = b.dataset.bt; tsel.has(id) ? tsel.delete(id) : tsel.add(id); b.classList.toggle('on'); go(params()); }));
   if ($('#fGmode')) $('#fGmode').onclick = () => { gmodeAll = !gmodeAll; $('#fGmode').classList.toggle('on', gmodeAll); $('#fGmode').textContent = `Match: ${gmodeAll ? 'ALL genres' : 'ANY genre'}`; go(params()); };
-  $('#fQuery').oninput = debounce(() => go(params()), 220);
+  $('#fQuery').oninput = debounce(() => { if (my === routeGen) go(params()); }, 220);
   for (const id of ['fPlat', 'fCountry', 'fDecade', 'fRating', 'fVotes', 'fRuntime', 'fStatus', 'fLang', 'fSort', 'fUnw', 'fUhd', 'fHighSub']) if ($('#' + id)) $('#' + id).onchange = () => go(params());
   grid.wireViewToggle(view);
   $('#fReset').onclick = () => { location.hash = `#/browse?kind=${p.kind}`; };
@@ -2723,7 +2815,7 @@ async function openConcierge(presetKind = '') {
   openModal(`<div class="sheet concierge">
     <button class="close" aria-label="Close">${I.close}</button>
     <div class="cg-head">
-      <div><h2>🎲 Pick for me</h2><p class="muted">Watch-night concierge · 3 instant picks from your library</p></div>
+      <div><h2>Pick for me</h2><p class="muted">Watch-night concierge · 3 instant picks from your library</p></div>
       <span class="pill" id="cgCount">…</span>
     </div>
     <div class="cg-filters">
@@ -2899,10 +2991,13 @@ async function route() {
   Peek.prune();
   const [p, qs] = (location.hash.slice(2) || 'home').split('?');
   const tab = p.split('/')[0];
-  $$('.tabs a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
-  $$('#mobileNav a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
-  const hubTabs = new Set(['radar', 'marathons', 'dna', 'specials', 'tonight']);
-  $('#hubsBtn')?.classList.toggle('active', hubTabs.has(tab));
+  $$('#nav [data-tab], #mobileNav [data-tab]').forEach((a) => {
+    const current = a.dataset.tab === tab;
+    a.classList.toggle('active', current);
+    if (current) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  });
+  $('#hubsBtn')?.classList.toggle('active', !!$('#hubsMenu a.active') && !$('.tabs > a.active')?.offsetWidth);
   if ($('#hubsMenu')) $('#hubsMenu').hidden = true;
   if ($('#hubsBtn')) $('#hubsBtn').setAttribute('aria-expanded', 'false');
   if (tab !== 'search') $('#searchInput').value = '';
@@ -3115,19 +3210,29 @@ $('#settingsBtn').onclick = openSettings;
 (() => {
   const btn = $('#hubsBtn'); const menu = $('#hubsMenu');
   if (!btn || !menu) return;
-  btn.onclick = (e) => {
-    e.stopPropagation();
-    const open = menu.hidden;
+  const setOpen = (open, returnFocus = false) => {
     menu.hidden = !open;
-    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.setAttribute('aria-expanded', String(open));
+    if (returnFocus) btn.focus({ preventScroll: true });
   };
-  document.addEventListener('click', (e) => {
-    if (!menu.hidden && !e.target.closest('#hubsDd')) { menu.hidden = true; btn.setAttribute('aria-expanded', 'false'); }
-  });
+  btn.onclick = () => setOpen(menu.hidden);
+  btn.onkeydown = (e) => {
+    if (e.key !== 'ArrowDown') return;
+    e.preventDefault(); e.stopPropagation(); setOpen(true);
+    $$('a', menu).find((a) => a.offsetWidth)?.focus();
+  };
+  const dismiss = (e) => {
+    if (!menu.hidden && !e.target.closest('#hubsDd')) setOpen(false);
+  };
+  document.addEventListener('click', dismiss);
+  document.addEventListener('focusin', dismiss);
+  menu.addEventListener('click', (e) => { if (e.target.closest('a')) setOpen(false, true); });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !menu.hidden) { menu.hidden = true; btn.setAttribute('aria-expanded', 'false'); }
+    if (e.key === 'Escape' && !menu.hidden) { e.preventDefault(); setOpen(false, true); }
   });
 })();
+$('#paletteBtn').onclick = () => Cmdk.toggle();
+$('#searchBox > svg').onclick = () => $('#searchInput').focus();
 
 // ---------------------------------------------------------------- global clicks
 document.addEventListener('click', (e) => {
@@ -3203,7 +3308,7 @@ document.addEventListener('keydown', (e) => {
   if (cmdkOpen) return;
   if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.card,.wide,.event,.ch,.rc,.fcard,.ep,.ld-item,.radar-card,.mar-step,.coll-item') && !isFullPlayerOpen()) { e.preventDefault(); e.target.click(); }
   if (e.key === 'Escape' && !$('#modal').hidden && !isFullPlayerOpen()) closeModal();
-  if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA' && !isFullPlayerOpen()) { e.preventDefault(); $('#searchInput').focus(); }
+  if (modal.hidden && e.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA' && !isFullPlayerOpen()) { e.preventDefault(); $('#searchInput').focus(); }
 });
 
 async function toggleFav(btn) {
@@ -3227,7 +3332,12 @@ function openModal(html, opts = {}) {
   Peek.hide();
   modal.innerHTML = html; modal.hidden = false; document.body.style.overflow = 'hidden'; modal.scrollTop = 0;
   modal.onclick = (e) => { if (e.target === modal) closeModal(); };
-  $$('.close', modal).forEach((b) => (b.onclick = closeModal));
+  $$('.close', modal).forEach((b) => {
+    b.onclick = closeModal;
+    if (!b.getAttribute('aria-label')) b.setAttribute('aria-label', 'Close');
+  });
+  modal.setAttribute('aria-label', $('h1,h2,h3', modal)?.textContent.trim() || 'Details');
+  if ($('#cmdk').hidden && !isFullPlayerOpen()) ($('.close', modal) || modal).focus({ preventScroll: true });
 }
 function closeModal(fromPop) {
   if (modal.hidden) return;
@@ -3242,6 +3352,18 @@ function closeModal(fromPop) {
     try { prev.focus({ preventScroll: true }); } catch {}
   }
 }
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || isFullPlayerOpen()) return;
+  const host = !$('#cmdk').hidden ? $('#cmdk') : !modal.hidden ? modal : null;
+  if (!host) return;
+  const nodes = $$('button, input, select, textarea, a[href], [tabindex="0"]', host)
+    .filter((v) => v.tabIndex >= 0 && !v.disabled && v.getClientRects().length);
+  const edge = e.shiftKey ? nodes.at(-1) : nodes[0];
+  if (!nodes.length || !host.contains(e.target) || e.target === host || e.target === (e.shiftKey ? nodes[0] : nodes.at(-1))) {
+    e.preventDefault(); (edge || host).focus();
+  }
+});
 
 // ---------------------------------------------------------------- Ctrl+K Command Palette
 const Cmdk = (() => {
@@ -4696,13 +4818,87 @@ const Player = (() => {
       else await video.requestPictureInPicture();
     } catch (e) { showOsd(e?.message || 'Picture-in-Picture failed'); }
   }
+  // Preserve the actual buttons and track selectors, including their state and hotkeys.
+  let releaseControls;
+  function wireTools(pc) {
+    const bar = $('.pc-row', pc);
+    const panel = $('#pTools', pc);
+    const toggle = $('#pToolsBtn', pc);
+    const tools = [
+      ['pSubs', 'Subtitles', 740], ['pAudio', 'Audio', 880], ['pSrc', 'Source', Infinity],
+      ['pQualBtn', 'Quality', Infinity], ['pDubBtn', '', 1100], ['pXray', '', 1100],
+      ['pTune', 'Playback', 1140], ['pDockBtn', '', 640], ['pPro', 'External player', 680],
+      ['pNextEp', 'Next episode', 590], ['pReplay', 'Replay', Infinity], ['pNight', '', Infinity],
+      ['pInfo', 'Stream info', Infinity], ['pPip', 'Picture in picture', Infinity],
+      ['pMini', 'Mini player', 1000], ['pCast', 'Cast', Infinity],
+      ['pLoopPill', '', Infinity], ['pSleepPill', '', Infinity],
+      ['pGuide', '', 600], ['pPrev', 'Prev channel', 790], ['pNext', 'Next channel', 790],
+      ['pRec', '', 980], ['pLast', '', Infinity], ['pDeint', 'Deinterlace', Infinity],
+      ['pRew', 'Back 10s', 425], ['pFwd', 'Forward 10s', 425],
+    ].flatMap(([id, label, min]) => {
+      const node = $('#' + id, bar);
+      if (!node) return [];
+      const anchor = document.createComment(id);
+      node.before(anchor);
+      node.dataset.label = label;
+      const slot = document.createElement(node.matches('select') ? 'label' : 'div');
+      if (node.matches('select')) {
+        slot.textContent = label;
+        node.setAttribute('aria-label', label);
+      }
+      panel.appendChild(slot);
+      return [{ node, anchor, slot, min }];
+    });
+    const setOpen = (open, focus = false) => {
+      panel.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+      if (focus) (open ? $('button:not([hidden]),select:not([hidden])', panel) : toggle)?.focus({ preventScroll: true });
+      wakeControls();
+    };
+    const layout = () => {
+      const available = bar.clientWidth / (document.body.classList.contains('tv') ? 1.22 : 1);
+      for (const { node, anchor, slot, min } of tools) {
+        const collapse = available < min;
+        if (collapse === (node.parentNode === slot)) continue;
+        if (node === document.activeElement) toggle.focus({ preventScroll: true });
+        if (collapse) slot.appendChild(node);
+        else anchor.after(node);
+      }
+    };
+    const observer = new ResizeObserver(layout);
+    observer.observe(bar);
+    layout();
+    toggle.onclick = (e) => {
+      e.stopPropagation();
+      if (panel.hidden) closePopovers();
+      setOpen(panel.hidden, !e.detail);
+    };
+    pc.addEventListener('click', (e) => {
+      if (panel.hidden || toggle.contains(e.target) || e.target.closest('select')) return;
+      if (!panel.contains(e.target) || e.target.closest('button')) setOpen(false);
+    }, true);
+    pc.addEventListener('focusin', (e) => {
+      if (!panel.hidden && !panel.contains(e.target) && e.target !== toggle) setOpen(false);
+      wakeControls();
+    });
+    return () => observer.disconnect();
+  }
+
   function hasOpenPopover() {
-    return !!$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .aidub-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el)
+    return !!$('#pTools:not([hidden])', el) || !!$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .aidub-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el)
       || !!($('#pDrawer', el) && !$('#pDrawer', el).hidden)
       || !!($('#pXrayDrawer', el) && !$('#pXrayDrawer', el).hidden);
   }
   function closePopovers() {
     let closed = false;
+    const panel = $('#pTools', el);
+    if (panel && !panel.hidden) {
+      panel.hidden = true;
+      const toggle = $('#pToolsBtn', el);
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.focus({ preventScroll: true }); wakeControls();
+      return true;
+    }
     $$('.p-menu, .cast-menu, .extsub-menu, .abr-menu, .dvr-menu, .aidub-menu, .p-help, .pd-sleep-pop, .p-sleep-pop', el).forEach((n) => { n.remove(); closed = true; });
     const dr = $('#pDrawer', el);
     if (dr && !dr.hidden) { toggleMiniGuide(false); closed = true; }
@@ -5038,6 +5234,10 @@ const Player = (() => {
       const tKey = `${pSec}|${dSec}|${showRem ? 1 : 0}`;
       if (tKey !== ui.lastTimeKey) {
         ui.lastTimeKey = tKey;
+        if (ui.pSeek && dSec > 0) {
+          ui.pSeek.setAttribute('aria-valuenow', String(Math.min(100, Math.round(pSec * 100 / dSec))));
+          ui.pSeek.setAttribute('aria-valuetext', `${fmtTime(pSec)} of ${fmtTime(dSec)}`);
+        }
         ui.pTimeMainNode.nodeValue = showRem ? `${fmtTime(pSec)} / −${fmtTime(rem)}` : `${fmtTime(pSec)} / ${fmtTime(dSec)}`;
       }
       if (endMin !== ui.lastEndMin) {
@@ -6597,7 +6797,7 @@ const Player = (() => {
     if (!o || o.live || pro || casting) return;
     userShift += ms; localSet('subshift.' + sk(), userShift); rebuildCues(); AssSub.syncDelay();
     if (shellActive && SHELL?.send) SHELL.send({ cmd: 'sub_delay', delay: userShift / 1000 });
-    toast(`Subtitle delay ${userShift > 0 ? '+' : ''}${(userShift / 1000).toFixed(2)}s (G earlier · H later)`);
+    toast(`Subtitle delay ${userShift > 0 ? '+' : ''}${(userShift / 1000).toFixed(2)}s (Shift+G earlier · H later)`);
   }
   function nudgeAudio(ms) {
     if (!o || o.live || pro || casting) return;
@@ -6781,12 +6981,12 @@ const Player = (() => {
     const ready = !!(aiDubJob && (aiDubJob.cached || aiDubJob.status === 'done'));
     btn.classList.toggle('on', aiDubAttached || busy || ready);
     btn.innerHTML = aiDubAttached
-      ? '🎙 Dub ✓'
+      ? 'Dub ✓'
       : busy
-        ? `🎙 ${Math.round(aiDubJob.pct || 0)}%`
+        ? `Dub ${Math.round(aiDubJob.pct || 0)}%`
         : ready
-          ? '🎙 Dub Ready'
-          : '🎙 AI Dub';
+          ? 'Dub ready'
+          : 'AI Dub';
   }
   function stopAiDubAudio(restoreMute = true) {
     clearInterval(aiDubSyncTimer); aiDubSyncTimer = null;
@@ -9259,7 +9459,7 @@ const Player = (() => {
   async function open(opts) {
     const my = ++openGen;
     try { document.activeElement?.blur?.(); } catch {}
-    stopHero(); clearTimeout(detailTrailerT);
+    clearTimeout(heroTimer); cancelTrailer(); clearTimeout(detailTrailerT);
     $$('.hero-trailer, .trailer-frame').forEach((f) => f.remove()); $('#heroSound')?.remove();
     document.body.classList.remove('mini-playing');
     document.body.classList.add('playing');
@@ -9323,7 +9523,7 @@ const Player = (() => {
           <div style="min-width:0;flex:1"><div class="pt">${esc(o.title)}</div><div class="ps" id="pSub">${o.live ? '<span class="live-badge"><span class="live-dot"></span>LIVE</span> ' : ''}${esc(o.sub || '')}</div></div>
           <button class="pbtn" id="pHelp" title="Keyboard shortcuts (?)">${I.help}</button></div>
         <div class="pc-bottom">
-          <div class="seek" id="pSeek" tabindex="0" role="slider" aria-label="Seek"><div class="track"><div class="buf-spool"></div><div class="buf"></div><div class="segs"></div><div class="fill"></div><div class="knob"></div></div><div class="tp-pop" id="pTpPop" hidden><div class="tp-thumb"></div><div class="tp-time"></div></div><div class="hover-t"></div></div>
+          <div class="seek" id="pSeek" tabindex="0" role="slider" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="track"><div class="buf-spool"></div><div class="buf"></div><div class="segs"></div><div class="fill"></div><div class="knob"></div></div><div class="tp-pop" id="pTpPop" hidden><div class="tp-thumb"></div><div class="tp-time"></div></div><div class="hover-t"></div></div>
           <div class="pc-row">
             <button class="pbtn" id="pPlay" title="Play/Pause (Space / K)">${I.pause}</button>
             <button class="pbtn" id="pRew" title="Back 10s (← / J · Shift: 30s)">${I.rew}</button><button class="pbtn" id="pFwd" title="Forward 10s (→ / L · Shift: 30s)">${I.fwd}</button>
@@ -9341,7 +9541,7 @@ const Player = (() => {
             ${hasDock ? `<button class="pbtn pbtn-txt" id="pDockBtn" title="${o.kind === 'series' ? 'Episodes, Chapters & Cast (E · Scroll down)' : 'Chapters, Cast & Details (E · Scroll down)'}">${I.episodes}<span>${o.kind === 'series' ? 'Episodes' : 'More'}</span></button>` : ''}
             <select id="pSubs" hidden title="Subtitles (C)"></select>
             <select id="pAudio" hidden title="Audio track (A)"></select>
-            ${!o.live ? '<button class="pbtn pbtn-txt" id="pDubBtn" title="Instant AI Dub (EN) &amp; Audio tracks">🎙 AI Dub</button>' : ''}
+            ${!o.live ? '<button class="pbtn pbtn-txt" id="pDubBtn" title="Instant AI Dub (EN) &amp; Audio tracks">AI Dub</button>' : ''}
             ${!o.live ? '<button class="pbtn pbtn-txt" id="pXray" title="Spoiler-Free Pause X-Ray (X)">✦ X-Ray</button>' : ''}
             <select id="pSrc" hidden title="${o.live ? 'Backup feeds' : 'Version'}"></select>
             ${!o.live && !shellActive ? '<button class="pbtn pbtn-txt" id="pQualBtn" title="Stream quality &amp; version"><span>Orig</span></button>' : ''}
@@ -9354,8 +9554,10 @@ const Player = (() => {
             <button class="pbtn" id="pMini" title="Minimize to corner (Shift+M)">${I.mini}</button>
             ${hasPip ? `<button class="pbtn" id="pPip" title="Picture-in-Picture (Shift+P)">${I.pip}</button>` : ''}
             <button class="pbtn" id="pCast" title="Play on a TV">${I.cast}</button>
+            <button class="pbtn" type="button" id="pToolsBtn" title="More controls" aria-label="More controls" aria-expanded="false" aria-controls="pTools"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
             <button class="pbtn" id="pFull" title="Fullscreen (F)">${document.fullscreenElement ? I.unfull : I.full}</button>
           </div>
+          <div id="pTools" class="p-tools" role="group" aria-label="More playback controls" hidden></div>
           ${hasDock ? `<div class="p-cue-wrap"><button type="button" class="p-scroll-cue" id="pScrollCue" title="Scroll down or press E">${I.chevDown}<span>${o.kind === 'series' ? 'Scroll down for Episodes, Chapters & Cast' : 'Scroll down for Chapters, Cast & More'}</span></button></div>` : ''}
         </div></div>
     </div>
@@ -9385,6 +9587,7 @@ const Player = (() => {
       pBuf: $('#pSeek .buf', el),
       pSpool: $('#pSeek .buf-spool', el),
       pTrack: $('#pSeek .track', el),
+      pSeek: $('#pSeek', el),
       pTime: $('#pTime', el),
       pLiveEdge: $('#pLiveEdge', el),
       pmPlay: $('#pmPlay', el),
@@ -10528,7 +10731,14 @@ const Player = (() => {
       if (shellActive ? shellState.paused : video?.paused) pausedSaver();
     };
     wakeControls = wake;
-    el.addEventListener('mousemove', wake, { passive: true }); wake();
+    const disposeTools = wireTools(pc);
+    el.addEventListener('mousemove', wake, { passive: true });
+    releaseControls = () => {
+      el.removeEventListener('mousemove', wake);
+      disposeTools();
+      wakeControls = () => {};
+    };
+    wake();
     $$('.pc-top, .pc-bottom', pc).forEach((bar) => {
       bar.addEventListener('mouseenter', () => { hoveringCtrl = true; wake(); });
       bar.addEventListener('mouseleave', () => { hoveringCtrl = false; wake(); });
@@ -10763,6 +10973,7 @@ const Player = (() => {
 
   async function close(switching = false) {
     if (!o) return;
+    releaseControls?.(); releaseControls = null;
     const closingDetailKey = (o.kind === 'series' && o.sid) ? `/api/series/${o.sid}` : (o.kind === 'movie' && o.id) ? `/api/movie/${o.id}` : null;
     AssSub.destroy();
     clearTimeout(abrWaitTimer); abrWaitTimer = null; abrCountedThisStall = false;
@@ -10923,7 +11134,7 @@ const Player = (() => {
     if (e.ctrlKey || e.metaKey) return;
     const tgt = e.target;
     const hasClosest = !!(tgt && typeof tgt.closest === 'function');
-    if (hasClosest && tgt.closest('.live-drawer, .xray-drawer, .tele-hud, .extsub-menu, .cast-menu, .aidub-menu, .p-menu, .p-help, .stats, .p-msg, .pd-sleep-pop')) return;
+    if (hasClosest && tgt.closest('.p-tools, .live-drawer, .xray-drawer, .tele-hud, .extsub-menu, .cast-menu, .aidub-menu, .p-menu, .p-help, .stats, .p-msg, .pd-sleep-pop')) return;
     if (!video || !e.deltaY) return;
 
     const onVolCtl = hasClosest && !!tgt.closest('.vol-wrap');
@@ -11015,7 +11226,7 @@ const Player = (() => {
         if (!e.isTrusted) { e.preventDefault(); e.stopPropagation(); tgt.click(); }
         return;
       }
-      if (inDock && tgt.matches?.('button, a[href], [role="button"]')) {
+      if ((inDock || tgt.closest('.p-tools, #pToolsBtn')) && tgt.matches?.('button, a[href], [role="button"]')) {
         if (!e.isTrusted) { e.preventDefault(); e.stopPropagation(); tgt.click(); }
         return;
       }
@@ -11456,7 +11667,7 @@ async function openSettings() {
     <p><b>Letterboxd</b>: on <a href="https://letterboxd.com/settings/data/" target="_blank" rel="noopener">letterboxd.com/settings/data</a> choose <i>Export your data</i>, then pick the .zip here. Watched films, ratings (3½★+ = like, 2★ or less = dislike) and your watchlist come across.</p>
     <div class="btns"><label class="btn btn-ghost btn-sm" style="cursor:pointer">Choose Letterboxd export<input type="file" id="lbFile" accept=".zip,.csv" multiple hidden></label><span class="muted" id="lbStatus"></span></div>
     <div id="traktBox"><p>…</p></div>
-    <h4>Keyboard &amp; mouse</h4><p>In the player (works regardless of focus): Space / K play or pause · ← → or J / L skip 10s (Shift: 30s) · E or Scroll down for Episodes &amp; Theater Dock · Shift+B quick scene bookmark · Shift+L toggle A–B loop · Shift+M minimize to corner mini-player · Ctrl+K quick switcher (works in fullscreen!) · Scroll wheel or ↑ ↓ volume (±5%) · M mute · F or double-click fullscreen · Shift+P Picture-in-Picture · 0–9 jump 0%–90% · &lt; &gt; speed · , . frame step · Z picture fit/crop · C subtitles · A audio track · V Clear Voice · R replay 8s with subtitles · S skip intro · U undo auto-skip · N / B next / prev episode · G / H subtitle delay · [ ] audio delay · I stats · P pro player (mpv) · ? shortcuts sheet · Live TV: G mini-guide, L last channel, PgUp/PgDn or Shift+↑/↓ zap, End live edge · Browse: Ctrl+K command palette, Arrows navigate, / search, Esc back</p>
+    <h4>Keyboard &amp; mouse</h4><p>In the player (works regardless of focus): Space / K play or pause · ← → or J / L skip 10s (Shift: 30s) · E or Scroll down for Episodes &amp; Theater Dock · Shift+B quick scene bookmark · Shift+L toggle A–B loop · Shift+M minimize to corner mini-player · Ctrl+K quick switcher (works in fullscreen!) · Scroll wheel or ↑ ↓ volume (±5%) · M mute · F or double-click fullscreen · Shift+P Picture-in-Picture · 0–9 jump 0%–90% · &lt; &gt; speed · , . frame step · Z picture fit/crop · C subtitles · A audio track · V Clear Voice · R replay 8s with subtitles · S skip intro · U undo auto-skip · N / B next / prev episode · X pause X-Ray · G grading HUD · Shift+G / H subtitle delay · [ ] audio delay · I stats · P pro player (mpv) · ? shortcuts sheet · Live TV: G mini-guide, L last channel, PgUp/PgDn or Shift+↑/↓ zap, End live edge · Browse: Ctrl+K command palette, Arrows navigate, / search, Esc back</p>
   </div>`);
   $('#saveKey').onclick = async () => {
     const v = $('#tmdbKey').value.trim(); if (!v) return;
@@ -11904,8 +12115,12 @@ async function renderDisplay(prefs) {
   const t = d.displays.find((x) => x.target) || d.displays[0]; const max = t ? Math.max(...t.rates) : 0;
   const tog = (id, on, label) => `<label class="tog"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}> ${label}</label>`;
   const peak = prefs.oledPeak || 'auto';
-  box.innerHTML = `${d.displays.length > 1 ? `<div class="field"><select id="dispSel">${d.displays.map((x) => `<option value="${esc(x.gdi)}" ${x.target ? 'selected' : ''}>${esc(x.name)} · ${x.width}×${x.height} · ${x.hz} Hz${x.hdrSupported ? ' · HDR' : ''}</option>`).join('')}</select></div>` : ''}
-    ${t ? `<div class="stat"><span>Screen</span><b>${esc(t.name)}</b><span>Mode</span><b>${t.width}×${t.height} at ${t.hz} Hz (up to ${max} Hz)</b><span>HDR</span><b>${t.hdrSupported ? (t.hdrOn ? 'On' : 'Off (switched on for HDR titles)') : 'Not supported'}</b></div>` : ''}
+  const screenName = (x) => {
+    const number = /DISPLAY(\d+)$/i.exec(x.gdi)?.[1];
+    return number ? `Screen ${number}` : x.name;
+  };
+  box.innerHTML = `${d.displays.length > 1 ? `<label class="display-label" for="dispSel">External player &amp; display matching</label><div class="field"><select id="dispSel">${d.displays.map((x) => `<option value="${esc(x.gdi)}" ${x.target ? 'selected' : ''}>${esc(screenName(x))} · ${esc(x.name)} · ${x.width}×${x.height} · ${x.hz} Hz${x.hdrSupported ? ' · HDR' : ''}</option>`).join('')}</select></div>` : ''}
+    ${t ? `<div class="stat"><span>Target</span><b>${esc(screenName(t))}</b><span>Mode</span><b>${t.width}×${t.height} at ${t.hz} Hz (up to ${max} Hz)</b><span>HDR</span><b>${t.hdrSupported ? (t.hdrOn ? 'On' : (d.autoHdr ? 'Off (automatic)' : 'Off')) : 'Not supported'}</b></div>` : ''}
     <div class="hide-grid" style="margin-top:12px">${tog('optRate', d.matchRate, 'Match the refresh rate to each video (no judder on films)')}
       ${tog('optHdr', d.autoHdr, 'Turn Windows HDR on automatically for HDR & Dolby Vision titles')}
       ${tog('optSdrOffHdr', d.sdrOffHdr !== false && prefs.sdrOffHdr !== false, 'OLED True Black: turn Windows HDR off for SDR titles & restore afterwards (fixes washed-out grey blacks)')}
@@ -11927,7 +12142,16 @@ async function renderDisplay(prefs) {
       </div>`
       : `<div class="btns"><button class="btn btn-accent btn-sm" id="proInstall">Install mpv (free, via winget)</button><span class="muted" id="proSt"></span></div>`}`;
   const setp = (b) => post('/api/prefs', b).catch((e) => toast(e.message));
-  $('#dispSel')?.addEventListener('change', (e) => setp({ display: e.target.value }).then(() => renderDisplay(prefs)));
+  $('#dispSel')?.addEventListener('change', async (e) => {
+    const sel = e.target;
+    sel.disabled = true;
+    try {
+      await post('/api/prefs', { display: sel.value });
+      prefs.display = sel.value;
+      toast('Display saved for the next playback');
+    } catch (err) { toast(err.message); }
+    if (sel.isConnected) renderDisplay(prefs);
+  });
   $('#optRate').onchange = (e) => setp({ matchRate: e.target.checked });
   $('#optHdr').onchange = (e) => setp({ autoHdr: e.target.checked });
   $('#optSdrOffHdr').onchange = (e) => { setp({ sdrOffHdr: e.target.checked }); prefs.sdrOffHdr = e.target.checked; toast(e.target.checked ? 'OLED True Black enabled for SDR' : 'SDR HDR-off disabled'); };
