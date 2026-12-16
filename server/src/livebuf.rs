@@ -596,6 +596,7 @@ impl LiveBuf {
     async fn run(self: Arc<Self>) {
         let mut backoff = 1000u64;
         let mut slot_errs = 0u32;
+        let mut empty_eofs = 0u32;
 
         'outer: loop {
             if self.closed.load(SeqCst) {
@@ -637,12 +638,10 @@ impl LiveBuf {
                     break;
                 }
                 Some(Ok(r)) if r.status().is_success() => {
-                    backoff = 1000;
                     slot_errs = 0;
                     {
                         let mut st = self.st.lock().unwrap();
                         st.connected = true;
-                        st.failing_since = None;
                     }
                     Box::pin(r.bytes_stream())
                 }
@@ -725,6 +724,7 @@ impl LiveBuf {
             let mut acc_pat = false;
             let mut acc_rai = false;
             let mut synced = false;
+            let mut got_ts_bytes = false;
             let mut last_flush = now_ms();
 
             loop {
@@ -852,6 +852,12 @@ impl LiveBuf {
                         }
                         if i > 0 {
                             carry.drain(..i);
+                            if !got_ts_bytes {
+                                got_ts_bytes = true;
+                                empty_eofs = 0;
+                                backoff = 1000;
+                                st.failing_since = None;
+                            }
                         }
                         if !acc.is_empty() && chunk_now - last_flush >= 250 {
                             let out = std::mem::replace(
@@ -907,11 +913,53 @@ impl LiveBuf {
                             }
                         }
                         self.data.notify_waiters();
+                        if !got_ts_bytes {
+                            empty_eofs += 1;
+                            match empty_eof_action(empty_eofs) {
+                                EmptyEofAction::GiveUp => {
+                                    println!(
+                                        "[livebuf] giving up after {empty_eofs} consecutive empty upstream EOFs"
+                                    );
+                                    self.close();
+                                    break 'outer;
+                                }
+                                EmptyEofAction::Retry { wait_ms, rotate_server } => {
+                                    if rotate_server {
+                                        notify_stream_failed(&self.url);
+                                    }
+                                    if !self.sleep_cancellable(wait_ms, None).await {
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        } else {
+                            empty_eofs = 0;
+                            if !self.sleep_cancellable(500, None).await {
+                                break 'outer;
+                            }
+                        }
                         break;
                     }
                 }
             }
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EmptyEofAction {
+    Retry { wait_ms: u64, rotate_server: bool },
+    GiveUp,
+}
+
+fn empty_eof_action(consecutive_empty_eofs: u32) -> EmptyEofAction {
+    if consecutive_empty_eofs >= 8 {
+        return EmptyEofAction::GiveUp;
+    }
+    let wait_ms = (u64::from(consecutive_empty_eofs.max(1)) * 1500).min(8000);
+    EmptyEofAction::Retry {
+        wait_ms,
+        rotate_server: consecutive_empty_eofs == 3 || consecutive_empty_eofs == 6,
     }
 }
 
@@ -1690,5 +1738,23 @@ mod tests {
         assert!(!is_recording());
         assert_eq!(stop_record()["ok"], json!(false));
         assert_eq!(record_status()["recording"], json!(false));
+    }
+
+    #[test]
+    fn empty_eof_action_backs_off_rotates_and_caps_tight_loops() {
+        assert_eq!(
+            empty_eof_action(1),
+            EmptyEofAction::Retry { wait_ms: 1500, rotate_server: false }
+        );
+        assert_eq!(
+            empty_eof_action(3),
+            EmptyEofAction::Retry { wait_ms: 4500, rotate_server: true }
+        );
+        assert_eq!(
+            empty_eof_action(6),
+            EmptyEofAction::Retry { wait_ms: 8000, rotate_server: true }
+        );
+        assert_eq!(empty_eof_action(8), EmptyEofAction::GiveUp);
+        assert_eq!(empty_eof_action(20), EmptyEofAction::GiveUp);
     }
 }
